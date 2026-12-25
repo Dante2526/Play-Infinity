@@ -78,7 +78,7 @@ test('4: rota passa startPaused p/ a recovery', () => {
 test('6: startupHintsRef sincroniza no render e no consumePreparedStartup', () => {
   const modal = read('src/components/VideoPlayerModal.tsx');
   assert.match(modal, /const startupHintsRef = useRef\(startupHints\);\s*startupHintsRef\.current = startupHints;/);
-  assert.match(modal, /startupHintsRef\.current = \{ identity: plan\.identity, hints: plan\.hints \};\s*setStartupHints\(startupHintsRef\.current\);/);
+  assert.match(modal, /startupHintsRef\.current = \{ identity: plan\.identity, hints: demoteDeniedWarmHints\(plan\.hints, plan\.health \|\| \{\}\) \};\s*setStartupHints\(startupHintsRef\.current\);/);
 });
 
 test('7: setupInitialServer reaplica ?t= sem urls[key] (VIP/WatchPlay/closure velha)', () => {

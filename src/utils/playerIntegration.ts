@@ -95,11 +95,54 @@ export function filterVisibleServers<T extends SelectableServerItem>(
 
 export interface ServerContentHint {
   listed?: boolean;
+  warm?: boolean;
 }
 
 export interface ServerContentHealth {
   state?: string;
   checkedAt?: number;
+}
+
+/**
+ * Merge de hints de candidates sem rebaixar prova: fetch pode cair em
+ * outro worker e voltar frio (warm=false) pra QUALQUER servidor —
+ * warm=true já provado (resolve/probe) não volta a frio por merge.
+ * Só preserva com listed=true: ausência confirmada não ressuscita.
+ */
+export function mergeServerHintsPreservingWarm<H extends ServerContentHint>(
+  current: Record<string, H>,
+  incoming: Record<string, H>,
+): Record<string, H> {
+  const merged: Record<string, H> = { ...current, ...incoming };
+  for (const key of Object.keys(merged)) {
+    if (current[key]?.warm === true && merged[key]?.listed === true && merged[key].warm !== true) {
+      merged[key] = { ...merged[key], warm: true };
+    }
+  }
+  return merged;
+}
+
+/**
+ * Health `unavailable` fresco nega a mídia de QUALQUER servidor: hint
+ * warm (preservado no merge ou vindo de outro worker) não pode ficar
+ * publicado, senão expirado o health (20s) ele ressuscita servidor
+ * negado no seletor/cascata/retomada. Vale pra todos, não só BYSE.
+ * Health expirado não rebaixa: negação velha não apaga prova quente.
+ */
+export function demoteDeniedWarmHints<H extends ServerContentHint>(
+  hints: Record<string, H>,
+  health: Record<string, ServerContentHealth> = {},
+  now = Date.now(),
+): Record<string, H> {
+  let demoted: Record<string, H> | null = null;
+  for (const key of Object.keys(hints)) {
+    const value = health[key];
+    if (hints[key]?.warm === true && value?.state === 'unavailable' && !isServerHealthExpired(value, now)) {
+      demoted ??= { ...hints };
+      demoted[key] = { ...hints[key], warm: false };
+    }
+  }
+  return demoted ?? hints;
 }
 
 /**
@@ -122,9 +165,14 @@ export function isServerHealthExpired(
  * cascata aceitava reserva sem hint nenhum, então Watch/VIP apareciam
  * no fallback sem nunca terem aparecido na lista).
  * - confirmed: hint de catálogo `listed=true` ou probe `available`
- *   (probe available vence listed=false: mídia provada agora);
- * - inconclusive: probe rodou e deu `unknown` (busy/timeout) sem
- *   catálogo negando — não é prova de ausência;
+ *   (probe available vence listed=false: mídia provada agora).
+ *   Listado frio (`warm=false`/ausente) confirma EXISTÊNCIA no catálogo pra
+ *   cascata tentar (iframe/resolver decidem), mas NÃO é prova de
+ *   mídia pro seletor — Harry Potter S1E1: BYSE listado dublado com
+ *   resolve 502 aparecia como se tivesse; filterServersWithContent
+ *   exige quente/provado;
+ * - inconclusive: probe `unknown` sem catálogo negando — não é prova
+ *   de ausência;
  * - absent: probe `unavailable` confirmado ou catálogo `listed=false`
  *   sem probe available — não entra em lista nem em cascata;
  * - unprobed: sem hint e sem probe (reserva que não coube no orçamento
@@ -172,8 +220,8 @@ export function hasAnyServerContentEvidence(
 }
 
 /**
- * Quem pode entrar na cascata normal: só confirmado (catálogo listado ou
- * probe available). Inconclusivo NÃO é servidor confirmado: não entra no
+ * Quem pode entrar na cascata normal: só confirmado (catálogo listado
+ * ou probe available); listado frio tenta e o iframe decide. Inconclusivo NÃO é servidor confirmado: não entra no
  * seletor nem compete com confirmado. Ele só vira tentativa interna de
  * último recurso quando nenhum confirmado resta (ver
  * inconclusiveFallbackServerKeys / nextStartupKey), porque abrir o iframe
@@ -226,8 +274,10 @@ export function resolveVerifiedHints<H extends ServerContentHint>(
 }
 
 /**
- * Seletor de servidores: só prova real. Confirmado (listed/probe
- * available) entra; ativo entra (está tocando = prova). Inconclusivo,
+ * Seletor de servidores: só prova real de mídia. Listado quente (`warm=true`) ou
+ * probe available entra; listado frio/sem warm (fileId de catálogo sem mídia
+ * resolvida) não entra até resolver/sondar; ativo entra (está
+ * tocando = prova). Inconclusivo,
  * não-sondado e ausente NÃO aparecem — "ou tem ou não tem" (Near,
  * 2026-12-25): reserva sem decisão é verificada em background e só
  * entra na lista quando confirmar. Sem evidência nenhuma também não
@@ -243,7 +293,9 @@ export function filterServersWithContent<T extends SelectableServerItem>(
   return servers
     .filter((server) =>
       server.key === activeKey ||
-      serverContentEvidence(server.key, hints, health) === 'confirmed')
+      (serverContentEvidence(server.key, hints, health) === 'confirmed' &&
+        (hints[server.key]?.warm === true ||
+          (!isServerHealthExpired(health[server.key]) && health[server.key]?.state === 'available'))))
     .map((server) => ({
       ...server,
       badge: server.badge?.replace(/\s*•\s*Não confirmado/i, '').replace(/^Não confirmado$/i, '') || undefined,
@@ -271,10 +323,18 @@ export function selectorEvidenceProbeKeys(
 ): string[] {
   return keys.filter((key) => {
     if (key === activeKey) return false;
+    // BYSE frio não se decide por health (cold_resolution sem resolver):
+    // quem decide é o prewarm/resolve do refresh do seletor no modal.
+    if (key === 'srv_byse') return false;
     const evidence = serverContentEvidence(key, hints, health, now);
-    if (evidence === 'confirmed') return false;
     const fresh = health[key] && !isServerHealthExpired(health[key], now);
-    if (fresh && health[key].state === 'unavailable') return false;
+    // Prova fresca decide sem nova sonda, mesmo se o hint ainda está
+    // frio/sem warm: available entra no seletor e unavailable fica fora.
+    if (fresh && (health[key].state === 'available' || health[key].state === 'unavailable')) return false;
+    // Listado frio (warm=false ou ausente) confirmado no catálogo ainda
+    // precisa de prova de mídia pro seletor: sonda (health resolve
+    // MixDrop/StreamTape/etc). Só warm=true dispensa a sonda.
+    if (evidence === 'confirmed' && hints[key]?.warm === true) return false;
     if (fresh && health[key].state === 'unknown' && !options.forceUnknown) return false;
     return true;
   });

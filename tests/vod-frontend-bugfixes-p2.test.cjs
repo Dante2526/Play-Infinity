@@ -215,7 +215,7 @@ test('seletor só-com-conteúdo: com evidência nunca volta lista completa; skel
   );
   // Com conteúdo confirmado (incl. internalOnly StreamTape): só ele + ativo.
   assert.deepEqual(
-    integration.filterServersWithContent(servers, 'a', { c: { listed: true } }, {}).map((s) => s.key),
+    integration.filterServersWithContent(servers, 'a', { c: { listed: true, warm: true } }, {}).map((s) => s.key),
     ['a', 'c'],
   );
   // Sem evidência nenhuma: só o ativo (sem lista cega no seletor).

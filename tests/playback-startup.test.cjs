@@ -272,7 +272,9 @@ test('fonte provada tentada ganha uma retomada antes do erro final',()=>{
  assert.equal(api.provenSourceRetryKey(cand,attempted,health,new Set(['srv_saimo_mp4'])),undefined,'retomada gasta não repete');
  assert.equal(api.provenSourceRetryKey(cand,new Set(['srv_anidigital']),health,new Set()),undefined,'provada não tentada não é retomada');
  assert.equal(api.provenSourceRetryKey(cand,attempted,{srv_saimo_mp4:{state:'unknown'}},new Set()),undefined,'sem prova, sem retomada');
- assert.equal(api.provenSourceRetryKey(cand,attempted,{srv_saimo_mp4:{state:'unknown'}},new Set(),{srv_saimo_mp4:{listed:true,warm:true}}),'srv_saimo_mp4','listado no catálogo retoma mesmo com probe unknown');
+ assert.equal(api.provenSourceRetryKey(cand,attempted,{srv_saimo_mp4:{state:'unknown'}},new Set(),{srv_saimo_mp4:{listed:true,warm:true}}),'srv_saimo_mp4','listado quente retoma mesmo com probe unknown');
+ assert.equal(api.provenSourceRetryKey(cand,attempted,{srv_saimo_mp4:{state:'unknown'}},new Set(),{srv_saimo_mp4:{listed:true}}),undefined,'warm ausente equivale a frio: sem retomada por catálogo');
+ assert.equal(api.provenSourceRetryKey(cand,attempted,{srv_saimo_mp4:{state:'unknown'}},new Set(),{srv_saimo_mp4:{listed:true,warm:false}}),undefined,'listado frio não retoma por catálogo');
 });
 
 test('retomada provada é UMA total: 4 listados falhando não viram 2ª cascata',()=>{
@@ -378,7 +380,7 @@ test('Bug #13: troca manual zera o plano, mas hints verificados mantêm listado 
  const verified=api.resolveVerifiedHints(null,stored,identity);
  assert.ok(['srv_byse','srv_saimo_mp4'].includes(api.nextStartupKey(keys,attempted,health,verified)));
  // Anti-fantasma intacta: VIP sem hint continua fora sem sondagem.
- assert.deepEqual(api.fallbackEligibleServerKeys(keys,verified,health).sort(),['srv_byse','srv_mixdrop','srv_saimo_mp4']);
+ assert.deepEqual(api.fallbackEligibleServerKeys(keys,verified,health).sort(),['srv_byse','srv_mixdrop','srv_saimo_mp4'],'Byse listado frio segue na cascata; quem barra é o seletor');
  // Identity de outro episódio não vaza evidência.
  assert.deepEqual(api.resolveVerifiedHints(null,stored,'tv:84958:1:5'),{});
  assert.deepEqual(api.resolveVerifiedHints({identity:'tv:84958:1:3',hints:stored.hints},null,identity),{});

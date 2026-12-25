@@ -169,12 +169,12 @@ export function orderStartupCandidates(
     // warm=false (presença/catálogo, stream ainda não resolvido) —
     // exigir warm anulava a regra e reserva available passava na
     // frente de primário listado inconclusivo. Única exceção é o
-    // BYSE frio explícito (warm=false = resolução PoW lenta), que
+    // BYSE frio (warm=false/ausente = resolução PoW lenta), que
     // continua rebaixado atrás de reserva available de propósito.
     // listed=false (ausência confirmada) nunca é primário: fantasma
     // não ressuscita por esta regra.
     const listedPrimary = (k: string) =>
-      !!hints[k]?.listed && !(k === 'srv_byse' && hints[k]?.warm === false);
+      !!hints[k]?.listed && !(k === 'srv_byse' && hints[k]?.warm !== true);
     const listedDiff =
       Number(listedPrimary(b) && !hints[a]?.listed) -
       Number(listedPrimary(a) && !hints[b]?.listed);
@@ -1064,8 +1064,8 @@ export function provenSourceRetryKey(
   if (alreadyRetried.size > 0) return undefined;
   // Sem normalizar por expiração: available da abertura continua sendo
   // prova de existência pra UMA retomada, mesmo que a cascata pelas
-  // reservas tenha passado do TTL de ordenação (75s). Listado no
-  // catálogo também é prova: probe que não confirmou a tempo no
+  // reservas tenha passado do TTL de ordenação (75s). Listado quente no
+  // catálogo também é prova (frio não: fileId sem mídia resolvida); probe que não confirmou a tempo no
   // aparelho (unknown) não apaga o episódio do catálogo do provedor.
   // Fora da retomada: quem o probe confirmou indisponível e quem o
   // iframe declarou exhausted DEFINITIVO (cópias distintas esgotadas
@@ -1075,7 +1075,7 @@ export function provenSourceRetryKey(
     attempted.has(k) && !alreadyRetried.has(k) &&
     rawHealth[k]?.state !== 'unavailable' &&
     !exhaustedDefinitive?.has(k) &&
-    (rawHealth[k]?.state === 'available' || hints?.[k]?.listed === true));
+    (rawHealth[k]?.state === 'available' || (hints?.[k]?.listed === true && hints[k].warm === true)));
 }
 
 export type PlaybackStartedStatus = {

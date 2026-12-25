@@ -90,7 +90,7 @@ test('episode advancement remains available independently of the removed Vizer p
       { key: 'srv_saimo_hls' }, { key: 'srv_vidara' }, { key: 'srv_lulu' },
     ];
     const hints = {
-      srv_byse: { listed: true }, srv_mixdrop: { listed: true }, srv_streamtape: { listed: true },
+      srv_byse: { listed: true, warm: true }, srv_mixdrop: { listed: true, warm: true }, srv_streamtape: { listed: true, warm: true },
     };
     // StreamTape internalOnly aparece com evidência; sem hint, os demais somem.
     assertStrict.deepEqual(
@@ -162,7 +162,7 @@ test('episode advancement remains available independently of the removed Vizer p
     assertStrict.match(modalSrc, /filterServersWithContent\(servers, selectedServerKey, startupHints\.identity === healthIdentity \? startupHints\.hints : \{\}, serverHealth\.identity === healthIdentity \? serverHealth\.servers : \{\}\)/);
     // Hints do startup publicados em state com identity (merge na expansão),
     // pra evidência de um episódio não vazar pro próximo.
-    assertStrict.match(modalSrc, /const mergedHints=startupHintsRef\.current\.identity===identity\?\{\.\.\.startupHintsRef\.current\.hints,\.\.\.result\.hints\}:result\.hints;\s*startupHintsRef\.current=\{identity,hints:mergedHints\};setStartupHints\(startupHintsRef\.current\);/);
+    assertStrict.match(modalSrc, /const mergedHints=demoteDeniedWarm\(identity,startupHintsRef\.current\.identity===identity\?mergeServerHintsPreservingWarm\(startupHintsRef\.current\.hints,result\.hints\):result\.hints\);\s*startupHintsRef\.current=\{identity,hints:mergedHints\};setStartupHints\(startupHintsRef\.current\);/);
     assertStrict.match(modalSrc, /normalizeVisibleServerKey\(selectedServerKey,\s*serversRef\.current\)/);
     assertStrict.match(skinSrc, /selectedServerBtnRef\.current\?\.scrollIntoView/);
   });

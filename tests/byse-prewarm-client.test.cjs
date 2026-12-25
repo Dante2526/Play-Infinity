@@ -233,12 +233,12 @@ const read = (rel) => fs.readFileSync(path.join(__dirname, '..', rel), 'utf8');
 
 test('fiação das prioridades nos chamadores', () => {
   const modal = read('src/components/VideoPlayerModal.tsx');
-  // 5 ocorrências: Byse frio preterido = high; próximo episódio = high
+  // 5 ocorrências: helper coalescido abertura+seletor = high; próximo episódio = high
   // nos dois ramos mutuamente exclusivos (provedor atual via
   // triggerNextEpisodePrewarm OU Byse via triggerBysePrewarm), tanto no
   // prewarm antecipado quanto no aquecimento perto do fim
   // (warmNextEpisodeSource, transição padrão Netflix).
-  assert.equal((modal.match(/priority: 'high'/g) || []).length, 5, 'próximo episódio (2 ramos x2 momentos) + Byse frio preterido = high');
+  assert.equal((modal.match(/priority: 'high'/g) || []).length, 5, 'próximo episódio (2 ramos x2 momentos) + helper coalescido abertura/seletor = high');
   assert.match(modal, /const warmNextEpisodeSource =[\s\S]*?triggerNextEpisodePrewarm\(\{[^}]*priority: 'high'/);
   assert.match(modal, /const warmNextEpisodeSource =[\s\S]*?triggerBysePrewarm\(\{[^}]*priority: 'high'/);
   assert.match(read('src/components/ContentRow.tsx'), /priority: "low"/);
