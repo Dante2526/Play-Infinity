@@ -218,15 +218,14 @@ test('seletor só-com-conteúdo: com evidência nunca volta lista completa; skel
     integration.filterServersWithContent(servers, 'a', { c: { listed: true } }, {}).map((s) => s.key),
     ['a', 'c'],
   );
-  // Sem evidência nenhuma: guarda histórica (visíveis + ativo).
+  // Sem evidência nenhuma: só o ativo (sem lista cega no seletor).
   assert.deepEqual(
     integration.filterServersWithContent(servers, 'a', {}, {}).map((s) => s.key),
-    ['a', 'b', 'd'],
+    ['a'],
   );
-  // Hints vazios sem listed booleano não são evidência.
   assert.deepEqual(
     integration.filterServersWithContent(servers, 'a', { b: {} }, {}).map((s) => s.key),
-    ['a', 'b', 'd'],
+    ['a'],
   );
   assert.match(skin(), /if \(serversLoading\) \{\s*\n\s*return \[\];/);
   assert.match(read('src/components/player/AudioSubtitleModal.tsx'), /Nenhum servidor confirmado/);

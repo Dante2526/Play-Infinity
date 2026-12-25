@@ -67,7 +67,6 @@ router.get('/api/playback-candidates',async(req,res)=>{
   // excluindo Byse/MixDrop/StreamTape da expansão pra sempre.
   const trioKeys=['srv_byse','srv_mixdrop','srv_streamtape'];
   const trioMissing=trioKeys.some(k=>!hints[k]?.listed);
-  let discoveryNegativeSettled=false;
   if(name&&(forceRefresh||trioMissing||preferredByse)){
     // Discovery (live catalogue scrape) populates the presence cache read by
     // getPlaybackCataloguePresence, so it never has to block this response
@@ -96,10 +95,13 @@ router.get('/api/playback-candidates',async(req,res)=>{
       const created:{expires:number,promise:Promise<any[]>,inflight:boolean,sources?:any[]}={expires:Date.now()+30000,inflight:true,promise:Promise.resolve([])};
       created.promise=getByseSources(id,type==='tv'?s:undefined,type==='tv'?e:undefined,name,forceRefresh)
         .catch(()=>[]).then(sources=>{created.sources=sources;return sources;})
-        // Positivo vale 10min e negativo (episódio fora dos catálogos) 5min: re-scrapear a
-        // cada 30s repetia a espera de ~4s em toda reabertura do mesmo
-        // episódio sem fonte. refresh=1 continua furando o cache assentado.
-        .finally(()=>{activeDiscovery--;created.inflight=false;created.expires=Date.now()+(created.sources?.length?600000:300000);
+        // Positivo vale 10min. Vazio vale só 60s e NUNCA é ausência
+        // definitiva: getByseSources só devolve fontes BYSE — vazio pode
+        // ser timeout, título novo fora do índice/fresh listing ou
+        // MixDrop/StreamTape presentes sem BYSE. listed=false do trio
+        // escondia o MixDrop de estreia (Harry Potter S1E1, 2026-12-25)
+        // até uma checagem direta destrancar via presence.
+        .finally(()=>{activeDiscovery--;created.inflight=false;created.expires=Date.now()+(created.sources?.length?600000:60000);
           // Só positiva assentada compartilha; negativa (inconclusiva sem
           // prova definitiva) não grava nem apaga positiva de outro worker.
           if(created.sources?.length)recordDiscoveryPositive(key,created.sources,created.expires);});
@@ -121,12 +123,6 @@ router.get('/api/playback-candidates',async(req,res)=>{
       hints=getPlaybackCataloguePresence(id,type==='tv'?s:undefined,type==='tv'?e:undefined,name);
       mergeSources(entry.sources);
     }
-    // Ausência definitiva do trio SÓ com discovery negativa assentada
-    // (concluiu sem fontes e dentro do TTL negativo). Inflight/timeout
-    // da espera é inconclusivo: hint sem listed, expansão sonda.
-    discoveryNegativeSettled=Boolean(
-      entry&&!entry.inflight&&entry.sources&&entry.sources.length===0&&entry.expires>Date.now(),
-    );
   }
   res.setHeader('Cache-Control','no-store');
   // warm real: Byse pelo cache de stream aquecido; os demais pelo que a
@@ -134,11 +130,10 @@ router.get('/api/playback-candidates',async(req,res)=>{
   // Antes todo não-Byse era warm=true fictício.
   res.json({identity:`${type}:${id}:${type==='tv'?`${s}:${e}`:''}`,servers:Object.fromEntries(Object.entries(hints).map(([key,value])=>{
     if(value.listed)return[key,{listed:true,audioPriority:value.audioPriority,warm:key==='srv_byse'?(value.fileIds||[]).some(hasWarmByseStream):value.warm===true}];
-    // Trio fora do índice: listed=false só com discovery negativa
-    // assentada; sem ela, hint inconclusivo (sem listed nem áudio).
-    if(trioKeys.includes(key))return discoveryNegativeSettled
-      ?[key,{listed:false,audioPriority:2,warm:false}]
-      :[key,{warm:false}];
+    // Trio fora do índice: hint inconclusivo (sem listed nem áudio) —
+    // discovery vazia não prova ausência; abertura/seletor sondam
+    // MixDrop/StreamTape direto e decidem com prova.
+    if(trioKeys.includes(key))return[key,{warm:false}];
     return[key,{listed:value.listed,audioPriority:value.audioPriority,warm:value.warm===true}];
   }))});
 });

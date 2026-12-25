@@ -218,7 +218,7 @@ test('item 9: reserva ausente/legendada libera o legendado e não vira fantasma 
     'seletor mostra fonte real provada e esconde ausência confirmada');
 });
 
-test('item 9: reserva inconclusiva aparece marcada e tenta antes do legendado', async () => {
+test('item 9: reserva inconclusiva tenta antes do legendado sem aparecer no seletor', async () => {
   const keys = ['srv_saimo_hls', 'srv_vip'];
   const hints = { srv_saimo_hls: hint(true, true, 2) };
   const { plan, health } = await prepare(tvInput(keys), hints, {
@@ -227,13 +227,12 @@ test('item 9: reserva inconclusiva aparece marcada e tenta antes do legendado', 
   });
   assert.equal(plan.selected, 'srv_vip', 'possível dublado inconclusivo não desce pro legendado');
   assert.deepEqual(plan.candidates, ['srv_vip', 'srv_saimo_hls']);
-  // Como não-ativo no seletor, inconclusivo aparece marcado; como ativo
-  // em reprodução, a evidência vira confirmed (regra existente do seletor).
+  // Inconclusivo não aparece no seletor (ou tem ou não tem); a tentativa
+  // é interna. Como ativo em reprodução, viraria confirmed.
   const visible = client.integration.filterServersWithContent(
     keys.map((key) => ({ key, label: key })), 'srv_saimo_hls', hints, health,
   );
-  assert.match(visible.find((s) => s.key === 'srv_vip').badge || '', /Não confirmado/);
-  assert.equal(visible.find((s) => s.key === 'srv_vip').contentEvidence, 'inconclusive');
+  assert.deepEqual(visible.map((s) => s.key), ['srv_saimo_hls']);
 });
 
 test('item 9: Saimo/MixDrop dublado morto só cai pra legendado após sondar a reserva', async () => {

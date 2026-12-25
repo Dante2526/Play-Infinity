@@ -1,8 +1,8 @@
 import { getApiBaseUrl } from '../utils/apiBaseUrl';
-import { fallbackEligibleServerKeys, resolveVerifiedHints, serverContentEvidence } from '../utils/playerIntegration';
+import { fallbackEligibleServerKeys, inconclusiveFallbackServerKeys, resolveVerifiedHints, serverContentEvidence } from '../utils/playerIntegration';
 import { normalizePlaybackHealth, type ServerHealthMap } from './playbackHealth';
 
-export { fallbackEligibleServerKeys, resolveVerifiedHints, serverContentEvidence };
+export { fallbackEligibleServerKeys, inconclusiveFallbackServerKeys, resolveVerifiedHints, serverContentEvidence };
 
 export type StartupInput = {
   id: string;
@@ -600,14 +600,20 @@ export async function preparePlaybackStartup(
       input.preferred === 'srv_byse' && !hints.srv_byse?.warm &&
       eligible.some(k => k !== 'srv_byse' && hints[k]?.listed &&
         (hints[k]?.audioPriority ?? 1) !== 2);
-    // Preferência só vence com prova própria ou sem alternativa provada:
-    // preferido inconclusivo NÃO passa na frente de fonte available
-    // verificada (Saimo T7E25).
+    // Preferência só vence com prova própria ou sem alternativa provada
+    // NO MESMO grupo de áudio ou melhor: preferido inconclusivo NÃO
+    // passa na frente de fonte available verificada de áudio igual/
+    // melhor (Saimo T7E25), mas legendado available não é oposição a
+    // preferido com possível dublado — contá-lo derrubava a escolha
+    // manual pra trás de confirmado só-listado (health unknown) e a
+    // abertura descia de áudio sem decidir o preferido.
     const preferredProvenOrUnopposed =
       input.preferred &&
       (health[input.preferred]?.state === 'available' ||
-        !eligible.some(k => k !== input.preferred && health[k]?.state === 'available'));
-    const finalSelected = (
+        !eligible.some(k => k !== input.preferred && health[k]?.state === 'available' &&
+          startupAudioPriority(k, hints, health) <=
+            startupAudioPriority(input.preferred as string, hints, health)));
+    const confirmedSelected = (
       explicitPreferred && input.preferred && eligibleSet.has(input.preferred) &&
       health[input.preferred]?.state !== 'unavailable' && !coldByseWithFastAlternative &&
       preferredProvenOrUnopposed
@@ -615,7 +621,47 @@ export async function preparePlaybackStartup(
         : undefined
     ) || eligible.find(k => health[k]?.state !== 'unavailable') ||
       (raceSelected && eligibleSet.has(raceSelected) ? raceSelected : undefined);
-    return { selected: finalSelected, candidates: eligible };
+    // Inconclusivo/possível dublado: escolha manual explícita manda na
+    // ordem da tentativa interna — preferido inconclusivo tenta antes
+    // dos outros inconclusivos (possibleDubbed[0], cauda da cascata e
+    // último recurso sem confirmado), nunca um reserva qualquer.
+    const preferredFirst = (keys: string[]) =>
+      explicitPreferred && input.preferred && keys.includes(input.preferred)
+        ? [input.preferred, ...keys.filter(k => k !== input.preferred)]
+        : keys;
+    const inconclusive = preferredFirst(orderStartupCandidates(
+      inconclusiveFallbackServerKeys(candidates, hints, health), health, hints,
+    ).filter(k => health[k]?.state !== 'unavailable'));
+    if (confirmedSelected) {
+      // Confirmado dublado/desconhecido manda na abertura; inconclusivo
+      // fica preservado no fim dos candidates como último recurso da
+      // cascata (nextStartupKey decide a ordem real: possível dublado
+      // antes de legendado confirmado, nunca antes de dublado vivo).
+      // Confirmado só legendado: inconclusivo com possível dublado
+      // tenta ANTES (interno, nunca seletor) pra não descer de áudio
+      // sem decidir a reserva — item 9 preservado.
+      const possibleDubbed = inconclusive.filter(
+        k => startupAudioPriority(k, hints, health) < 2);
+      const withInconclusiveTail = (front: string[]) =>
+        [...new Set([...front, ...inconclusive])];
+      if (startupAudioPriority(confirmedSelected, hints, health) === 2 && possibleDubbed.length &&
+          !(explicitPreferred && confirmedSelected === input.preferred)) {
+        return {
+          selected: possibleDubbed[0],
+          candidates: withInconclusiveTail([...possibleDubbed, ...eligible]),
+        };
+      }
+      return {
+        selected: confirmedSelected,
+        candidates: withInconclusiveTail(
+          explicitPreferred && confirmedSelected === input.preferred
+            ? preferredFirst(eligible)
+            : eligible),
+      };
+    }
+    // Nenhum confirmado: inconclusivo vira tentativa INTERNA de último
+    // recurso (nunca seletor); se tocar, vira ativo=confirmado.
+    return { selected: inconclusive[0], candidates: inconclusive };
   };
 
   // Rodadas de até 4 probes até selecionar, esgotar os sondáveis ou o
@@ -685,7 +731,7 @@ export async function preparePlaybackStartup(
   return { selected: selection.selected, candidates: selection.candidates, hints, urls };
 }
 
-export function nextStartupKey(keys: string[], attempted: Set<string>, rawHealth: ServerHealthMap, hints?: Record<string, CatalogueHint>) {
+export function nextStartupKey(keys: string[], attempted: Set<string>, rawHealth: ServerHealthMap, hints?: Record<string, CatalogueHint>, preferred?: string) {
   const health = normalizePlaybackHealth(rawHealth);
   // Mesma evidência do seletor: com hints, só confirmado/inconclusivo
   // entra na cascata — hint AUSENTE (Watch/VIP sem presença registrada)
@@ -694,11 +740,48 @@ export function nextStartupKey(keys: string[], attempted: Set<string>, rawHealth
   // (chamada legada sem informação), mantém o histórico. Pool vazio é
   // resposta honesta (undefined → expansão sondada/erro), nunca volta
   // pra lista completa cega.
-  const pool = hints ? fallbackEligibleServerKeys(keys, hints, health) : keys;
+  const confirmedPool = hints ? fallbackEligibleServerKeys(keys, hints, health) : keys;
+  // A decisão de pool usa só quem ainda pode ser tentado de verdade:
+  // unavailable confirmado e variante Saimo da MESMA mídia já tentada
+  // não contam como dublado vivo — contá-los escondia o inconclusivo
+  // com possível dublado e a cascata descia direto pro legendado.
+  const isUsableUntried = (key: string) =>
+    !attempted.has(key) &&
+    health[key]?.state !== 'unavailable' &&
+    !(key.startsWith('srv_saimo') && health[key]?.mediaKind &&
+      [...attempted].some(previous =>
+        previous.startsWith('srv_saimo') &&
+        health[previous]?.mediaKind === health[key].mediaKind));
+  const untriedConfirmed = confirmedPool.filter(isUsableUntried);
+  // Inconclusivo só depois dos confirmados — exceto possível dublado
+  // antes de confirmado só legendado (não descer de áudio sem decidir).
+  // Tentativa interna de último recurso, nunca item de seletor.
+  const inconclusivePool = hints ? inconclusiveFallbackServerKeys(keys, hints, health) : [];
+  const possibleDubbed = inconclusivePool.filter(
+    key => isUsableUntried(key) && startupAudioPriority(key, hints, health) < 2);
+  const pool = !hints || untriedConfirmed.some(
+      key => startupAudioPriority(key, hints, health) < 2)
+    ? confirmedPool
+    : untriedConfirmed.length && possibleDubbed.length
+      ? [...possibleDubbed, ...confirmedPool]
+      : untriedConfirmed.length
+        ? confirmedPool
+        : inconclusivePool;
+  // Escolha manual explícita lidera a cauda inconclusiva: o prepare já
+  // ordena candidates assim, mas orderStartupCandidates reordenava por
+  // áudio/saúde e outro inconclusivo (Watch dublado no probe) passava
+  // na frente do preferido quando o confirmado abridor falhava. Só
+  // dentro do pool inconclusivo já liberado — confirmado dublado vivo
+  // continua mandando (pool=confirmedPool não contém o preferido
+  // inconclusivo), e ausência confirmada nunca entra (fora do pool).
+  if (
+    preferred && pool !== confirmedPool && pool.includes(preferred) &&
+    inconclusivePool.includes(preferred) && isUsableUntried(preferred)
+  ) {
+    return preferred;
+  }
   return orderStartupCandidates(
-    pool.filter(key => !attempted.has(key) && health[key]?.state !== 'unavailable' &&
-      !(key.startsWith('srv_saimo') && health[key]?.mediaKind && [...attempted].some(previous =>
-        previous.startsWith('srv_saimo') && health[previous]?.mediaKind === health[key].mediaKind))),
+    pool.filter(isUsableUntried),
     health,
     hints || {},
   )[0];

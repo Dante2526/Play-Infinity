@@ -80,7 +80,7 @@ test('5 watch party buffering: publica, congela extrapolação e suspende drift'
   assert.ok(!guestBuffering.actions.some((a) => a.type === 'seek'), 'guest buffering suspende drift');
 });
 
-test('8 seletor×cascata unknown-only: StreamTape inconclusivo aparece nos dois', () => {
+test('8 seletor×cascata unknown-only: StreamTape inconclusivo fora do seletor, último recurso interno', () => {
   const servers = [
     { key: 'srv_byse', label: 'BYSE' },
     { key: 'srv_streamtape', label: 'StreamTape', internalOnly: true },
@@ -89,8 +89,10 @@ test('8 seletor×cascata unknown-only: StreamTape inconclusivo aparece nos dois'
   const health = { srv_streamtape: { state: 'unknown' } };
   const visible = integration.filterServersWithContent(servers, 'srv_byse', {}, health).map((s) => s.key);
   const cascade = integration.fallbackEligibleServerKeys(servers.map((s) => s.key), {}, health);
-  assert.ok(visible.includes('srv_streamtape'), 'seletor mostra o inconclusivo');
-  assert.ok(cascade.includes('srv_streamtape'), 'cascata idem — mesma lista');
+  assert.ok(!visible.includes('srv_streamtape'), 'seletor não mostra inconclusivo');
+  // Unknown sozinho não é evidência: cascata segue tentativa cega
+  // interna (nunca item de seletor) pra não travar título só com ele.
+  assert.ok(cascade.includes('srv_streamtape'), 'tentativa interna cega preservada');
   const noEvidence = integration.filterServersWithContent(servers, 'srv_byse', {}, {}).map((s) => s.key);
   assert.ok(!noEvidence.includes('srv_streamtape'), 'sem evidência dele segue oculto');
 });

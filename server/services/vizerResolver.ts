@@ -31,7 +31,7 @@ async function readUpstreamTextWithCap(res: Response, maxBytes = 4 * 1024 * 1024
 
 // Mesmo TTL do negative cache do encontrei (ENC_NEG_TTL_MS): o fresh do
 // Vizer reutilizava essa constante para o negative cache de títulos.
-const ENC_NEG_TTL_MS = 3 * 60 * 1000;
+const ENC_NEG_TTL_MS = 60 * 1000; // estreia: negativo curto
 
 // Mapeamento global de TMDB ID -> Movie Video ID do Vizer (pra resolveVizerMovie)
 // Carregado de public/data/vizer-movie-ids.json
@@ -483,14 +483,14 @@ export async function resolveVizerMovie(tmdbId: number, name?: string) {
 // série Carrie 288673; filme "Sobrenatural: Agora Entre Nós" 1291595 (id 78472).
 // ──────────────────────────────────────────────────────────────────────────
 
-const VIZER_FRESH_LISTING_TTL_MS = 10 * 60 * 1000; // listagens re-varridas no máx 1x/10min
+const VIZER_FRESH_LISTING_TTL_MS = 2 * 60 * 1000; // estreia entra em minutos: listagem velha não pode esconder título novo por 10min
 const VIZER_FRESH_MAX_CANDIDATES = 12;             // proteção: no máx N páginas por scan
 let _vizerFreshListing: {
   series: Array<{ slug: string; id: number }>;
   movies: Array<{ slug: string; id: number }>;
   at: number;
 } | null = null;
-const _vizerFreshTmdbCache = new Map<string, number | null>(); // "s:slug"/"f:slug" → tmdb
+const _vizerFreshTmdbCache = new Map<string, { tmdb: number | null; expires: number }>(); // positivo permanente; null (página falhou/sem tmdb) só 60s — nunca eterno
 const _vizerFreshInflight = new Map<string, Promise<void>>();
 const _vizerFreshTitleNeg = new Map<string, number>(); // "s:title"/"f:title" → expiresAt
 const _vizerKnownSerieIds = new Set<number>();
@@ -635,7 +635,7 @@ async function vizerFetchHtml(pagePath: string, timeoutMs: number = 8000): Promi
   return null;
 }
 
-/** Varrer listagens recentes de séries e filmes do Vizer (cache de 10min). */
+/** Varrer listagens recentes de séries e filmes do Vizer (cache de 2min). */
 async function ensureVizerFreshListing(): Promise<void> {
   if (_vizerFreshListing && Date.now() - _vizerFreshListing.at < VIZER_FRESH_LISTING_TTL_MS) return;
   const series: Array<{ slug: string; id: number }> = [];
@@ -686,7 +686,7 @@ export async function ensureVizerFreshContent(kind: "series" | "movies", title?:
 
       const candidates = rawItems.filter(it => {
         if (known.has(it.id)) return false;                               // já no snapshot
-        if (_vizerFreshTmdbCache.has(`${tag}:${it.slug}`)) return false;  // já resolvido antes
+        const cachedTmdb = _vizerFreshTmdbCache.get(`${tag}:${it.slug}`); if (cachedTmdb && cachedTmdb.expires > Date.now()) return false; // já resolvido (null expira em 60s)
         return encSlugMatchesTitle(it.slug, title);                       // sem título: bounded
       }).slice(0, VIZER_FRESH_MAX_CANDIDATES);
 
@@ -698,12 +698,12 @@ export async function ensureVizerFreshContent(kind: "series" | "movies", title?:
           : `/filmes/online/${it.slug}-${it.id}/`;
         const html = await vizerFetchHtml(pagePath);
         if (!html) {
-          _vizerFreshTmdbCache.set(cacheKey, null);
+          _vizerFreshTmdbCache.set(cacheKey, { tmdb: null, expires: Date.now() + 60000 });
           continue;
         }
         const tm = html.match(/data-tmdb-id="(\d+)"/);
         const tmdb = tm ? parseInt(tm[1], 10) : 0;
-        _vizerFreshTmdbCache.set(cacheKey, tmdb || null);
+        _vizerFreshTmdbCache.set(cacheKey, { tmdb: tmdb || null, expires: tmdb ? Infinity : Date.now() + 60000 });
         if (!tmdb) continue;
         mappedCount++;
 

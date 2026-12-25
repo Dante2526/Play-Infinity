@@ -27,7 +27,7 @@ test('resolver Vizer vive em vizerResolver.ts com estado próprio', () => {
   }
   // TTLs preservados
   assert.match(vizer, /VIZER_SEASON_TTL = 30 \* 60 \* 1000/);
-  assert.match(vizer, /VIZER_FRESH_LISTING_TTL_MS = 10 \* 60 \* 1000/);
+  assert.match(vizer, /VIZER_FRESH_LISTING_TTL_MS = 2 \* 60 \* 1000/);
   // Sem ciclo: vizerResolver não importa o resolver do encontrei
   assert.ok(!vizer.includes('encontreiResolver'), 'vizerResolver não pode importar encontreiResolver');
   // Índices vêm do catalogueStore (dono único)
@@ -47,9 +47,9 @@ test('resolver Encontrei vive em encontreiResolver.ts com breaker/in-flight pró
     assert.ok(!enc.includes(`const ${name}`) && !enc.includes(`let ${name}`), `${name} não deve restar no encontreiLookup`);
   }
   // TTLs/breaker preservados
-  assert.match(resolver, /ENC_NEG_TTL_MS = 3 \* 60 \* 1000/);
+  assert.match(resolver, /ENC_NEG_TTL_MS = 60 \* 1000/);
   assert.match(resolver, /ENC_BREAKER_MS = 10 \* 60 \* 1000/);
-  assert.match(resolver, /ENC_FRESH_LISTING_TTL_MS = 10 \* 60 \* 1000/);
+  assert.match(resolver, /ENC_FRESH_LISTING_TTL_MS = 2 \* 60 \* 1000/);
   // Dependência cruzada vira import entre services (sem ciclo de volta)
   assert.match(resolver, /import \{ ensureVizerFreshContent \} from "\.\/vizerResolver";/);
   assert.match(resolver, /await ensureVizerFreshContent\(kind, title\);/);

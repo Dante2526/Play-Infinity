@@ -172,12 +172,14 @@ export function hasAnyServerContentEvidence(
 }
 
 /**
- * Quem pode entrar na cascata de fallback automático: confirmado ou
- * inconclusivo (probe busy/timeout — tentar é honesto, e a ordenação
- * por áudio impede descer pra legendado enquanto dublado inconclusivo
- * não foi tentado). Ausente e não-sondado ficam fora; o não-sondado só
- * entra via expansão sondada quando os confirmados se esgotam.
- * Sem evidência nenhuma, todos (histórico, igual ao seletor).
+ * Quem pode entrar na cascata normal: só confirmado (catálogo listado ou
+ * probe available). Inconclusivo NÃO é servidor confirmado: não entra no
+ * seletor nem compete com confirmado. Ele só vira tentativa interna de
+ * último recurso quando nenhum confirmado resta (ver
+ * inconclusiveFallbackServerKeys / nextStartupKey), porque abrir o iframe
+ * é a única forma de decidir alguns provedores (Watch requires_player).
+ * Sem evidência nenhuma, a cascata mantém a tentativa histórica cega —
+ * mas o seletor continua vazio/skeleton, nunca lista fantasma.
  */
 export function fallbackEligibleServerKeys(
   keys: readonly string[],
@@ -185,10 +187,17 @@ export function fallbackEligibleServerKeys(
   health: Record<string, ServerContentHealth> = {},
 ): string[] {
   if (!hasAnyServerContentEvidence(hints, health)) return [...keys];
-  return keys.filter((key) => {
-    const evidence = serverContentEvidence(key, hints, health);
-    return evidence === 'confirmed' || evidence === 'inconclusive';
-  });
+  return keys.filter((key) => serverContentEvidence(key, hints, health) === 'confirmed');
+}
+
+/** Tentativa interna de último recurso: probe inconclusivo, nunca seletor. */
+export function inconclusiveFallbackServerKeys(
+  keys: readonly string[],
+  hints: Record<string, ServerContentHint> = {},
+  health: Record<string, ServerContentHealth> = {},
+): string[] {
+  if (!hasAnyServerContentEvidence(hints, health)) return [];
+  return keys.filter((key) => serverContentEvidence(key, hints, health) === 'inconclusive');
 }
 
 /**
@@ -217,21 +226,13 @@ export function resolveVerifiedHints<H extends ServerContentHint>(
 }
 
 /**
- * Seletor de servidores com a MESMA evidência da cascata de fallback
- * (regra do dono: a reserva aparece junto na lista): confirmado entra
- * normal; inconclusivo (probe busy/timeout/expirado) entra MARCADO
- * "Não confirmado" no badge — antes a cascata tentava o inconclusivo
- * que o seletor escondia, e o usuário não via nem podia escolher a
- * reserva que o fallback usaria. Ausente confirmado e não-sondado
- * ficam fora; o ativo sempre aparece (está reproduzindo = prova) e
- * `internalOnly` (StreamTape) aparece quando há evidência.
- *
- * Guarda sem-evidência NOMEADA: sem evidência nenhuma (candidates/
- * probes falharam por rede), a lista completa histórica volta, mas
- * cada servidor não-ativo vai marcado "Não confirmado" — lista cega
- * nunca se apresenta como lista verificada. Havendo evidência, NUNCA
- * volta à lista completa: se o filtro esvaziar, devolve vazio e a UI
- * mostra "nenhum confirmado". Ordem preservada.
+ * Seletor de servidores: só prova real. Confirmado (listed/probe
+ * available) entra; ativo entra (está tocando = prova). Inconclusivo,
+ * não-sondado e ausente NÃO aparecem — "ou tem ou não tem" (Near,
+ * 2026-12-25): reserva sem decisão é verificada em background e só
+ * entra na lista quando confirmar. Sem evidência nenhuma também não
+ * volta lista cega: a UI mostra skeleton/"nenhum confirmado" enquanto
+ * a verificação roda. Ordem preservada.
  */
 export function filterServersWithContent<T extends SelectableServerItem>(
   servers: readonly T[],
@@ -239,40 +240,15 @@ export function filterServersWithContent<T extends SelectableServerItem>(
   hints: Record<string, ServerContentHint> = {},
   health: Record<string, ServerContentHealth> = {},
 ): T[] {
-  const markUnconfirmed = (server: T, evidence: ServerContentEvidence): T => {
-    if (server.key === activeKey || evidence === 'confirmed') {
-      return { ...server, contentEvidence: server.key === activeKey ? 'confirmed' : evidence };
-    }
-    const badge = server.badge && !/não confirmado/i.test(server.badge)
-      ? `${server.badge} • Não confirmado`
-      : server.badge || 'Não confirmado';
-    return { ...server, badge, contentEvidence: evidence };
-  };
-  if (!hasAnyServerContentEvidence(hints, health)) {
-    // Mesma lista da cascata: unknown-only (inconclusivo) entra na
-    // cascata, então o internalOnly (StreamTape) inconclusivo também
-    // aparece no seletor marcado — nunca servidor fantasma só no
-    // fallback. Sem evidência alguma dele, segue oculto.
-    return servers
-      .filter((server) =>
-        !server.internalOnly || server.key === activeKey ||
-        serverContentEvidence(server.key, hints, health) === 'inconclusive')
-      .map((server) =>
-        markUnconfirmed(server, serverContentEvidence(server.key, hints, health)),
-      );
-  }
-  const visible: T[] = [];
-  for (const server of servers) {
-    if (server.key === activeKey) {
-      visible.push(markUnconfirmed(server, 'confirmed'));
-      continue;
-    }
-    const evidence = serverContentEvidence(server.key, hints, health);
-    if (evidence === 'confirmed' || evidence === 'inconclusive') {
-      visible.push(markUnconfirmed(server, evidence));
-    }
-  }
-  return visible;
+  return servers
+    .filter((server) =>
+      server.key === activeKey ||
+      serverContentEvidence(server.key, hints, health) === 'confirmed')
+    .map((server) => ({
+      ...server,
+      badge: server.badge?.replace(/\s*•\s*Não confirmado/i, '').replace(/^Não confirmado$/i, '') || undefined,
+      contentEvidence: 'confirmed' as const,
+    }));
 }
 
 /**
@@ -280,8 +256,10 @@ export function filterServersWithContent<T extends SelectableServerItem>(
  * aborta probes quando o vencedor sai e hints de discovery em background
  * chegam depois — sem isto o seletor ficava congelado só com o ativo
  * (Jogos Vorazes O Final: só Saimo Turbo, MixDrop/StreamTape/Watch
- * verificados fora). Confirmado e unavailable fresco não re-sondam;
- * inconclusivo fresco também não (throttle do modal cobre reaberturas).
+ * verificados fora). Confirmado e unavailable fresco não re-sondam.
+ * Unknown fresco respeita o TTL (20s) por padrão — chamada repetida não
+ * vira loop de probe; só o refresh explícito ao abrir o seletor
+ * (`forceUnknown`, com throttle do modal) re-sonda pra decidir.
  */
 export function selectorEvidenceProbeKeys(
   keys: readonly string[],
@@ -289,13 +267,15 @@ export function selectorEvidenceProbeKeys(
   hints: Record<string, ServerContentHint> = {},
   health: Record<string, ServerContentHealth> = {},
   now = Date.now(),
+  options: { forceUnknown?: boolean } = {},
 ): string[] {
   return keys.filter((key) => {
     if (key === activeKey) return false;
     const evidence = serverContentEvidence(key, hints, health, now);
     if (evidence === 'confirmed') return false;
     const fresh = health[key] && !isServerHealthExpired(health[key], now);
-    if (fresh && (health[key].state === 'unavailable' || health[key].state === 'unknown')) return false;
+    if (fresh && health[key].state === 'unavailable') return false;
+    if (fresh && health[key].state === 'unknown' && !options.forceUnknown) return false;
     return true;
   });
 }

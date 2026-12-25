@@ -34,3 +34,20 @@ test('abrir modal Áudio+Servidor dispara refresh no modal', () => {
   assert.match(modal, /onServersModalOpen=\{refreshSelectorEvidence\}/);
   assert.match(modal, /selectorEvidenceProbeKeys\(serversRef\.current/);
 });
+
+test('unknown fresco respeita TTL; refresh ao abrir força re-sonda', () => {
+  const now = Date.now();
+  const freshUnknown = { srv_vip: { state: 'unknown', checkedAt: now } };
+  assert.deepEqual(selectorEvidenceProbeKeys(['srv_vip'], 'srv_mixdrop', {}, freshUnknown, now), []);
+  assert.deepEqual(
+    selectorEvidenceProbeKeys(['srv_vip'], 'srv_mixdrop', {}, freshUnknown, now, { forceUnknown: true }),
+    ['srv_vip'],
+  );
+  const expiredUnknown = { srv_vip: { state: 'unknown', checkedAt: now - 21000 } };
+  assert.deepEqual(selectorEvidenceProbeKeys(['srv_vip'], 'srv_mixdrop', {}, expiredUnknown, now), ['srv_vip']);
+  const freshUnavailable = { srv_vip: { state: 'unavailable', checkedAt: now } };
+  assert.deepEqual(
+    selectorEvidenceProbeKeys(['srv_vip'], 'srv_mixdrop', {}, freshUnavailable, now, { forceUnknown: true }),
+    [],
+  );
+});

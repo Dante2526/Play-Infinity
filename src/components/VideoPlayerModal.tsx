@@ -208,7 +208,7 @@ export function VideoPlayerModal({
   const noMetaClockRef=useRef(createStartupMediaClock());
   const startupExpandedRef=useRef(false);
   const startupControllerRef=useRef<AbortController|null>(null);
-  const startupPlanRef=useRef<{identity:string;candidates:string[];urls:Record<string,string>;hints?:Record<string,CatalogueHint>}|null>(null);
+  const startupPlanRef=useRef<{identity:string;candidates:string[];urls:Record<string,string>;hints?:Record<string,CatalogueHint>;preferred?:string}|null>(null);
   const [selectedServerKey, setSelectedServerKey] = useState<string>(initialServerKey || "srv_byse");
 
   const isExternalPlayer = useMemo(
@@ -1509,7 +1509,7 @@ export function VideoPlayerModal({
       // Expansão tardia: ainda verificando — skeleton continua até a
       // passada refresh concluir (ela marca a identity no fim). Se já
       // estava verificada, o refresh não volta pro skeleton.
-      if(!refresh&&remaining.length){startupExpandedRef.current=true;return prepareStartup(targetSeason,targetEpisode,epoch,undefined,remaining,true);}
+      if(!refresh&&remaining.length){startupExpandedRef.current=true;return prepareStartup(targetSeason,targetEpisode,epoch,preferred,remaining,true,userPreferred);}
       setStartupVerifiedIdentity(identity);
       setActiveIframeUrl(null);setIsLoading(false);setError('Nenhuma fonte respondeu disponível para este conteúdo. Tente novamente.');return null;
     }
@@ -1520,7 +1520,11 @@ export function VideoPlayerModal({
     startupPlanRef.current={identity,
       candidates:prevPlan?[...new Set([...prevPlan.candidates,...result.candidates])]:result.candidates,
       urls:prevPlan?{...prevPlan.urls,...result.urls}:result.urls,
-      hints:mergedHints};
+      hints:mergedHints,
+      // Preferência explícita guardada no plano: a cascata
+      // (nextStartupKey) lidera a cauda inconclusiva com ela.
+      // Expansão sem preferência nova preserva a do plano anterior.
+      preferred:userPreferred&&preferred?preferred:prevPlan?.preferred};
     // Se BYSE está listado mas frio (warm=false) e abrimos outro servidor rápido sem esperar 10.5s,
     // aquece o BYSE silenciosamente em background para troca instantânea ou reabertura.
     if (result.selected !== 'srv_byse' && result.hints?.srv_byse?.listed && !result.hints?.srv_byse?.warm && !isAnimeMedia && Number(id) > 0) {
@@ -1564,7 +1568,7 @@ export function VideoPlayerModal({
       if (healthIdentityRef.current !== identity) return;
       const hints = startupHintsRef.current.identity === identity ? startupHintsRef.current.hints : {};
       const health = healthRef.current.identity === identity ? healthRef.current.servers : {};
-      const keys = selectorEvidenceProbeKeys(serversRef.current.map(srv => srv.key), selectedServerKey, hints, health);
+      const keys = selectorEvidenceProbeKeys(serversRef.current.map(srv => srv.key), selectedServerKey, hints, health, Date.now(), { forceUnknown: true });
       await Promise.all(keys.map(async (key) => {
         try {
           const r = await fetch(getApiBaseUrl() + '/api/playback-health?' + params + '&startup=1&servers=' + encodeURIComponent(key), { cache: 'no-store' });
@@ -2371,7 +2375,7 @@ export function VideoPlayerModal({
       if(fallbackAttemptsRef.current.has(selectedServerKey))return;
       fallbackAttemptsRef.current.add(selectedServerKey);
       const health=healthRef.current.identity===plan.identity?healthRef.current.servers:{};
-      const nextKey=nextStartupKey(plan.candidates.filter(key=>servers.some(s=>s.key===key)),fallbackAttemptsRef.current,health,plan.hints);
+      const nextKey=nextStartupKey(plan.candidates.filter(key=>servers.some(s=>s.key===key)),fallbackAttemptsRef.current,health,plan.hints,plan.preferred);
       const next=servers.find(s=>s.key===nextKey);
       if(next){void handleServerSwitch(next.key,true);return;}
       if(!startupExpandedRef.current){
@@ -2382,7 +2386,7 @@ export function VideoPlayerModal({
         const remaining=servers.filter(s=>!fallbackAttemptsRef.current.has(s.key)&&serverContentEvidence(s.key,plan.hints||{},health)!=='absent').map(s=>s.key);
         const epoch=serverSelectionEpochRef.current;
         try{
-          const recovered=remaining.length?await prepareStartup(season,episode,epoch,undefined,remaining,true):null;
+          const recovered=remaining.length?await prepareStartup(season,episode,epoch,plan.preferred,remaining,true,Boolean(plan.preferred)):null;
           if(epoch!==serverSelectionEpochRef.current)return;
           if(recovered){void handleServerSwitch(recovered,true);return;}
         }catch{if(epoch!==serverSelectionEpochRef.current)return;}
@@ -2484,7 +2488,8 @@ export function VideoPlayerModal({
     // servidor listado não sondado como reserva sem prova. Sem
     // evidência nenhuma, nextStartupKey mantém o histórico.
     const verifiedHints = resolveVerifiedHints<CatalogueHint>(startupPlanRef.current, startupHintsRef.current, healthIdentityRef.current);
-    const nextKey = nextStartupKey(rankPlaybackServers<(typeof servers)[number]>(servers, health).map(s => s.key), fallbackAttemptsRef.current, health, verifiedHints);
+    const planPreferred = startupPlanRef.current?.identity === healthIdentityRef.current ? startupPlanRef.current.preferred : undefined;
+    const nextKey = nextStartupKey(rankPlaybackServers<(typeof servers)[number]>(servers, health).map(s => s.key), fallbackAttemptsRef.current, health, verifiedHints, planPreferred);
     const nextServer = servers.find(s => s.key === nextKey);
     if (nextServer) {
       console.warn(`[VideoPlayerModal] Player atual (${selectedServerKey}) falhou ou demorou. Comutando silenciosamente para ${nextServer.name}...`);
@@ -2505,7 +2510,7 @@ export function VideoPlayerModal({
         startupExpandedRef.current = true;
         const epoch = serverSelectionEpochRef.current;
         try {
-          const recovered = await prepareStartup(season, episode, epoch, undefined, remaining, true);
+          const recovered = await prepareStartup(season, episode, epoch, planPreferred, remaining, true, Boolean(planPreferred));
           if (epoch !== serverSelectionEpochRef.current) return;
           if (recovered) {
             hasSeekedInitialTimeRef.current = false;
@@ -2963,6 +2968,7 @@ export function VideoPlayerModal({
         new Set([selectedServerKey]),
         guardHealth,
         resolveVerifiedHints<CatalogueHint>(startupPlanRef.current, startupHintsRef.current, healthIdentityRef.current),
+        startupPlanRef.current?.identity === healthIdentityRef.current ? startupPlanRef.current.preferred : undefined,
       );
       const nextValid = servers.find((s) => s.key === guardKey);
       if (nextValid && nextValid.key !== selectedServerKey) {

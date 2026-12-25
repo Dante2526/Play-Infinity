@@ -26,11 +26,11 @@ test('encontreiLookup check-playable-batch isola verificação de filme e série
 test('episodeAvailability checkPlayableBatch usa chave tipada e separa playableMovieIds de playableSeriesIds', () => {
   const content = fs.readFileSync(path.join(__dirname, '../src/services/episodeAvailability.ts'), 'utf-8');
 
-  // 1. clientPlayableCache deve ser Map<string, boolean>
+  // 1. clientPlayableCache com expiração (negativo de estreia expira)
   assert.match(
     content,
-    /const\s+clientPlayableCache\s*=\s*new\s+Map<string,\s*boolean>\(\);/,
-    'clientPlayableCache deve usar chave string'
+    /const\s+clientPlayableCache\s*=\s*new\s+Map<string,\s*\{ playable: boolean; expires: number \}>\(\);/,
+    'clientPlayableCache deve usar chave string com TTL'
   );
 
   // 2. Helper getClientPlayableCacheKey deve existir

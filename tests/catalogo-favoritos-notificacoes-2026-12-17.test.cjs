@@ -55,6 +55,7 @@ const integration = loadProduction('src/utils/playerIntegration.ts', [
   'serverContentEvidence',
   'hasAnyServerContentEvidence',
   'fallbackEligibleServerKeys',
+  'inconclusiveFallbackServerKeys',
   'filterVisibleServers',
   'filterServersWithContent',
 ]);
@@ -273,7 +274,7 @@ test('próximo episódio confirmado: fim de temporada/série não inventa, rollo
 });
 
 // ---------------------------------------------------------------- (6) seletor
-test('seletor: inconclusivo aparece marcado igual à cascata; sem evidência nomeada', () => {
+test('seletor: só confirmado; inconclusivo fora do seletor e da cascata normal', () => {
   const servers = [
     { key: 'srv_byse', badge: 'HLS' },
     { key: 'srv_vidara', badge: 'Vidara 1080p' },
@@ -283,21 +284,19 @@ test('seletor: inconclusivo aparece marcado igual à cascata; sem evidência nom
   const hints = { srv_byse: { listed: true }, srv_lulu: { listed: false } };
   const health = { srv_vidara: { state: 'unknown' } };
   const visible = integration.filterServersWithContent(servers, 'srv_byse', hints, health);
-  assert.deepEqual(visible.map((s) => s.key), ['srv_byse', 'srv_vidara']);
-  assert.match(visible[1].badge, /Não confirmado/);
-  assert.equal(visible[1].contentEvidence, 'inconclusive');
-  // Cascata enxerga o mesmo conjunto elegível.
+  assert.deepEqual(visible.map((s) => s.key), ['srv_byse'], 'inconclusivo não é item de seletor');
+  // Cascata normal idem; inconclusivo só como último recurso interno.
   assert.deepEqual(
     integration.fallbackEligibleServerKeys(servers.map((s) => s.key), hints, health),
-    ['srv_byse', 'srv_vidara'],
+    ['srv_byse'],
   );
-  // Sem evidência nenhuma: lista completa histórica, marcada.
+  assert.deepEqual(
+    integration.inconclusiveFallbackServerKeys(servers.map((s) => s.key), hints, health),
+    ['srv_vidara'],
+  );
+  // Sem evidência nenhuma: seletor só com o ativo, sem lista cega.
   const blind = integration.filterServersWithContent(servers, 'srv_byse', {}, {});
-  assert.deepEqual(blind.map((s) => s.key), servers.map((s) => s.key));
-  assert.ok(blind.slice(1).every((s) => /Não confirmado/.test(s.badge)));
-  assert.doesNotMatch(blind[0].badge, /Não confirmado/);
-  const modal = read('src/components/player/AudioSubtitleModal.tsx');
-  assert.match(modal, /contentEvidence/);
+  assert.deepEqual(blind.map((s) => s.key), ['srv_byse']);
 });
 
 // ---------------------------------------------------------------- (7) Saimo

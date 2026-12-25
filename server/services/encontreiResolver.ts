@@ -36,7 +36,7 @@ async function readUpstreamTextWithCap(res: Response, maxBytes = 4 * 1024 * 1024
 // ──────────────────────────────────────────────────────────────────────────
 export const ENC_BASE = "https://encontrei.me";
 export const ENC_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
-const ENC_NEG_TTL_MS = 3 * 60 * 1000;      // negative cache 3 min
+const ENC_NEG_TTL_MS = 60 * 1000;          // negative cache 60s: episódio de estreia entra a qualquer minuto
 const ENC_BREAKER_MS = 10 * 60 * 1000;    // circuit breaker 10 min
 const ENC_FETCH_TIMEOUT_MS = 4000;        // 4s timeout em cada fetch
 
@@ -64,7 +64,7 @@ function fetchWithTimeout(
   return fetch(url, { ...opts, signal: ctrl.signal });
 }
 
-/** Dedup de chamadas concorrentes + negative cache 3min para falhas */
+/** Dedup de chamadas concorrentes + negative cache 60s para falhas */
 export async function once<T>(
   key: string,
   fn: () => Promise<T | null>,
@@ -317,7 +317,7 @@ export async function encontreiEpisodeId(
 // REFRESH INCREMENTAL — conteúdo NOVO no encontrei.me (pós-snapshot do catálogo)
 // ──────────────────────────────────────────────────────────────────────────
 
-const ENC_FRESH_LISTING_TTL_MS = 10 * 60 * 1000; // listagens re-varridas no máx 1x/10min
+const ENC_FRESH_LISTING_TTL_MS = 2 * 60 * 1000; // estreia entra em minutos: listagem velha não pode esconder título novo por 10min
 const ENC_FRESH_MAX_CANDIDATES = 12;             // proteção: no máx N páginas por scan
 let _encHtmlChallengeUntil = 0;
 let _encFreshListing: {
@@ -325,7 +325,7 @@ let _encFreshListing: {
   movies: Array<{ slug: string; id: number }>;
   at: number;
 } | null = null;
-const _encFreshTmdbCache = new Map<string, number | null>(); // "s:slug"/"f:slug" → tmdb
+const _encFreshTmdbCache = new Map<string, { tmdb: number | null; expires: number }>(); // positivo permanente; null (página falhou/sem tmdb) só 60s — nunca eterno
 const _encFreshInflight = new Map<string, Promise<void>>();
 const _encKnownSerieIds = new Set<number>();
 const _encKnownMovieIds = new Set<number>();
@@ -384,7 +384,7 @@ async function encontreiGetHtml(path: string): Promise<string | null> {
   }
 }
 
-/** Varrer listagens recentes de séries e filmes (cache de 10min). */
+/** Varrer listagens recentes de séries e filmes (cache de 2min). */
 async function ensureEncontreiFreshListing(): Promise<void> {
   if (Date.now() < _encHtmlChallengeUntil) return;
   if (_encFreshListing && Date.now() - _encFreshListing.at < ENC_FRESH_LISTING_TTL_MS) return;
@@ -433,7 +433,7 @@ export async function ensureEncontreiFreshContent(kind: "series" | "movies", tit
 
         const candidates = items.filter(it => {
           if (known.has(it.id)) return false;                           // já no snapshot
-          if (_encFreshTmdbCache.has(`${tag}:${it.slug}`)) return false; // já resolvido antes
+          const cachedTmdb = _encFreshTmdbCache.get(`${tag}:${it.slug}`); if (cachedTmdb && cachedTmdb.expires > Date.now()) return false; // já resolvido (null expira em 60s)
           return encSlugMatchesTitle(it.slug, title);                   // sem título: bounded
         }).slice(0, ENC_FRESH_MAX_CANDIDATES);
 
@@ -444,12 +444,12 @@ export async function ensureEncontreiFreshContent(kind: "series" | "movies", tit
             : `/filmes/online/${it.slug}-${it.id}/`;
           const html = await encontreiGetHtml(pagePath);
           if (!html) {
-            _encFreshTmdbCache.set(cacheKey, null);
+            _encFreshTmdbCache.set(cacheKey, { tmdb: null, expires: Date.now() + 60000 });
             continue;
           }
           const tm = html.match(/data-tmdb-id="(\d+)"/);
           const tmdb = tm ? parseInt(tm[1], 10) : 0;
-          _encFreshTmdbCache.set(cacheKey, tmdb || null);
+          _encFreshTmdbCache.set(cacheKey, { tmdb: tmdb || null, expires: tmdb ? Infinity : Date.now() + 60000 });
           if (!tmdb) continue;
           mappedCount++;
 

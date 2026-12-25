@@ -94,7 +94,7 @@ test('playback-candidates: discovery only blocks when nothing at all is listed',
   // hints até perto do teto do cliente (T7E25 só tinha Saimo).
   assert.match(handler,/hasAnyListed=Object\.values\(hints\)\.some/,'any listed source counts');
   assert.match(handler,/if\(!hasAnyListed&&entry\)\{/,'bounded wait only when nothing is listed');
-  assert.match(handler,/created\.sources\?\.length\?600000:300000/,'discovery assentada: positiva 10min, negativa 5min (A2), sem re-scrape a cada abertura');
+  assert.match(handler,/created\.sources\?\.length\?600000:60000/,'discovery: positiva 10min, vazia só 60s e inconclusiva');
   assert.match(handler,/setTimeout\(\(\)=>r\(\[\]\),4000\)/,'wait stays inside the client 5s hints budget');
   assert.doesNotMatch(handler,/7000/,'old 7s blocking discovery wait is gone');
   assert.match(handler,/inflight/,'inflight discovery is deduplicated per title');

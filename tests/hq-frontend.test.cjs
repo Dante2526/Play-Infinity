@@ -300,3 +300,14 @@ test('imersivo: status bar some lendo, controles voltam no toque', () => {
   assert.match(page, /setControlsVisible\(false\), 3500/, 'controles somem sozinhos');
   assert.match(page, /Toque simples: controles somem\/voltam/, 'toque traz controles de volta');
 });
+
+test('leitor imersivo: nav global some e topo desce do furo da câmera', () => {
+  const page = read('src/pages/ComicsPage.tsx');
+  const app = read('src/App.tsx');
+  assert.match(page, /onReaderOpenChangeRef\.current\?\.\(Boolean\(reader\)\)/, 'avisa App ao abrir/fechar');
+  assert.match(page, /useEffect\(\(\) => \(\) => onReaderOpenChangeRef\.current\?\.\(false\), \[\]\)/, 'desmontar restaura nav');
+  assert.match(app, /onReaderOpenChange=\{setHqReaderOpen\}/);
+  assert.ok((app.match(/!hqReaderOpen/g) || []).length >= 3, 'header desktop, topo mobile e bottom nav somem lendo');
+  assert.match(page, /max\(var\(--pi-safe-top, 0px\), env\(safe-area-inset-top, 0px\), 2\.25rem\)/, 'piso anti-furo mesmo com status bar oculta');
+  assert.ok((page.match(/paddingTop: `calc\(5\.5rem \+ \$\{readerTopInset\}\)`/g) || []).length >= 2, 'vertical e horizontal reservam o topo');
+});

@@ -207,7 +207,7 @@ export interface ProbeOutcome {
 }
 
 export const PROBE_POSITIVE_TTL_MS = 30 * 60 * 1000;
-export const PROBE_NEGATIVE_TTL_MS = 10 * 60 * 1000;
+export const PROBE_NEGATIVE_TTL_MS = 2 * 60 * 1000; // estreia: negativo longo escondia título que acabou de entrar
 const PROBE_CACHE_CAP = 2000;
 
 export function getProbeCacheKey(id: number, type?: string, season?: unknown, episode?: unknown): string {

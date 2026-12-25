@@ -40,7 +40,7 @@ function fullRange(count: number): number[] {
 // temporadas novas (ex: T5 do Ghosts adicionado depois do cache populado)
 const clientAvailabilityCache = new Map<string, { timestamp: number; episodes: number[]; inconclusiveEpisodes?: number[]; verifiedFromCatalog: boolean }>();
 const clientSeasonsCache = new Map<string, { timestamp: number; seasons: number[] }>();
-const clientPlayableCache = new Map<string, boolean>();
+const clientPlayableCache = new Map<string, { playable: boolean; expires: number }>();
 // Tetos FIFO: TTL só invalidava a leitura, nunca removia — sessão
 // longa (home + maratona) acumulava entrada por título/temporada.
 const AVAILABILITY_CACHE_MAX = 200;
@@ -73,8 +73,9 @@ export async function checkPlayableBatch(items: PlayableCheckItem[]): Promise<Se
     if (!id) continue;
 
     const cacheKey = getClientPlayableCacheKey(id, type);
-    if (clientPlayableCache.has(cacheKey)) {
-      if (clientPlayableCache.get(cacheKey)) {
+    const cachedPlayable = clientPlayableCache.get(cacheKey);
+    if (cachedPlayable && cachedPlayable.expires > Date.now()) {
+      if (cachedPlayable.playable) {
         result.add(id);
       }
     } else {
@@ -115,7 +116,9 @@ export async function checkPlayableBatch(items: PlayableCheckItem[]): Promise<Se
         }
 
         const cacheKey = getClientPlayableCacheKey(item.id, item.type);
-        setCapped(clientPlayableCache, cacheKey, isPlayable, PLAYABLE_CACHE_MAX);
+        // Negativo só 60s: título de estreia entra a qualquer minuto e o
+        // cache eterno da sessão escondia ele da home até recarregar.
+        setCapped(clientPlayableCache, cacheKey, { playable: isPlayable, expires: Date.now() + (isPlayable ? CLIENT_CACHE_TTL : 60000) }, PLAYABLE_CACHE_MAX);
         if (isPlayable) {
           result.add(item.id);
         }

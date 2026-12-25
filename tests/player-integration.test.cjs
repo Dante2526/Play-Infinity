@@ -111,23 +111,22 @@ test('episode advancement remains available independently of the removed Vizer p
       keysOf(filterServersWithContent(servers, 'srv_vidara', hints, { srv_vidara: { state: 'unavailable' } })),
       ['srv_byse', 'srv_mixdrop', 'srv_streamtape', 'srv_vidara'],
     );
-    // Inconclusivo (unknown) aparece junto marcado "Não confirmado"
-    // (mesma evidência da cascata; regra da reserva do dono).
+    // Inconclusivo (unknown) NÃO aparece no seletor (Near 2026-12-25:
+    // ou tem ou não tem) — só confirmado/ativo.
     const withInconclusive = filterServersWithContent(servers, 'srv_byse', hints, { srv_saimo_hls: { state: 'unknown' } });
     assertStrict.deepEqual(
       keysOf(withInconclusive),
-      ['srv_byse', 'srv_mixdrop', 'srv_streamtape', 'srv_saimo_hls'],
+      ['srv_byse', 'srv_mixdrop', 'srv_streamtape'],
     );
-    assertStrict.match(withInconclusive.find((s) => s.key === 'srv_saimo_hls').badge, /Não confirmado/);
     // internalOnly sem evidência continua oculto.
     assertStrict.deepEqual(
       keysOf(filterServersWithContent(servers, 'srv_byse', { srv_byse: { listed: true } }, {})),
       ['srv_byse'],
     );
-    // Sem evidência nenhuma (falha de rede): comportamento histórico.
+    // Sem evidência nenhuma: só o ativo (sem lista cega no seletor).
     assertStrict.deepEqual(
       keysOf(filterServersWithContent(servers, 'srv_byse', {}, {})),
-      ['srv_byse', 'srv_mixdrop', 'srv_saimo_hls', 'srv_vidara', 'srv_lulu'],
+      ['srv_byse'],
     );
     // Evidência mas filtro vazio (ativo fora da lista, ninguém com o
     // conteúdo): devolve vazio — regra do dono, nunca volta pra lista
@@ -136,17 +135,12 @@ test('episode advancement remains available independently of the removed Vizer p
       keysOf(filterServersWithContent(servers, 'srv_inexistente', { srv_byse: { listed: false } }, {})),
       [],
     );
-    // Ausente confirmado (listed:false) fica fora mesmo com outros
-    // confirmados na lista; inconclusivo entra marcado, absent não.
+    // Ausente e inconclusivo ficam fora; só confirmado/ativo.
     assertStrict.deepEqual(
       keysOf(filterServersWithContent(servers, 'srv_byse',
         { srv_byse: { listed: true }, srv_mixdrop: { listed: false } },
         { srv_saimo_hls: { state: 'unknown' } })),
-      ['srv_byse', 'srv_saimo_hls'],
-    );
-    assertStrict.equal(
-      withInconclusive.find((srv) => srv.key === 'srv_saimo_hls').contentEvidence,
-      'inconclusive',
+      ['srv_byse'],
     );
   });
 
@@ -189,7 +183,7 @@ test('episode advancement remains available independently of the removed Vizer p
     assertStrict.ok((modalSrc.match(/setStartupVerifiedIdentity\(identity\)/g) || []).length >= 3);
     assertStrict.match(modalSrc, /if\(epoch===serverSelectionEpochRef\.current&&!controller\.signal\.aborted\)setStartupVerifiedIdentity\(identity\);/);
     // Expansão tardia não marca antes de concluir (recursão refresh marca no fim).
-    assertStrict.match(modalSrc, /if\(!refresh&&remaining\.length\)\{startupExpandedRef\.current=true;return prepareStartup\(targetSeason,targetEpisode,epoch,undefined,remaining,true\);\}[\s\S]{0,120}setStartupVerifiedIdentity\(identity\);/);
+    assertStrict.match(modalSrc, /if\(!refresh&&remaining\.length\)\{startupExpandedRef\.current=true;return prepareStartup\(targetSeason,targetEpisode,epoch,preferred,remaining,true,userPreferred\);\}[\s\S]{0,120}setStartupVerifiedIdentity\(identity\);/);
 
     // Skin: carregando => displayAudioServers vazio, sem fallback fixo;
     // serversList definida (mesmo vazia) vence o fallback standalone.

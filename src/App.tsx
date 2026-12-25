@@ -214,6 +214,7 @@ export default function App() {
   // Perfil de visualização ativo (adulto/criança) + troca rápida.
   const [activeProfile, setActiveProfile] = useState(() => getActiveProfile());
   const [profileSwitcherOpen, setProfileSwitcherOpen] = useState(false);
+  const [hqReaderOpen, setHqReaderOpen] = useState(false);
   useEffect(() => {
     const syncProfile = () => setActiveProfile(getActiveProfile());
     window.addEventListener(PROFILES_UPDATED_EVENT, syncProfile);
@@ -2429,7 +2430,7 @@ export default function App() {
     <div className="bg-[#0a0a0a] min-h-screen text-white font-sans flex flex-col lg:pb-0 w-full max-w-[100vw] overflow-x-hidden relative">
       <AppUpdateBanner />
       {/* HEADER DESKTOP */}
-      {viewState.type !== 'admin' && viewState.type !== 'privacy' && (
+      {viewState.type !== 'admin' && viewState.type !== 'privacy' && !hqReaderOpen && (
         <header className="hidden lg:flex fixed top-4 lg:top-6 left-1/2 -translate-x-1/2 w-[95%] max-w-6xl items-center justify-between px-3 lg:px-6 py-2.5 lg:py-3 bg-[#0a0a0a]/60 backdrop-blur-2xl border border-white/10 rounded-full z-50 shadow-[0_10px_40px_-10px_rgba(0,0,0,0.8)]">
         <div 
           tabIndex={-1}
@@ -2597,7 +2598,7 @@ export default function App() {
       )}
 
       {/* MOBILE BRANDING ON TOP */}
-      {viewState.type !== 'admin' && viewState.type !== 'privacy' && (
+      {viewState.type !== 'admin' && viewState.type !== 'privacy' && !hqReaderOpen && (
       <div className="lg:hidden absolute top-0 left-0 w-full flex justify-between items-center px-4 pb-7 pt-[calc(var(--pi-safe-top)+0.75rem)] z-50 pointer-events-none max-w-full bg-gradient-to-b from-black/60 via-black/25 to-transparent">
         <div 
           tabIndex={-1}
@@ -2743,6 +2744,7 @@ export default function App() {
           profileId={activeProfile.id}
           isKids={activeProfile.kind === 'kids'}
           onBack={handleBack}
+          onReaderOpenChange={setHqReaderOpen}
         />
       ) : viewState.type === 'sagas' ? (
         <SagasPage onItemClick={navigateToDetails} onPlay={openPlayer} />
@@ -2853,7 +2855,7 @@ export default function App() {
       )}
 
       {/* MOBILE BOTTOM NAVIGATION (iOS FROSTED GLASS DOCK) */}
-      {viewState.type !== 'admin' && viewState.type !== 'privacy' && (
+      {viewState.type !== 'admin' && viewState.type !== 'privacy' && !hqReaderOpen && (
       <div className="lg:hidden fixed bottom-[calc(var(--pi-safe-bottom)+0.75rem)] sm:bottom-[calc(var(--pi-safe-bottom)+1.5rem)] left-1/2 -translate-x-1/2 w-[94%] max-w-sm sm:max-w-md z-50 pointer-events-none">
         <nav className="relative bg-black/40 backdrop-blur-2xl backdrop-saturate-150 border border-white/15 rounded-full px-2 py-1.5 flex items-center justify-around shadow-[0_12px_36px_rgba(0,0,0,0.5),inset_0_1px_1px_rgba(255,255,255,0.2)] pointer-events-auto">
           <div className="flex items-center justify-between w-full">
@@ -2873,7 +2875,7 @@ export default function App() {
       )}
 
       {viewState.type !== 'admin' && viewState.type !== 'privacy' && (
-        <React.Suspense fallback={null}><VirtualRemote isHidden={playerModal.isOpen || !!activeLiveChannel} /></React.Suspense>
+        <React.Suspense fallback={null}><VirtualRemote isHidden={playerModal.isOpen || !!activeLiveChannel || hqReaderOpen} /></React.Suspense>
       )}
       
       {/* Auth & Paywall Modals (Carregados sob demanda) */}

@@ -545,3 +545,118 @@ test('watchdog: coldSelect do modal respeita hint warm',()=>{
  const modal=fs.readFileSync(require('node:path').join(__dirname,'../src/components/VideoPlayerModal.tsx'),'utf8');
  assert.match(modal,/const coldSelect=[\s\S]{0,320}?plan\?\.hints\?\.\[selectedServerKey\]\?\.warm!==true/);
 });
+
+test('nextStartupKey: unavailable/dedupe Saimo não escondem possível dublado',()=>{
+ const hints={
+  srv_mixdrop:{listed:true,warm:true,audioPriority:0},
+  srv_streamtape:{listed:true,warm:true,audioPriority:0},
+  srv_saimo_hls:{listed:true,warm:true,audioPriority:0},
+  srv_saimo_mp4:{listed:true,warm:true,audioPriority:0},
+  srv_lulu:{listed:true,warm:true,audioPriority:2},
+ };
+ const keys=['srv_mixdrop','srv_streamtape','srv_lulu','srv_vip'];
+ // Dublado confirmado mas unavailable não é dublado vivo: possível
+ // dublado inconclusivo tenta antes do legendado confirmado.
+ assert.equal(api.nextStartupKey(keys,new Set(['srv_mixdrop']),{
+  srv_streamtape:{state:'unavailable'},srv_lulu:{state:'available'},srv_vip:{state:'unknown'},
+ },hints),'srv_vip');
+ // Variante Saimo da mesma mídia já tentada também não conta.
+ assert.equal(api.nextStartupKey(
+  ['srv_saimo_hls','srv_saimo_mp4','srv_lulu','srv_vip'],
+  new Set(['srv_saimo_hls']),
+  {
+   srv_saimo_hls:{state:'available',mediaKind:'mp4'},
+   srv_saimo_mp4:{state:'available',mediaKind:'mp4'},
+   srv_lulu:{state:'available'},srv_vip:{state:'unknown'},
+  },hints),'srv_vip');
+ // Sem possível dublado utilizável, legendado segue como último recurso.
+ assert.equal(api.nextStartupKey(keys,new Set(['srv_mixdrop']),{
+  srv_streamtape:{state:'unavailable'},srv_lulu:{state:'available'},srv_vip:{state:'unavailable'},
+ },hints),'srv_lulu');
+});
+
+test('preparePlaybackStartup preserva inconclusivo como último recurso',async()=>{
+ const hints={
+  srv_mixdrop:{listed:true,warm:false,audioPriority:0},
+  srv_lulu:{listed:true,warm:true,audioPriority:2},
+ };
+ const f=fixture(hints,{
+  srv_mixdrop:{state:'available'},srv_lulu:{state:'available'},srv_vip:{state:'unknown'},
+ });
+ const p=await api.preparePlaybackStartup(
+  {...input,keys:['srv_mixdrop','srv_lulu','srv_vip']},
+  new AbortController().signal,()=>{},f.fetch);
+ assert.equal(p.selected,'srv_mixdrop');
+ assert.deepEqual(p.candidates,['srv_mixdrop','srv_lulu','srv_vip']);
+ // Confirmado falhou: inconclusivo preservado decide antes do legendado.
+ assert.equal(api.nextStartupKey(p.candidates,new Set(['srv_mixdrop']),{
+  srv_mixdrop:{state:'available'},srv_lulu:{state:'available'},srv_vip:{state:'unknown'},
+ },hints),'srv_vip');
+});
+
+test('explicitPreferred possível dublado inconclusivo não perde pra legendado available nem pra listado unknown',async()=>{
+ // Legendado available não é oposição a escolha manual com possível
+ // dublado: antes preferredProvenOrUnopposed contava qualquer
+ // available, derrubava o preferido e eligible.find abria no listado
+ // só-confirmado-por-catálogo (health unknown) na frente dele.
+ const hints={
+  srv_mixdrop:{listed:true,warm:false,audioPriority:1},
+  srv_lulu:{listed:true,warm:true,audioPriority:2},
+ };
+ const f=fixture(hints,{
+  srv_mixdrop:{state:'unknown'},srv_vip:{state:'unknown'},srv_lulu:{state:'available'},
+ });
+ const p=await api.preparePlaybackStartup(
+  {...input,keys:['srv_mixdrop','srv_vip','srv_lulu'],preferred:'srv_vip',userPreferred:true},
+  new AbortController().signal,()=>{},f.fetch);
+ assert.equal(p.selected,'srv_vip','manual possível dublado tenta antes de descer pra legendado');
+ assert.equal(p.candidates[0],'srv_vip','selecionado é o primeiro da cascata');
+});
+
+test('explicitPreferred inconclusivo lidera a cauda inconclusiva, provado dublado segue abrindo',async()=>{
+ // T7E25 preservado: dublado available provado abre; mas na cauda de
+ // último recurso o preferido inconclusivo vem antes de outro
+ // inconclusivo (mesmo com áudio confirmado melhor no probe).
+ const hints={srv_mixdrop:{listed:true,warm:false,audioPriority:0}};
+ const f=fixture(hints,{
+  srv_mixdrop:{state:'available'},
+  srv_vip:{state:'unknown'},
+  srv_watchplay:{state:'unknown',audio:'dub'},
+ });
+ const p=await api.preparePlaybackStartup(
+  {...input,keys:['srv_mixdrop','srv_watchplay','srv_vip'],preferred:'srv_vip',userPreferred:true},
+  new AbortController().signal,()=>{},f.fetch);
+ assert.equal(p.selected,'srv_mixdrop','fonte provada continua abrindo (T7E25)');
+ assert.deepEqual(p.candidates,['srv_mixdrop','srv_vip','srv_watchplay'],
+  'preferido inconclusivo primeiro na cauda');
+ // A cascata real chama nextStartupKey, que reordenava por áudio e
+ // passava o Watch (dub no probe) na frente do preferido: com o
+ // preferred explícito, a cauda mantém a ordem do prepare.
+ const health={srv_mixdrop:{state:'available'},srv_vip:{state:'unknown'},srv_watchplay:{state:'unknown',audio:'dub'}};
+ assert.equal(api.nextStartupKey(p.candidates,new Set(['srv_mixdrop']),health,hints),'srv_watchplay',
+  'sem preferred, a reordenação por áudio segue valendo');
+ assert.equal(api.nextStartupKey(p.candidates,new Set(['srv_mixdrop']),health,hints,'srv_vip'),'srv_vip',
+  'preferido explícito lidera a cauda inconclusiva na cascata');
+ // Confirmado dublado vivo ainda manda: preferido inconclusivo não
+ // pula na frente dele, só lidera quando a cauda é liberada.
+ assert.equal(api.nextStartupKey(p.candidates,new Set(),health,hints,'srv_vip'),'srv_mixdrop',
+  'confirmado dublado vivo antes da cauda');
+ // Possível dublado + legendado confirmado: preferido inconclusivo
+ // tenta antes do legendado e do outro inconclusivo.
+ const legHints={...hints,srv_lulu:{listed:true,warm:true,audioPriority:2}};
+ assert.equal(api.nextStartupKey(
+  ['srv_mixdrop','srv_lulu','srv_watchplay','srv_vip'],new Set(['srv_mixdrop']),
+  {...health,srv_lulu:{state:'available'}},legHints,'srv_vip'),'srv_vip',
+  'preferido possível dublado antes de legendado confirmado');
+ // Ausência confirmada do preferido nunca ressuscita pela cauda.
+ assert.equal(api.nextStartupKey(p.candidates,new Set(['srv_mixdrop']),health,
+  {...hints,srv_vip:{listed:false,warm:false}},'srv_vip'),'srv_watchplay',
+  'listed=false do preferido não entra');
+ // Fiação: o plano guarda a preferência explícita e os callers da
+ // cascata passam plan.preferred pro nextStartupKey.
+ const fs=require('node:fs');
+ const modal=fs.readFileSync(require('node:path').join(__dirname,'../src/components/VideoPlayerModal.tsx'),'utf8');
+ assert.match(modal,/preferred:userPreferred&&preferred\?preferred:prevPlan\?\.preferred/);
+ assert.match(modal,/nextStartupKey\(plan\.candidates[^;]*plan\.hints,plan\.preferred\)/);
+ assert.match(modal,/nextStartupKey\(rankPlaybackServers[\s\S]{0,200}?verifiedHints, planPreferred\)/);
+});

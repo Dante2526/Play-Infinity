@@ -831,6 +831,11 @@ function Reader({
   const controlsClass = controlsVisible
     ? "visible translate-y-0 opacity-100"
     : "invisible pointer-events-none opacity-0";
+  // Status bar oculta pode zerar o inset nativo, mas o furo da câmera
+  // continua lá: piso de 2.25rem desce os botões pra baixo dele nos
+  // dois modos, sem depender só do env()/var do aparelho.
+  const readerTopInset =
+    "max(var(--pi-safe-top, 0px), env(safe-area-inset-top, 0px), 2.25rem)";
 
   return (
     <div
@@ -844,7 +849,7 @@ function Reader({
       <header
         className={`absolute inset-x-0 top-0 z-20 flex items-center gap-2 border-b border-white/10 bg-black/90 px-3 pb-2 backdrop-blur transition duration-300 motion-reduce:transition-none sm:px-5 ${controlsClass} ${controlsVisible ? "" : "-translate-y-3"}`}
         style={{
-          paddingTop: "calc(var(--pi-safe-top, 0px) + 0.5rem)",
+          paddingTop: `calc(${readerTopInset} + 0.5rem)`,
           paddingLeft: "calc(var(--pi-safe-left, 0px) + 0.75rem)",
           paddingRight: "calc(var(--pi-safe-right, 0px) + 0.75rem)",
         }}
@@ -968,15 +973,24 @@ function Reader({
       >
         {mode === "horizontal" ? (
           <div
-            className="box-border h-full px-2 pb-[88px] pt-[88px] sm:px-6"
-            style={{ transform: dragX ? `translateX(${dragX}px) rotateY(${dragX / 14}deg)` : undefined }}
+            className="box-border h-full px-2 sm:px-6"
+            style={{
+              transform: dragX ? `translateX(${dragX}px) rotateY(${dragX / 14}deg)` : undefined,
+              paddingTop: `calc(5.5rem + ${readerTopInset})`,
+              paddingBottom: "calc(5.5rem + var(--pi-safe-bottom, 0px))",
+            }}
           >
             {renderPage(currentPage, true)}
           </div>
         ) : (
           <div
-            className="mx-auto flex flex-col items-center pb-[88px] pt-[88px]"
-            style={{ width: `${zoom * 100}%`, maxWidth: zoom === 1 ? "920px" : "none" }}
+            className="mx-auto flex flex-col items-center"
+            style={{
+              width: `${zoom * 100}%`,
+              maxWidth: zoom === 1 ? "920px" : "none",
+              paddingTop: `calc(5.5rem + ${readerTopInset})`,
+              paddingBottom: "calc(5.5rem + var(--pi-safe-bottom, 0px))",
+            }}
           >
             {pages.map((_, index) => renderPage(index, false))}
           </div>
@@ -1059,10 +1073,12 @@ export function ComicsPage({
   profileId,
   isKids,
   onBack,
+  onReaderOpenChange,
 }: {
   profileId: string;
   isKids: boolean;
   onBack?: () => void;
+  onReaderOpenChange?: (open: boolean) => void;
 }) {
   // O card Plus é só a oferta pós-teste/403: clicar em ler NÃO passa
   // mais por gate local — o servidor decide (Plus/vitalício direto,
@@ -1111,6 +1127,15 @@ export function ComicsPage({
   const [detailLoadingId, setDetailLoadingId] = useState<string | null>(null);
   const [detailError, setDetailError] = useState<string | null>(null);
   const [reader, setReader] = useState<ReaderSession | null>(null);
+  const onReaderOpenChangeRef = useRef(onReaderOpenChange);
+  onReaderOpenChangeRef.current = onReaderOpenChange;
+  // Nav global some enquanto lê (o overlay sozinho perdia pro stacking
+  // context da página); fechar/desmontar restaura. Toque só traz os
+  // controles do próprio leitor, nunca a navbar por cima da folha.
+  useEffect(() => {
+    onReaderOpenChangeRef.current?.(Boolean(reader));
+  }, [reader]);
+  useEffect(() => () => onReaderOpenChangeRef.current?.(false), []);
   const [openingChapterId, setOpeningChapterId] = useState<string | null>(null);
   const openingChapter = openingChapterId !== null;
   const [confirmRemove, setConfirmRemove] = useState<

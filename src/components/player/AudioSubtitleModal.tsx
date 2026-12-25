@@ -168,17 +168,10 @@ export const AudioSubtitleModal = React.memo(function AudioSubtitleModal({
                 </p>
               ) : displayAudioServers.map((srv) => {
                 const isSelected = activeServerKey === srv.key;
-                // Pedido do Near (18/12/2026): item só com o nome do
-                // servidor, sem linha descritiva (MP4/HD/Skin Netflix/
-                // Sem Anúncios). O áudio provado entra curto na mesma
-                // linha pra escolha continuar compreensível; reserva
-                // inconclusiva segue marcada, nunca como provada.
-                const unconfirmed = (srv as { contentEvidence?: string }).contentEvidence === 'inconclusive'
-                  || /não confirmado/i.test(srv.badge || '');
-                const audioLabel = [
-                  srv.audio === 'dub' ? 'Dublado' : srv.audio === 'leg' ? 'Legendado' : null,
-                  unconfirmed ? 'Não confirmado' : null,
-                ].filter(Boolean).join(' • ') || null;
+                // Item só com nome + áudio provado curto. Seletor só
+                // lista confirmado (Near, 2026-12-25): sem item
+                // "Não confirmado" — ou tem, ou não aparece.
+                const audioLabel = srv.audio === 'dub' ? 'Dublado' : srv.audio === 'leg' ? 'Legendado' : null;
                 const serverName = srv.label || srv.name || srv.key;
                 return (
                   <button
@@ -190,16 +183,16 @@ export const AudioSubtitleModal = React.memo(function AudioSubtitleModal({
                     aria-label={`Servidor ${serverName}${audioLabel ? `, ${audioLabel}` : ""}${isSelected ? ", selecionado" : ""}`}
                     ref={isSelected ? selectedServerBtnRef : null}
                     onClick={() => { if (!serverChangeDisabled) onServerChange?.(srv.key); }}
-                    className={`w-full min-h-[44px] text-left px-3.5 py-2 rounded-xl text-xs sm:text-sm flex items-center justify-between transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-yellow-300 focus-visible:ring-offset-2 focus-visible:ring-offset-black border ${serverChangeDisabled ? "opacity-60 cursor-not-allowed" : "cursor-pointer"} ${
+                    className={`w-full min-h-[44px] text-left px-3.5 py-2 rounded-xl text-xs sm:text-sm flex items-center justify-between transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white focus-visible:ring-offset-2 focus-visible:ring-offset-black border ${serverChangeDisabled ? "opacity-60 cursor-not-allowed" : "cursor-pointer"} ${
                       isSelected
-                        ? "bg-yellow-400 text-black font-bold border-yellow-300 shadow-lg shadow-yellow-400/20"
+                        ? "bg-white text-black font-bold border-white shadow-lg shadow-white/20"
                         : "bg-white/5 hover:bg-white/10 text-neutral-300 border-white/10 hover:border-white/20"
                     }`}
                   >
                     <span className="font-medium truncate pr-2 min-w-0">
                       {serverName}
                       {audioLabel && (
-                        <span className={`font-normal ${isSelected ? "text-black/70" : unconfirmed ? "text-amber-400/90" : "text-neutral-400"}`}>
+                        <span className={`font-normal ${isSelected ? "text-black/70" : "text-neutral-400"}`}>
                           {` • ${audioLabel}`}
                         </span>
                       )}

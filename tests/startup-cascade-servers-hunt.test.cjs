@@ -129,14 +129,14 @@ test('A1: badge derivado da evidência, sem prova não afirma dublado', () => {
 });
 
 // ---------- A2: miss de índice != ausência confirmada ----------
-test('A2: candidates só emite listed=false com discovery negativa assentada', () => {
+test('A2: discovery vazia nunca emite listed=false (estreia Harry Potter)', () => {
   const route = read('server/routes/playbackHealth.ts');
-  assert.match(route, /discoveryNegativeSettled/);
+  assert.doesNotMatch(route, /discoveryNegativeSettled/, 'vazio de discovery não é ausência definitiva');
   assert.match(route, /trioMissing/);
   assert.match(route, /if\(name&&\(forceRefresh\|\|trioMissing\|\|preferredByse\)\)/,
     'discovery dispara mesmo com outro servidor listado');
   assert.match(route, /if\(!hasAnyListed&&entry\)/, 'espera só sem nenhum listado (T7E25)');
-  assert.match(route, /:\[key,\{warm:false\}\]/, 'miss de índice = hint inconclusivo sem listed');
+  assert.match(route, /return\[key,\{warm:false\}\]/, 'miss de índice = hint inconclusivo sem listed');
   // Cliente: hint sem listed é unprobed (expansão sonda), listed=false é absent.
   const ev = client.integration.serverContentEvidence;
   assert.equal(ev('srv_byse', { srv_byse: { warm: false } }, {}), 'unprobed');
