@@ -1531,7 +1531,7 @@ export function VideoPlayerModal({
   // Coalesce abertura x seletor: um único prewarm+fetchCandidates por
   // identity (em voo ou concluído há <30s) — sem fetch duplicado quando
   // o seletor abre durante/depois do prewarm da abertura.
-  const byseWarmRefreshRef = useRef<{ identity: string; at: number; settled: boolean; success: boolean; promise: Promise<void> } | null>(null);
+  const byseWarmRefreshRef = useRef<{ identity: string; at: number; settled: boolean; success: boolean; promise: Promise<boolean> } | null>(null);
   const freshByseHealthState = (identity: string) => {
     const health = healthRef.current.identity === identity ? healthRef.current.servers.srv_byse : undefined;
     return health && !isPlaybackHealthExpired(health) ? health.state : undefined;
@@ -1556,6 +1556,14 @@ export function VideoPlayerModal({
       setStartupHints(startupHintsRef.current);
     }
   };
+  // BYSE unavailable fresco é decisão completa do seletor (fica fora),
+  // mas warm publicado tem que rebaixar junto: sem demote, expirado o
+  // health (20s) o warm ressuscitava servidor negado. Retorna se negou.
+  const demoteByseWarmIfUnavailable = (identity: string) => {
+    if (freshByseHealthState(identity) !== 'unavailable') return false;
+    demoteStoredHints(identity, healthRef.current.identity === identity ? healthRef.current.servers : {});
+    return true;
+  };
   const warmByseAndRefreshHints = (identity: string, input: { id: number; type: 'movie' | 'tv'; season?: number; episode?: number; name: string }) => {
     const existing = byseWarmRefreshRef.current;
     // Em voo sempre coalesce. Sucesso assentado só vale enquanto o hint
@@ -1571,20 +1579,35 @@ export function VideoPlayerModal({
     // Noop síncrono não cria entry: health já decidia, nada a cachear
     // por 30s (senão o finally roda antes do ref ser atribuído e o
     // noop fica preso no coalesce).
-    if (freshByseHealthDecides(identity)) return Promise.resolve();
-    const entry: { identity: string; at: number; settled: boolean; success: boolean; promise: Promise<void> } = {
-      identity, at: Date.now(), settled: false, success: false, promise: Promise.resolve(),
+    if (freshByseHealthDecides(identity)) { demoteByseWarmIfUnavailable(identity); return Promise.resolve(true); }
+    const entry: { identity: string; at: number; settled: boolean; success: boolean; promise: Promise<boolean> } = {
+      identity, at: Date.now(), settled: false, success: false, promise: Promise.resolve(false),
     };
     // Ref antes do IIFE: finally síncrono enxerga a própria entry.
     byseWarmRefreshRef.current = entry;
     entry.promise = (async () => {
+      // Decisão final única (normal e catch): sucesso cacheável só
+      // com hint final quente e sem negação fresca, mas health
+      // fresco available/unavailable já decide mesmo sem sucesso
+      // quente. Exceção depois da promoção a warm não pode perder
+      // o coalesce de 30s nem declarar BYSE indeciso com health
+      // decidido; identity trocada nunca decide/cacheia a antiga.
+      const settleByseDecision = () => {
+        if (healthIdentityRef.current !== identity) { entry.success = false; return false; }
+        const denied = demoteByseWarmIfUnavailable(identity);
+        entry.success = !denied && startupHintsRef.current.identity === identity &&
+          startupHintsRef.current.hints.srv_byse?.warm === true &&
+          freshByseHealthState(identity) !== 'unavailable';
+        return entry.success || denied || freshByseHealthDecides(identity);
+      };
       try {
         const warmed = await triggerBysePrewarm({ ...input, priority: 'high', debounceMs: 0 });
-        if (warmed !== 'warmed' || healthIdentityRef.current !== identity) return;
+        if (healthIdentityRef.current !== identity) return false;
+        if (warmed !== 'warmed') return demoteByseWarmIfUnavailable(identity) || freshByseHealthDecides(identity) || (startupHintsRef.current.identity === identity && startupHintsRef.current.hints.srv_byse?.warm === true);
         // Race: health pode ter negado durante o await — unavailable
         // fresco vence o warmed e não promove hint (senão, expirado o
         // health, o warm ressuscita servidor negado).
-        if (freshByseHealthState(identity) === 'unavailable') return;
+        if (demoteByseWarmIfUnavailable(identity)) return true;
         // Resolve provou a mídia: promove o hint a warm já, sem depender
         // do fetch seguinte (que pode falhar ou voltar frio de outro
         // worker) — senão o seletor nunca mostra o BYSE aquecido.
@@ -1612,13 +1635,11 @@ export function VideoPlayerModal({
           startupHintsRef.current = { identity, hints: { ...current, srv_byse: { ...current.srv_byse, warm: false } } };
           setStartupHints(startupHintsRef.current);
         }
-        // Sucesso só com hint final quente: fetch que voltou
-        // listed=false/frio (ou outro caminho rebaixou) não cacheia
-        // 30s — próxima abertura tenta de novo.
-        entry.success = startupHintsRef.current.identity === identity &&
-          startupHintsRef.current.hints.srv_byse?.warm === true &&
-          freshByseHealthState(identity) !== 'unavailable';
-      } catch {} finally {
+        // Fetch que voltou listed=false/frio (ou outro caminho
+        // rebaixou) não cacheia sucesso; health fresco que decidiu
+        // durante o fetch completa a decisão sem repetir skeleton.
+        return settleByseDecision();
+      } catch { return settleByseDecision(); } finally {
         entry.settled = true;
         // Noop (health já decidia), abort/discarded/failed não ficam
         // cacheados por 30s: próxima abertura do seletor pode tentar
@@ -1712,67 +1733,229 @@ export function VideoPlayerModal({
   // depois — o seletor ficava só com o ativo (Jogos Vorazes O Final).
   // Re-busca candidates e sonda quem ficou sem prova, mergeando hints/
   // health (mesma evidência da cascata). Throttle por título/episódio.
-  const selectorRefreshRef = useRef<{ identity: string; at: number }>({ identity: '', at: 0 });
+  // Refresh em voo/concluído por identity: abrir o seletor mostra
+  // skeleton até a verificação de TODOS assentar (Near, 2026-12-25:
+  // lista parcial com VIP/Watch aparecendo depois não serve — segura
+  // o skeleton até ter confirmação de tudo). Throttle só pula quando
+  // a última verificação CONCLUIU há <30s (evidência completa); em
+  // voo, reabrir só mantém o skeleton, sem duplicar sondas.
+  const selectorRefreshRef = useRef<{ identity: string; at: number; settled: boolean }>({ identity: '', at: 0, settled: true });
+  const [selectorVerifyingIdentity, setSelectorVerifyingIdentity] = useState<string>('');
+  // Seletor aberto de verdade (skin avisa abrir/fechar): identity
+  // trocando com o seletor fechado — ou player fechado — não dispara
+  // refresh/sondas à toa; a próxima abertura verifica sob skeleton.
+  const selectorOpenRef = useRef(false);
+  // Última chave identity+selected refrescada: troca de identity ou
+  // de servidor com o seletor aberto re-verifica (callbacks da skin
+  // estabilizados não fazem mais esse papel por churn), sem loop —
+  // run incompleto assentando não re-dispara pra mesma chave.
+  const selectorRefreshKeyRef = useRef('');
   const refreshSelectorEvidence = useCallback(() => {
-    const id = String(effectiveMovieId || tmdbId || resolvedId || '');
-    if (!id || selectedServerKey === 'srv_download') return;
+    if (!isOpenRef.current || !selectorOpenRef.current) { setSelectorVerifyingIdentity(''); return; }
     const identity = healthIdentityRef.current;
+    const id = String(effectiveMovieId || tmdbId || resolvedId || '');
+    // Selected pela REF (rodada 15), igual ao resto da função:
+    // closure do render ainda em srv_download logo após a ref
+    // trocar saía cedo gravando a chave nova (efeito não
+    // re-disparava); na direção inversa vazava candidates/sondas
+    // entrando em srv_download.
+    if (!id || selectedServerKeyRef.current === 'srv_download') {
+      selectorRefreshKeyRef.current = `${identity}:${selectedServerKeyRef.current}`;
+      setSelectorVerifyingIdentity(''); return;
+    }
     const now = Date.now();
-    if (selectorRefreshRef.current.identity === identity && now - selectorRefreshRef.current.at < 30000) return;
-    selectorRefreshRef.current = { identity, at: now };
+    const previous = selectorRefreshRef.current;
+    if (previous.identity === identity && !previous.settled) {
+      // Coalesce NÃO marca a chave do selected novo: evidência do
+      // run em voo foi fechada pro selected antigo; quando o
+      // verifying limpar, o efeito vê a chave diferente e
+      // reavalia (throttle se completo, novo run se incompleto).
+      setSelectorVerifyingIdentity(identity);
+      return;
+    }
+    selectorRefreshKeyRef.current = `${identity}:${selectedServerKeyRef.current}`;
+    // Throttle de 30s só vale com evidência AINDA completa: hint novo
+    // (discovery em background) listado frio, health expirado ou BYSE
+    // frio sem decisão furam o throttle — senão reabrir mostrava lista
+    // parcial como final e o BYSE nunca era tentado de novo.
+    const healthNow = healthRef.current.identity === identity ? healthRef.current.servers : {};
+    // Warm negado por health unavailable fresco rebaixa já na abertura
+    // (inclusive BYSE quente, que nem entra na decisão): expirado o
+    // health, warm velho não ressuscita servidor negado no seletor.
+    demoteStoredHints(identity, healthNow);
+    const hintsNow = startupHintsRef.current.identity === identity ? startupHintsRef.current.hints : {};
+    const byseUndecided = !isAnimeMedia && !!hintsNow.srv_byse?.listed && !hintsNow.srv_byse?.warm &&
+      selectedServerKeyRef.current !== 'srv_byse' && selectedServerKeyRef.current !== 'srv_download' &&
+      Number(id) > 0 && !freshByseHealthDecides(identity);
+    const evidenceIncomplete = byseUndecided || selectorEvidenceProbeKeys(
+      serversRef.current.map(srv => srv.key), selectedServerKeyRef.current, hintsNow, healthNow, now,
+      { forceUnknown: true },
+    ).length > 0;
+    if (previous.identity === identity && previous.settled && now - previous.at < 30000 && !evidenceIncomplete) { setSelectorVerifyingIdentity(''); return; }
+    const run = { identity, at: now, settled: false };
+    selectorRefreshRef.current = run;
+    setSelectorVerifyingIdentity(identity);
     const cleanName = title ? title.split(/\s*-\s*(?:T\d|Temporada|\d+ª\s*Temp)/i)[0].trim() : '';
     const params = new URLSearchParams({ id, type: isSeries ? 'tv' : 'movie', s: String(season), e: String(episode), name: cleanName });
     void (async () => {
-      const fetchCandidates = async () => {
-        const candidatesDeadline = createDeadlineSignal(CLIENT_LOOKUP_DEADLINE_MS.selectorCandidates);
-        try {
-          const r = await fetch(getApiBaseUrl() + '/api/playback-candidates?' + params, { cache: 'no-store', signal: candidatesDeadline.signal });
-          const d = await r.json().catch(() => null);
-          if (r.ok && d?.identity === identity && healthIdentityRef.current === identity) {
+      // Completo só se candidates + TODAS as sondas + decisão BYSE
+      // assentaram NESTA identity: identity trocada no meio (e de
+      // volta), erro de rede ou BYSE sem decisão não armam o throttle
+      // de 30s — próxima abertura tenta de novo.
+      let complete = false;
+      try {
+        const fetchCandidates = async (): Promise<boolean> => {
+          const candidatesDeadline = createDeadlineSignal(CLIENT_LOOKUP_DEADLINE_MS.selectorCandidates);
+          try {
+            const r = await fetch(getApiBaseUrl() + '/api/playback-candidates?' + params, { cache: 'no-store', signal: candidatesDeadline.signal });
+            const d = await r.json().catch(() => null);
+            if (!r.ok || d?.identity !== identity || healthIdentityRef.current !== identity) return false;
             const current = startupHintsRef.current.identity === identity ? startupHintsRef.current.hints : {};
             const merged = demoteDeniedWarm(identity, mergeServerHintsPreservingWarm(current, d.servers || {}));
             startupHintsRef.current = { identity, hints: merged };
             setStartupHints(startupHintsRef.current);
+            return true;
+          } catch { return false; } finally { candidatesDeadline.clear(); }
+        };
+        const probeKeys = async (keys: string[]): Promise<boolean> => {
+          const results = await Promise.all(keys.map(async (key) => {
+            const healthDeadline = createDeadlineSignal(CLIENT_LOOKUP_DEADLINE_MS.selectorHealth);
+            try {
+              const r = await fetch(getApiBaseUrl() + '/api/playback-health?' + params + '&startup=1&servers=' + encodeURIComponent(key), { cache: 'no-store', signal: healthDeadline.signal });
+              const d = await r.json().catch(() => null);
+              const value = d?.servers?.[key];
+              if (!r.ok || d?.identity !== identity || !value || healthIdentityRef.current !== identity) return false;
+              const mergedHealth = { ...(healthRef.current.identity === identity ? healthRef.current.servers : {}), [key]: value };
+              healthRef.current = { identity, servers: mergedHealth };
+              setServerHealth({ identity, servers: mergedHealth });
+              demoteStoredHints(identity, mergedHealth);
+              return true;
+            } catch { return false; } finally { healthDeadline.clear(); }
+          }));
+          return results.every(Boolean);
+        };
+        const keysNeedingProbe = () => selectorEvidenceProbeKeys(
+          serversRef.current.map(srv => srv.key),
+          selectedServerKeyRef.current,
+          startupHintsRef.current.identity === identity ? startupHintsRef.current.hints : {},
+          healthRef.current.identity === identity ? healthRef.current.servers : {},
+          Date.now(), { forceUnknown: true },
+        );
+        // Candidates e sondas em PARALELO (antes candidates serial
+        // segurava as sondas: até 5s + orçamento do health somados —
+        // era parte da demora que o Near viu). Sonda quem já se sabe
+        // sem prova; depois do candidates, só quem ficou novo.
+        // BYSE listado frio não é prova (resolve pode dar 502 com fileId de
+        // catálogo — Harry Potter S1E1): decide resolvendo de verdade via
+        // prewarm e relê candidates; só entra no seletor se ficar warm.
+        // Selected relido da ref a cada chamada: o closure capturou o
+        // valor de antes do await e o usuário pode ter trocado no meio.
+        // Dispara JÁ se o hint frio já é conhecido (paralelo a candidates
+        // e sondas — serializar somava o resolve inteiro ao skeleton) e
+        // de novo depois do candidates se o hint só apareceu nele; o
+        // coalesce por identity impede duplicar. Skeleton só cai com a
+        // decisão assentada, senão o BYSE aparecia depois da lista.
+        let byseDecision: Promise<boolean> | null = null;
+        const startByseDecision = () => {
+          if (byseDecision) return byseDecision;
+          const selectedNow = selectedServerKeyRef.current;
+          const byseHint = startupHintsRef.current.identity === identity ? startupHintsRef.current.hints.srv_byse : undefined;
+          if (!isAnimeMedia && byseHint?.listed && !byseHint.warm && selectedNow !== 'srv_byse' && selectedNow !== 'srv_download' && Number(id) > 0 && !freshByseHealthDecides(identity)) {
+            byseDecision = warmByseAndRefreshHints(identity, {
+              id: Number(id), type: isSeries ? 'tv' : 'movie',
+              season: isSeries ? season : undefined, episode: isSeries ? episode : undefined,
+              name: cleanName,
+            });
           }
-        } catch {} finally { candidatesDeadline.clear(); }
-      };
-      await fetchCandidates();
-      if (healthIdentityRef.current !== identity) return;
-      // BYSE listado frio não é prova (resolve pode dar 502 com fileId de
-      // catálogo — Harry Potter S1E1): decide resolvendo de verdade via
-      // prewarm e relê candidates; só entra no seletor se ficar warm.
-      // Selected relido da ref: o closure capturou o valor de antes do
-      // await e o usuário pode ter trocado de servidor no meio.
-      const selectedNow = selectedServerKeyRef.current;
-      const byseHint = startupHintsRef.current.identity === identity ? startupHintsRef.current.hints.srv_byse : undefined;
-      if (!isAnimeMedia && byseHint?.listed && !byseHint.warm && selectedNow !== 'srv_byse' && selectedNow !== 'srv_download' && Number(id) > 0 && !freshByseHealthDecides(identity)) {
-        // Em paralelo aos probes abaixo; coalescido com o prewarm da
-        // abertura (mesma promise warmed+fetch, sem duplicar).
-        void warmByseAndRefreshHints(identity, {
-          id: Number(id), type: isSeries ? 'tv' : 'movie',
-          season: isSeries ? season : undefined, episode: isSeries ? episode : undefined,
-          name: cleanName,
-        });
+          return byseDecision;
+        };
+        const firstKeys = keysNeedingProbe();
+        const probed = new Set(firstKeys);
+        startByseDecision(); // em voo em paralelo; aguardado só no fim
+        const [candidatesOk, firstProbesOk] = await Promise.all([fetchCandidates(), probeKeys(firstKeys)]);
+        if (healthIdentityRef.current !== identity) return;
+        const remainingKeys = keysNeedingProbe().filter(key => !probed.has(key));
+        remainingKeys.forEach(key => probed.add(key));
+        // Decisão BYSE com teto: resolve pendurado não segura o
+        // skeleton pra sempre (fechar/reabrir coalescia no run
+        // unsettled). Timeout = incompleto, sem matar o prewarm de
+        // background compartilhado; próxima abertura tenta de novo.
+        const byseDecisionBounded = () => {
+          const decision = startByseDecision();
+          if (!decision) return Promise.resolve(true);
+          return Promise.race([
+            decision,
+            new Promise<boolean>((resolve) => { setTimeout(() => resolve(false), CLIENT_LOOKUP_DEADLINE_MS.selectorHealth); }),
+          ]);
+        };
+        const [byseOk, remainingProbesOk] = await Promise.all([
+          byseDecisionBounded(), probeKeys(remainingKeys),
+        ]);
+        // O fetch do warm BYSE pode revelar hint novo listado frio
+        // depois da rodada acima: sonda os recém-chegados antes de
+        // soltar o skeleton (limitado, sem loop de discovery).
+        let extraProbesOk = true;
+        for (let round = 0; round < 3; round++) {
+          if (healthIdentityRef.current !== identity) return;
+          const extraKeys = keysNeedingProbe().filter(key => !probed.has(key));
+          if (!extraKeys.length) break;
+          extraKeys.forEach(key => probed.add(key));
+          if (!await probeKeys(extraKeys)) extraProbesOk = false;
+        }
+        // Teto de rodadas não declara completo sem re-checar: hint
+        // novo listado frio, BYSE que só apareceu listado depois ou
+        // troca de selected no meio deixam evidência incompleta —
+        // throttle não arma e a próxima abertura tenta de novo.
+        const lateKeys = keysNeedingProbe().filter(key => !probed.has(key));
+        const lateByseHint = startupHintsRef.current.identity === identity ? startupHintsRef.current.hints.srv_byse : undefined;
+        const lateByseUndecided = !isAnimeMedia && !!lateByseHint?.listed && !lateByseHint?.warm &&
+          selectedServerKeyRef.current !== 'srv_byse' && selectedServerKeyRef.current !== 'srv_download' &&
+          Number(id) > 0 && !freshByseHealthDecides(identity);
+        complete = candidatesOk && firstProbesOk && remainingProbesOk && extraProbesOk && byseOk &&
+          lateKeys.length === 0 && !lateByseUndecided &&
+          healthIdentityRef.current === identity;
+      } catch {
+        complete = false;
+      } finally {
+        run.settled = true;
+        run.at = complete ? Date.now() : 0;
+        // Só a corrida vigente limpa o skeleton: refresh de identity
+        // antiga assentando não libera a verificação da nova.
+        if (selectorRefreshRef.current === run) {
+          setSelectorVerifyingIdentity(current => current === identity ? '' : current);
+        }
       }
-      if (healthIdentityRef.current !== identity) return;
-      const hints = startupHintsRef.current.identity === identity ? startupHintsRef.current.hints : {};
-      const health = healthRef.current.identity === identity ? healthRef.current.servers : {};
-      const keys = selectorEvidenceProbeKeys(serversRef.current.map(srv => srv.key), selectedNow, hints, health, Date.now(), { forceUnknown: true });
-      await Promise.all(keys.map(async (key) => {
-        const healthDeadline = createDeadlineSignal(CLIENT_LOOKUP_DEADLINE_MS.selectorHealth);
-        try {
-          const r = await fetch(getApiBaseUrl() + '/api/playback-health?' + params + '&startup=1&servers=' + encodeURIComponent(key), { cache: 'no-store', signal: healthDeadline.signal });
-          const d = await r.json().catch(() => null);
-          const value = d?.servers?.[key];
-          if (!r.ok || d?.identity !== identity || !value || healthIdentityRef.current !== identity) return;
-          const mergedHealth = { ...(healthRef.current.identity === identity ? healthRef.current.servers : {}), [key]: value };
-          healthRef.current = { identity, servers: mergedHealth };
-          setServerHealth({ identity, servers: mergedHealth });
-          demoteStoredHints(identity, mergedHealth);
-        } catch {} finally { healthDeadline.clear(); }
-      }));
     })();
   }, [effectiveMovieId, tmdbId, resolvedId, title, isSeries, isAnimeMedia, season, episode, selectedServerKey]);
+  const handleServersModalOpen = useCallback(() => {
+    selectorOpenRef.current = true;
+    refreshSelectorEvidence();
+  }, [refreshSelectorEvidence]);
+  const handleServersModalClose = useCallback(() => {
+    selectorOpenRef.current = false;
+    // Fechar não deixa loading preso (voz/lista) até o run assentar;
+    // reabrir em voo coalesce e o skeleton volta.
+    setSelectorVerifyingIdentity('');
+  }, []);
+  // Identity/selected trocou com o seletor aberto: a nova chave
+  // também verifica sob skeleton, em vez de mostrar lista parcial
+  // dela quando a corrida antiga assenta. A chave refrescada evita
+  // loop quando o run assenta incompleto. Seletor fechado: nada
+  // dispara, mas verifying de identity antiga não bloqueia a atual
+  // (loading sem identity travava até o comando de voz) — limpa; o
+  // finally do run antigo já não limpa o da nova.
+  useLayoutEffect(() => {
+    if (!isOpen) return;
+    if (!selectorOpenRef.current) {
+      if (selectorVerifyingIdentity && selectorVerifyingIdentity !== healthIdentity) {
+        setSelectorVerifyingIdentity('');
+      }
+      return;
+    }
+    if (selectorRefreshKeyRef.current !== `${healthIdentity}:${selectedServerKey}`) {
+      refreshSelectorEvidence();
+    }
+  }, [isOpen, healthIdentity, selectedServerKey, selectorVerifyingIdentity, refreshSelectorEvidence]);
 
   // Pré-aquecimento silencioso do PRÓXIMO episódio enquanto o usuário assiste uma série:
   // ao avançar (ex.: E7 -> E8), a fonte já chega quente sem travar na tela preta.
@@ -2397,19 +2580,19 @@ export function VideoPlayerModal({
       }
       return;
     }
-    // Intenção pausado/tocando capturada ANTES da troca: fonte nova
-    // não retoma tocando quem estava pausado. Vale p/ manual, p/
-    // fallback automático com pausa intencional vigente (erro com o
-    // vídeo pausado não autoplaya a fonte seguinte) e p/ guest com
-    // host pausado. Fallback de fonte tocando segue inalterado;
-    // pausedReady sozinho não conta (PLAY já pedido limpa o registro
-    // intencional e a fonte seguinte deve tocar).
-    const wasPausedManual = hasIntentionalPause() ||
-      (pausedAtRef.current !== null && hasPlayedRef.current) ||
-      (!automatic && (
-        pausedAtRef.current !== null ||
-        (hasPlayedRef.current && lastAdvanceRef.current.playing === false)
-      ));
+    // Troca MANUAL de servidor é intenção de assistir (Near,
+    // 2026-12-25: escolheu o StreamTape e ficou esperando apertar
+    // play, diferente dos outros servidores): a fonte nova dá play
+    // sozinha mesmo se a anterior estava pausada. Exceção só a sala:
+    // guest/host pausado não autoplaya por cima do transporte.
+    // Fallback AUTOMÁTICO segue respeitando a pausa: erro com o
+    // vídeo pausado não autoplaya a fonte seguinte; pausedReady
+    // sozinho não conta (PLAY já pedido limpa o registro intencional
+    // e a fonte seguinte deve tocar).
+    const watchPartyPaused = watchPartyRoleRef.current === "guest" && watchPartyHostPausedRef.current;
+    const wasPausedManual = automatic
+      ? hasIntentionalPause() || (pausedAtRef.current !== null && hasPlayedRef.current)
+      : watchPartyPaused;
     // Troca manual a partir de fonte confirmada: se a nova falhar
     // antes de confirmar, o fallback volta p/ ela primeiro.
     if (!automatic) {
@@ -6373,11 +6556,12 @@ export function VideoPlayerModal({
                 availableSeasons={availableSeasons}
                 activeServerKey={isOfflineMediaUrl ? "srv_download" : selectedServerKey}
                 onServerChange={handleServerSwitch}
-                onServersModalOpen={refreshSelectorEvidence}
-                serversLoading={!isOfflineMediaUrl && selectedServerKey !== "srv_download" && startupVerifiedIdentity !== healthIdentity}
+                onServersModalOpen={handleServersModalOpen}
+                onServersModalClose={handleServersModalClose}
+                serversLoading={!isOfflineMediaUrl && selectedServerKey !== "srv_download" && (startupVerifiedIdentity !== healthIdentity || selectorVerifyingIdentity !== '')}
                 serversList={isOfflineMediaUrl || selectedServerKey === "srv_download"
                   ? [{ key: "srv_download", label: "Download", name: "Download", badge: "Offline", audio: "unknown" as const }]
-                  : startupVerifiedIdentity !== healthIdentity ? [] : filterServersWithContent(servers, selectedServerKey, startupHints.identity === healthIdentity ? startupHints.hints : {}, serverHealth.identity === healthIdentity ? serverHealth.servers : {}).map(server => ({ ...server, audio: knownServerAudio(server.key), label: server.label + (serverHealth.identity === healthIdentity && playbackHealthState(serverHealth.servers, server.key) === 'unavailable' ? ' • Indisponível' : '') }))}
+                  : startupVerifiedIdentity !== healthIdentity || selectorVerifyingIdentity !== '' ? [] : filterServersWithContent(servers, selectedServerKey, startupHints.identity === healthIdentity ? startupHints.hints : {}, serverHealth.identity === healthIdentity ? serverHealth.servers : {}).map(server => ({ ...server, audio: knownServerAudio(server.key), label: server.label + (serverHealth.identity === healthIdentity && playbackHealthState(serverHealth.servers, server.key) === 'unavailable' ? ' • Indisponível' : '') }))}
                 onSeasonChange={handleSeasonChange}
                 episodesList={filteredSeasonEpisodes.length > 0 ? filteredSeasonEpisodes : (seasonData?.season_number === season ? seasonData.episodes : undefined)}
                 catalogVerifiedEpisodes={seasonData?.season_number === season ? seasonData.catalogVerifiedEpisodes : undefined}

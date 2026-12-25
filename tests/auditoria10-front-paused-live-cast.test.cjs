@@ -90,8 +90,9 @@ test('item 3 irmãos: guest/host pausado, episódio pausado, fallback pausado', 
   assert.match(modal, /watchPartyHostPausedRef\.current = watchParty\.role === "guest" && watchParty\.room\?\.state\.paused === true/);
   // Guest não reaplica pausa local contra host tocando.
   assert.match(modal, /watchPartyRoleRef\.current === "guest" && !watchPartyHostPausedRef\.current/);
-  // Troca de servidor (manual ou fallback) carrega a pausa intencional.
-  assert.match(modal, /const wasPausedManual = hasIntentionalPause\(\) \|\|/);
+  // Troca manual autoplaya (Near, 2026-12-25); fallback automático
+  // carrega a pausa intencional.
+  assert.match(modal, /const wasPausedManual = automatic\s*\n\s*\? hasIntentionalPause\(\) \|\|/);
   // Episódio pausado carrega; avanço automático/fim/assistir-agora não.
   const capture = modal.slice(modal.indexOf('const captureEpisodeSwitchPause'), modal.indexOf('const handleEpisodeChange'));
   assert.match(capture, /watchPartyHostPausedRef\.current/);

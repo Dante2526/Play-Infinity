@@ -91,7 +91,7 @@ test('7b: mseNative respeita pausa do usuário sem matar o autoplay inicial', ()
   assert.match(native, /if \(wasPaused \|\| userPauseIntent\)/);
   // Intenção atualizada pelos comandos da skin.
   assert.match(mixdrop, /case "PAUSE":\s*\n\s*userPauseIntent = true;/);
-  assert.match(mixdrop, /case "PLAY":\s*\n\s*userPauseIntent = false;/);
+  assert.match(mixdrop, /case "PLAY":\s*\n\s*if \(!v \|\| v\.isConnected === false\) break;\s*\n\s*userPauseIntent = false;/);
 });
 
 // ---------- Item 7c: guard MixDrop no frame_freeze da skin ----------

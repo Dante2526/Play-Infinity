@@ -147,11 +147,11 @@ test('troca de servidor: validar antes, no-op mesma chave, pausa, retorno, skele
   // Validação/no-op antes do epoch (mutação).
   assert.ok(head.indexOf('if (!srv) return;') < head.indexOf('++serverSelectionEpochRef'));
   assert.match(head, /serverKey === selectedServerKeyRef\.current && !errorRef\.current/);
-  // Pausa capturada antes da troca (auditoria 10): vale manual pausada,
-  // fallback automático com pausa intencional vigente e guest com host
-  // pausado — não é mais só "!automatic". pausedReady sozinho não conta
-  // (PLAY já pedido limpa o registro intencional).
-  assert.match(head, /const wasPausedManual = hasIntentionalPause\(\) \|\|\s*\n\s*\(pausedAtRef\.current !== null && hasPlayedRef\.current\) \|\|\s*\n\s*\(!automatic && \(/);
+  // Troca MANUAL é intenção de assistir (Near, 2026-12-25: escolheu
+  // StreamTape pausado e ficou esperando o play): fonte nova autoplaya.
+  // Fallback automático segue respeitando pausa intencional/pausado;
+  // guest com host pausado não autoplaya por cima da sala.
+  assert.match(head, /const wasPausedManual = automatic\s*\n\s*\? hasIntentionalPause\(\) \|\| \(pausedAtRef\.current !== null && hasPlayedRef\.current\)\s*\n\s*: watchPartyPaused;/);
   // Registro da fonte nova no pending; o intencional anterior não vaza.
   assert.match(modal, /pendingManualPauseRef\.current = wasPausedManual\s*\n\s*\? \{ identity: healthIdentityRef\.current, serverKey, requestedAtMs: Date\.now\(\), lastSentAtMs: 0 \}\s*\n\s*: null;\s*\n(?:\s*\/\/[^\n]*\n)*\s*intentionalPauseRef\.current = null;\s*\n\s*setPausedReady\(false\);/);
   assert.match(head, /if \(startupWasPending\) setStartupVerifiedIdentity\(healthIdentityRef\.current\);/);

@@ -82,15 +82,17 @@ test('item 7: volume 0 manual muta; preserveMuted não desmuta nem muta', () => 
   for (const rel of files) {
     assert.doesNotMatch(read(rel), /(volume|vol|volNext|volVal) > 0 && !\w*\.?preserveMuted/, rel);
   }
-  assert.match(read('server/routes/mixdrop.ts'), /if \(!e\.data\.preserveMuted\) art\.muted = \(volVal === 0\);/);
+  assert.match(read('server/routes/mixdrop.ts'), /if \(!e\.data\.preserveMuted\) \{ mseNativePrefsTouched\.muted = true; art\.muted = \(volVal === 0\); if \(!art\.muted\) \{ manualUnmutePending = (playInFlight|autoPlayInFlight); if \(pendingManualPlay && pendingManualPlay\.el && pendingManualPlay\.el\.isConnected === false\) pendingManualPlay = null; mutedFallbackEngaged = false; autoplayMutedWarningPosted = false; \} else \{ manualUnmutePending = false; mutedFallbackEngaged = false; \} \}/);
   assert.equal(count(read('server/routes/myembedRoutes.ts'), /muted = \(vol === 0\)/g), 4);
   assert.equal(count(read('server/routes/animeStreamRoutes.ts'), /muted = \(volNext === 0\)/g), 4);
   assert.match(read('server/routes/animeStreamRoutes.ts'), /if \(!e\.data\.preserveMuted\) muted = \(volume === 0\);/);
-  for (const rel of ['server/routes/saimoRoutes.ts', 'server/routes/streamtapeRoutes.ts',
+  for (const rel of ['server/routes/saimoRoutes.ts',
     'server/services/anidigitalResolver.ts', 'server/services/streamberryResolver.ts',
     'server/services/byse/core.ts']) {
     assert.match(read(rel), /if \(!d\.preserveMuted\) v\.muted = \(Math\.max\(0, Math\.min\(1, d\.volume\)\) === 0\);/, rel);
   }
+  // StreamTape: desmutar por volume também rearma aviso/fallback mudo.
+  assert.match(read('server/routes/streamtapeRoutes.ts'), /if \(!d\.preserveMuted\) \{ nativePrefsTouched\.muted = true; v\.muted = \(Math\.max\(0, Math\.min\(1, d\.volume\)\) === 0\); if \(!v\.muted\) \{ manualUnmutePending = (playInFlight|autoPlayInFlight); if \(v\.isConnected === false\) pendingManualPlay = false; mutedFallbackEngaged = false; mutedWarningPosted = false; \} else \{ manualUnmutePending = false; mutedFallbackEngaged = false; \} \}/);
   // Modelo que já estava certo: watchplayer e native.
   assert.match(read('server/routes/watchplayerRoutes.ts'), /if \(!e\.data\.preserveMuted\) v\.muted = \(vol === 0\);/);
   assert.match(read('server/routes/nativePlayerRoutes.ts'), /if \(!cmd\.preserveMuted\) video\.muted = \(cmd\.volume === 0\);/);

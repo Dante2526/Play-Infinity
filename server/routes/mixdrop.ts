@@ -464,6 +464,545 @@ const router = Router();
               // inicial/fallback cedo), e startPaused só cobre a abertura.
               var userPauseIntent = startPaused;
               var playbackEverStarted = false;
+              // Aviso mudo 1x por episódio de mute (ready, fallback
+              // MSE→nativo e PLAY compartilham): retry re-postava e o
+              // banner voltava depois do usuário ativar o som.
+              // Desmutar manual rearma o aviso. Só posta se segue mudo
+              // e tocando: desmute/pausa durante o play mudo em voo
+              // não gera banner de som com som ligado/pausado.
+              var autoplayMutedWarningPosted = false;
+              var postAutoplayMutedWarningOnce = function (el) {
+                // Pending vivo em OUTRO elemento ainda decide o
+                // desfecho (done pausa este e retrya o pendente):
+                // banner agora seria prematuro e consumiria o flag
+                // do post no momento certo (rodada 11).
+                if (pendingManualPlay && pendingManualPlay.el && pendingManualPlay.el !== el &&
+                    pendingManualPlay.el.isConnected !== false && pendingManualPlay.el.paused) return;
+                // Mudo pedido pelo usuário (MUTE/SET_MUTED/volume 0
+                // desarma o fallback, rodada 18) não gera banner:
+                // só o mudo do fallback de autoplay avisa.
+                if (!mutedFallbackEngaged || autoplayMutedWarningPosted || !el || el.isConnected === false || !el.muted || el.paused || userPauseIntent) return;
+                autoplayMutedWarningPosted = true;
+                try { window.parent.postMessage({ type: "WATCHPLAY_AUTOPLAY_MUTED" }, "*"); } catch (e) {}
+              };
+              // Pausa capturada no fallback MSE→nativo, mas VIVA: play
+              // manual depois da captura (PLAY/TOGGLE/overlay/seek com
+              // resume) limpa — wasPaused congelado no closure
+              // re-pausava a fonte que o usuário mandou tocar.
+              var wasPaused = false;
+              // Comando manual depois da captura das prefs do
+              // fallback: retry não restaura saved* por cima
+              // (re-mutava quem acabou de ativar o som). POR
+              // PROPRIEDADE: mexer só no volume não cancela restaurar
+              // rate/mudo salvos (e vice-versa).
+              var mseNativePrefsTouched = { rate: false, volume: false, muted: false };
+              // Fallback mudo acionado (qualquer caminho: ready,
+              // MSE→nativo, PLAY/TOGGLE): retry de prefs não desmuta
+              // por cima dele. Era local do attemptPlay — PLAY mutando
+              // não marcava e a restauração desmutava de volta.
+              var mutedFallbackEngaged = false;
+              // Play em voo ÚNICO p/ autoplay, MSE→nativo, ready,
+              // overlay e PLAY/TOGGLE manual: caminho manual chamava
+              // play() por fora da guarda, concorrendo com a tentativa
+              // em voo — a rejeição do segundo mutava o som pedido e
+              // postava banner. PLAY durante o voo vira intenção
+              // pendente: tentativa automática negada re-tenta COM som
+              // pelo gesto novo antes do fallback mudo; pausa durante
+              // o voo cancela pendente e fallback (não ressuscita).
+              var playInFlight = false;
+              // Voo ativo registrado (rodada 14): booleano sozinho não
+              // expunha manual/el/playFn/callbacks — play manual EM
+              // VOO na hora do fallback MSE→nativo (overlay/PLAY/
+              // TOGGLE/SEEK resume) não era pending nem armed, então
+              // wasPaused re-pausava a fonte nativa e o reject stale
+              // descartava onMutedFail/onSuccess (overlay travado
+              // sobre o vídeo tocando). Descriptor sincroniza com as
+              // mutações do voo (adoção/absorb/armed herdado).
+              var activePlayFlight = null;
+              var pendingManualPlay = null;
+              // Desmute manual durante o voo (UNMUTE/SET_MUTED false/
+              // volume>0/overlay): a rejeição da tentativa automática
+              // não pode re-mutar por cima dele — consome a intenção
+              // num retry COM som antes do fallback mudo (rodada 9).
+              var manualUnmutePending = false;
+              // Abort-retry armado tem geração e dono: sem isto, um
+              // retry que nunca assentou (load travado) ficava órfão
+              // no elemento e um canplay/seeked muito depois — já
+              // noutra tentativa/fonte — ressuscitava callbacks e
+              // intenção velhos. Só a geração mais recente vive;
+              // voo novo consome a armada (mesclando callbacks/
+              // intenção manual) e pausa desarma de verdade
+              // (listeners + timer), não só bloqueia na hora.
+              var abortRetryGeneration = 0;
+              var armedAbortRetry = null;
+              // Geração da FONTE: fallback MSE→nativo incrementa.
+              // Voo que nasceu na fase MSE e só rejeita depois do
+              // load() da fonte nativa é voo velho: não arma
+              // abort-retry, não adota pending e não cai no
+              // attemptMuted por cima da fonte nova (rodada 13) —
+              // só libera o voo e o done processa o pending
+              // (manual preservado ou tentativa nativa enfileirada).
+              var playSourceGeneration = 0;
+              var invalidateAbortRetry = function () {
+                abortRetryGeneration++;
+                var armed = armedAbortRetry;
+                armedAbortRetry = null;
+                if (armed && armed.disarm) armed.disarm();
+              };
+              var playWithMutedFallback = function (el, playFn, manual, onMutedFail, onSuccess, resumeMutedFallback, abortRetryCount) {
+                var isLiveEl = function (candidate) { return !!candidate && candidate.isConnected !== false; };
+                // Pending em elemento morto não suprime onMutedFail/
+                // abort-retry nem bloqueia o fallback do vivo: trata
+                // como ausente e limpa (rodada 9).
+                var hasLivePending = function () {
+                  if (pendingManualPlay && !isLiveEl(pendingManualPlay.el)) pendingManualPlay = null;
+                  return !!pendingManualPlay;
+                };
+                if (!isLiveEl(el)) return;
+                if (playInFlight) {
+                  // Automática COM callback também enfileira: MSE→nativo
+                  // durante voo do ready perdia o onMutedFail (overlay
+                  // nunca aparecia se o voo falhasse no mudo).
+                  if (manual || onMutedFail || onSuccess) {
+                    // Pendente novo MESCLA callbacks em vez de
+                    // sobrescrever: overlay clicado e PLAY da skin
+                    // durante o mesmo voo perdiam o onSuccess do
+                    // overlay (ficava sobre o vídeo tocando) ou o
+                    // onMutedFail do PLAY (overlay nunca voltava).
+                    var prevPending = hasLivePending() ? pendingManualPlay : null;
+                    var chainCb = function (a, b) {
+                      if (!a) return b;
+                      if (!b || a === b) return a;
+                      return function () { a(); b(); };
+                    };
+                    pendingManualPlay = {
+                      el: el, playFn: playFn,
+                      // Automática com callback enfileira SEM virar
+                      // gesto manual (rodada 13): pending guarda o
+                      // manual de quem enfileirou (mesclando com o
+                      // anterior); done/adoção só tratam como gesto
+                      // se manual de verdade.
+                      manual: !!(manual || (prevPending && prevPending.manual)),
+                      onMutedFail: chainCb(prevPending && prevPending.onMutedFail, onMutedFail),
+                      onSuccess: chainCb(prevPending && prevPending.onSuccess, onSuccess),
+                    };
+                  }
+                  return;
+                }
+                playInFlight = true;
+                var flightRecord = { el: el, playFn: playFn, manual: !!manual, onMutedFail: onMutedFail, onSuccess: onSuccess, callbacksPreserved: false };
+                activePlayFlight = flightRecord;
+                var syncActivePlayFlight = function () {
+                  if (activePlayFlight !== flightRecord) return;
+                  flightRecord.el = el;
+                  flightRecord.playFn = playFn;
+                  flightRecord.manual = !!manual;
+                  flightRecord.onMutedFail = onMutedFail;
+                  flightRecord.onSuccess = onSuccess;
+                };
+                var flightSourceGeneration = playSourceGeneration;
+                var isStaleFlight = function () { return flightSourceGeneration !== playSourceGeneration; };
+                var hasLiveManualPending = function () { return hasLivePending() && !!pendingManualPlay.manual; };
+                // Abort com pending só AUTOMÁTICO: absorve o pending
+                // (callbacks/elemento novos) neste voo e arma o
+                // abort-retry — sem isto o done retryava na hora,
+                // antes do seek/load assentar, promovendo a
+                // automática a gesto manual (rodada 13).
+                var absorbAutoPending = function () {
+                  if (!hasLivePending() || pendingManualPlay.manual) return;
+                  var pending = pendingManualPlay;
+                  pendingManualPlay = null;
+                  el = pending.el;
+                  playFn = pending.playFn;
+                  var chainAbsorb = function (a, b) {
+                    if (!a) return b;
+                    if (!b || a === b) return a;
+                    return function () { a(); b(); };
+                  };
+                  onMutedFail = chainAbsorb(onMutedFail, pending.onMutedFail);
+                  onSuccess = chainAbsorb(onSuccess, pending.onSuccess);
+                  syncActivePlayFlight();
+                };
+                // Falha terminal do attemptMuted com pendente só
+                // AUTOMÁTICO no MESMO elemento (rodada 18): absorve o
+                // pendente (callbacks encadeados) em vez de o done
+                // disparar outra rodada attempt→attemptMuted já
+                // sabidamente bloqueada — e o onMutedFail encadeado
+                // dispara 1x, sem overlay prematuro por cima do
+                // retry. Pendente em outro elemento vivo, manual ou
+                // pausa do usuário: done decide, sem absorver.
+                var absorbAutoPendingOnMutedFail = function () {
+                  if (!hasLivePending() || pendingManualPlay.manual || pendingManualPlay.el !== el || userPauseIntent || !isLiveEl(el) || !el.paused) return false;
+                  absorbAutoPending();
+                  return true;
+                };
+                // Manual de quem CHAMOU, capturado antes do órfão
+                // promover o voo (rodada 17): gesto novo zera o teto
+                // herdado; órfão preservado é continuação e conta.
+                var callerManual = !!manual;
+                // Pending órfão sem voo (rodada 15): fallback MSE→nativo
+                // com armed manual e SEM voo ativo grava pendingManualPlay
+                // e limpa o armed — mas a entrada só consumia o armed.
+                // O próximo voo (attemptPlay nativo automático ou PLAY
+                // novo) nascia com o pending vivo: AbortError pulava o
+                // armAbortRetry e retryava no meio do seek, NotAllowed
+                // adotava o pendente velho como gesto novo e attemptMuted
+                // suprimia onMutedFail/ciclo duplicado. Consome/mescla na
+                // entrada (como o armed): manual/callbacks do pendente
+                // vivo entram neste voo; el/playFn são os da chamada
+                // nova (elemento/fonte atuais); pendente morto cai sem
+                // mesclar callbacks.
+                if (hasLivePending()) {
+                  var orphanPending = pendingManualPlay;
+                  pendingManualPlay = null;
+                  manual = manual || !!orphanPending.manual;
+                  var chainOrphan = function (a, b) {
+                    if (!a) return b;
+                    if (!b || a === b) return a;
+                    return function () { a(); b(); };
+                  };
+                  onMutedFail = chainOrphan(orphanPending.onMutedFail, onMutedFail);
+                  onSuccess = chainOrphan(orphanPending.onSuccess, onSuccess);
+                  syncActivePlayFlight();
+                }
+                // Voo novo supersede o abort-retry armado: consome a
+                // geração (desarma listeners/timer) e herda intenção
+                // manual, teto de retries e callbacks vivos — sem
+                // isto o retry órfão disparava depois do desfecho
+                // deste voo, por cima de pausa/fonte nova. Quem
+                // consome o armed NA ENTRADA é a tentativa do retry
+                // (rodada 16): startPlayback/tryAutoPlay ouvem
+                // canplay/seeked ANTES do retry armado, então o voo
+                // deles desarmava o retry herdando retries sem +1 —
+                // o teto nunca avançava (retries preso em 0, overlay
+                // terminal nunca aparecia) e o resumeMuted do
+                // attemptMuted abortado se perdia (entrava attempt
+                // com som em vez de retomar mudo). Conta a tentativa
+                // e preserva resumeMuted se quem chamou não definiu.
+                if (armedAbortRetry) {
+                  var armedRetry = armedAbortRetry;
+                  armedAbortRetry = null;
+                  abortRetryGeneration++;
+                  if (armedRetry.disarm) armedRetry.disarm();
+                  if (isLiveEl(armedRetry.el)) {
+                    manual = manual || armedRetry.manual;
+                    // Gesto manual NOVO não herda o teto (rodada 17):
+                // PLAY/overlay/SEEK resume logo após aborts do autoplay
+                // nascia já no teto e um único AbortError desistia sem
+                // re-tentar. O +1 só conta quando a chamada automática
+                // preempta o retry armado no evento.
+                if (!callerManual) abortRetryCount = Math.max(abortRetryCount || 0, (armedRetry.retries || 0) + 1);
+                    if (resumeMutedFallback === undefined) resumeMutedFallback = !!armedRetry.resumeMuted;
+                    var chainArmed = function (a, b) {
+                      if (!a) return b;
+                      if (!b || a === b) return a;
+                      return function () { a(); b(); };
+                    };
+                    onMutedFail = chainArmed(armedRetry.onMutedFail, onMutedFail);
+                    onSuccess = chainArmed(armedRetry.onSuccess, onSuccess);
+                    syncActivePlayFlight();
+                  }
+                }
+                var done = function (ok) {
+                  playInFlight = false;
+                  if (activePlayFlight === flightRecord) activePlayFlight = null;
+                  // Desmute só vale pro voo em que aconteceu: flag
+                  // sobrevivendo ao settle vazava pro próximo PLAY e
+                  // duplicava a tentativa com som antes do mudo.
+                  manualUnmutePending = false;
+                  if (userPauseIntent && el && !el.paused) { try { el.pause(); } catch (e) {} }
+                  var pending = pendingManualPlay;
+                  pendingManualPlay = null;
+                  // Pendente em elemento já removido (reattach trocou o
+                  // <video>) não retrya nem declara sucesso no elemento
+                  // morto: só elemento vivo manda no desfecho.
+                  var pendingLive = !!(pending && isLiveEl(pending.el));
+                  var willRetry = !!(pendingLive && !userPauseIntent && pending.el.paused);
+                  // onSuccess só com reprodução de fato: pausa durante
+                  // o voo pausava o elemento aqui e o onSuccess do
+                  // overlay removia o botão mesmo pausado. Com retry
+                  // pendente, o sucesso desta tentativa ainda não é o
+                  // desfecho — callbacks esperam o retry assentar.
+                  if (!willRetry) {
+                    // Voo stale não dispara onSuccess (rodada 16).
+                    if (ok && !userPauseIntent && isLiveEl(el) && !el.paused && onSuccess && !flightRecord.callbacksPreserved && !isStaleFlight()) onSuccess();
+                    if (pendingLive && !userPauseIntent && !pending.el.paused && pending.onSuccess) pending.onSuccess();
+                    // Status intermediário pausado antes do retry
+                    // pendente fazia o modal ler pausa/gesto no meio
+                    // da troca: só o desfecho final reporta.
+                    try { sendStatus(); } catch (e) {}
+                  } else {
+                    if (pending.el !== el && el && !el.paused) { try { el.pause(); } catch (e) {} }
+                    var chainDone = function (a, b) {
+                      if (!a) return b;
+                      if (!b || a === b) return a;
+                      return function () { a(); b(); };
+                    };
+                    // Callback do voo original só mescla se o elemento
+                    // dele segue vivo: morto não manda no desfecho do
+                    // retry vivo (rodada 11). Voo stale também não
+                    // (rodada 16): manual MSE pausado pelo usuário não
+                    // foi preservado no fallback; PLAY nativo novo
+                    // enfileirou pending e o done stale encadeava
+                    // onMutedFail/onSuccess do voo cancelado no voo
+                    // novo (overlay duplicado/travado).
+                    var originalLive = isLiveEl(el) && !flightRecord.callbacksPreserved && !isStaleFlight();
+                    // Voo manual vivo não rebaixa pra automático só
+                    // porque o pendente é automático (rodada 18):
+                    // activePlayFlight.manual=false perdia a intenção
+                    // e os callbacks encadeados num fallback MSE→nativo
+                    // durante o retry (wasPaused re-pausava a fonte).
+                    playWithMutedFallback(pending.el, pending.playFn, !!(pending.manual || (originalLive && manual)),
+                      chainDone(originalLive ? onMutedFail : null, pending.onMutedFail),
+                      chainDone(originalLive ? onSuccess : null, pending.onSuccess));
+                  }
+                };
+                // AbortError é interrupção (seek/load), não bloqueio de
+                // autoplay: não muta, não posta banner e não mostra
+                // overlay — re-tenta quando o seek/load assentar
+                // (canplay/seeked), no máximo 2x. Pausa do usuário
+                // (userPauseIntent) nunca ressuscita.
+                var armAbortRetry = function (resumeMuted) {
+                  var retries = abortRetryCount || 0;
+                  // Geração nova invalida qualquer retry armado antes
+                  // (órfão de tentativa anterior): desarma o velho e
+                  // herda intenção/callbacks/teto dele se ainda vivo.
+                  var generation = ++abortRetryGeneration;
+                  if (armedAbortRetry) {
+                    var previousRetry = armedAbortRetry;
+                    armedAbortRetry = null;
+                    if (previousRetry.disarm) previousRetry.disarm();
+                    if (isLiveEl(previousRetry.el)) {
+                      manual = manual || previousRetry.manual;
+                      retries = Math.max(retries, previousRetry.retries || 0);
+                      // Resume mudo do retry anterior não se perde
+                      // ao re-armar (rodada 16): a retomada segue
+                      // mudo se o fallback continua engajado.
+                      resumeMuted = resumeMuted || !!previousRetry.resumeMuted;
+                      var chainPrevious = function (a, b) {
+                        if (!a) return b;
+                        if (!b || a === b) return a;
+                        return function () { a(); b(); };
+                      };
+                      onMutedFail = chainPrevious(previousRetry.onMutedFail, onMutedFail);
+                      onSuccess = chainPrevious(previousRetry.onSuccess, onSuccess);
+                    }
+                  }
+                  if (retries >= 2) {
+                    // Teto do abort-retry é terminal: sem isto o
+                    // onMutedFail do PLAY/MSE morria e o overlay nunca
+                    // aparecia. Com voo novo em andamento, enfileira
+                    // os callbacks no pending em vez de declarar a
+                    // falha por cima de quem pode tocar.
+                    if (!userPauseIntent && isLiveEl(el) && el.paused && onMutedFail) {
+                      if (playInFlight) playWithMutedFallback(el, playFn, manual, onMutedFail, onSuccess);
+                      else if (hasLivePending()) {
+                        var chainCeil = function (a, b) {
+                          if (!a) return b;
+                          if (!b || a === b) return a;
+                          return function () { a(); b(); };
+                        };
+                        pendingManualPlay.onMutedFail = chainCeil(pendingManualPlay.onMutedFail, onMutedFail);
+                        pendingManualPlay.onSuccess = chainCeil(pendingManualPlay.onSuccess, onSuccess);
+                      } else onMutedFail();
+                    }
+                    return;
+                  }
+                  if (userPauseIntent || !isLiveEl(el) || !el.paused) return;
+                  // Já pronto (readyState>=3, sem seek) NÃO é motivo
+                  // pra desistir: era exatamente o caso em que o
+                  // retry tinha que acontecer (seek/load assentou
+                  // antes da rejeição) e a fonte ficava pausada
+                  // esperando o dedo. O teto de 400ms abaixo
+                  // re-tenta com readyState>=2.
+                  var fired = false;
+                  var retryTimer = null;
+                  var disarm = function () {
+                    if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
+                    try {
+                      el.removeEventListener('canplay', retry);
+                      el.removeEventListener('seeked', retry);
+                      el.removeEventListener('loadeddata', retry);
+                    } catch (e) {}
+                  };
+                  var retry = function () {
+                    if (fired) return;
+                    fired = true;
+                    disarm();
+                    // Geração velha não ressuscita: voo novo/pausa/
+                    // retry mais novo já consumiu ou invalidou esta.
+                    if (generation !== abortRetryGeneration) return;
+                    if (armedAbortRetry && armedAbortRetry.generation === generation) armedAbortRetry = null;
+                    // Retry armado na fase MSE não dispara na fonte
+                    // nativa (fallback já invalidou; guarda dupla).
+                    if (flightSourceGeneration !== playSourceGeneration) return;
+                    // Tentativa nova já em voo supersede o retry, mas
+                    // os callbacks dele não morrem: enfileira no
+                    // pending (done só re-tenta se seguir pausado, sem
+                    // duplicar play se o voo novo tocar).
+                    if (!userPauseIntent && playInFlight && isLiveEl(el) && (manual || onMutedFail || onSuccess)) {
+                      playWithMutedFallback(el, playFn, manual, onMutedFail, onSuccess);
+                    } else if (!userPauseIntent && !playInFlight && isLiveEl(el) && el.paused) {
+                      // Desmute manual enquanto o retry estava armado:
+                      // retoma COM som, não re-muta (rodada 9).
+                      var resume = resumeMuted && el.muted && mutedFallbackEngaged;
+                      if (resumeMuted && !resume) manualUnmutePending = false;
+                      playWithMutedFallback(el, playFn, manual, onMutedFail, onSuccess, resume, retries + 1);
+                    }
+                  };
+                  armedAbortRetry = {
+                    generation: generation, sourceGeneration: flightSourceGeneration, el: el, playFn: playFn, manual: manual,
+                    onMutedFail: onMutedFail, onSuccess: onSuccess,
+                    retries: retries, resumeMuted: !!resumeMuted, disarm: disarm,
+                  };
+                  try {
+                    el.addEventListener('canplay', retry);
+                    el.addEventListener('seeked', retry);
+                    el.addEventListener('loadeddata', retry);
+                  } catch (e) {
+                    if (armedAbortRetry && armedAbortRetry.generation === generation) armedAbortRetry = null;
+                    return;
+                  }
+                  // Seeked/canplay podem ter passado antes da rejeição
+                  // assentar: teto curto re-tenta se já está pronto.
+                  retryTimer = setTimeout(function () {
+                    retryTimer = null;
+                    if (!fired && generation === abortRetryGeneration && isLiveEl(el) && el.readyState >= 2 && !el.seeking) retry();
+                  }, 400);
+                };
+                var attemptMuted = function () {
+                  // Elemento pode ter desconectado durante o attempt:
+                  // não muta nem toca elemento morto (playFn pode ser
+                  // art.play() do elemento novo) — done decide pending.
+                  if (!isLiveEl(el)) { done(false); return; }
+                  // Já mudo antes do fallback = mudo do usuário/
+                  // salvo, não do autoplay (rodada 18): não engaja
+                  // nem gera banner. Engajado de antes segue true.
+                  if (!el.muted) mutedFallbackEngaged = true;
+                  mseNativePrefsTouched.muted = true;
+                  el.muted = true;
+                  var mp;
+                  try { mp = playFn(); } catch (e) {
+                    if (isStaleFlight()) { done(false); return; }
+                    // Desmute durante o voo mudo (voz/slider, sem PLAY):
+                    // uma tentativa com som antes do onMutedFail.
+                    // Pendente só automático não bloqueia o retry com
+                    // som do desmute manual (rodada 18): só pendente
+                    // MANUAL assume o desfecho, igual ao attempt.
+                    if (!(e && e.name === "AbortError") && manualUnmutePending && isLiveEl(el) && !el.muted && !userPauseIntent && !hasLiveManualPending()) {
+                      manualUnmutePending = false;
+                      manual = true;
+                      syncActivePlayFlight();
+                      attempt(true);
+                      return;
+                    }
+                    var abortSync = e && e.name === "AbortError" && !hasLiveManualPending();
+                    if (!abortSync && !(e && e.name === "AbortError")) absorbAutoPendingOnMutedFail();
+                    var failSync = !abortSync && onMutedFail && !userPauseIntent && isLiveEl(el) && el.paused && !hasLivePending();
+                    if (abortSync) absorbAutoPending();
+                    done(false);
+                    if (abortSync) armAbortRetry(true);
+                    if (failSync) onMutedFail();
+                    return;
+                  }
+                  if (!mp || typeof mp.then !== "function") { if (mutedFallbackEngaged) postAutoplayMutedWarningOnce(el); done(true); return; }
+                  mp.then(function () { if (mutedFallbackEngaged) postAutoplayMutedWarningOnce(el); done(true); }, function (err) {
+                    if (isStaleFlight()) { done(false); return; }
+                    // AbortError (seek/load interrompeu o play mudo) não
+                    // é bloqueio: overlay/banner não aparecem e o retry
+                    // pós-seek/load retoma mudo (banner só se tocar).
+                    // Pausa durante o voo ou PLAY pendente assumindo:
+                    // overlay/fallback do attempt velho não aparece.
+                    var aborted = err && err.name === "AbortError";
+                    if (!aborted && manualUnmutePending && isLiveEl(el) && !el.muted && !userPauseIntent && !hasLiveManualPending()) {
+                      manualUnmutePending = false;
+                      manual = true;
+                      syncActivePlayFlight();
+                      attempt(true);
+                      return;
+                    }
+                    if (!aborted) absorbAutoPendingOnMutedFail();
+                    var fail = !aborted && onMutedFail && !userPauseIntent && isLiveEl(el) && el.paused && !hasLivePending();
+                    var retryAbort = aborted && !hasLiveManualPending();
+                    if (retryAbort) absorbAutoPending();
+                    done(false);
+                    if (retryAbort) armAbortRetry(true);
+                    if (fail) onMutedFail();
+                  });
+                };
+                var attempt = function (isManualRetry) {
+                  var p;
+                  try { p = playFn(); } catch (e) {
+                    if (isStaleFlight()) { done(false); return; }
+                    var abortSync = e && e.name === "AbortError" && !hasLiveManualPending();
+                    if (abortSync) absorbAutoPending();
+                    done(false);
+                    if (abortSync) armAbortRetry(false);
+                    return;
+                  }
+                  if (!p || typeof p.then !== "function") { if (el.muted && mutedFallbackEngaged) postAutoplayMutedWarningOnce(el); done(true); return; }
+                  p.then(function () { if (el.muted && mutedFallbackEngaged) postAutoplayMutedWarningOnce(el); done(true); }, function (err) {
+                    if (isStaleFlight()) { done(false); return; }
+                    if (err && err.name === "AbortError" && !userPauseIntent && !hasLiveManualPending()) {
+                      absorbAutoPending();
+                      done(false);
+                      armAbortRetry(false);
+                      return;
+                    }
+                    if (userPauseIntent || !err || err.name !== "NotAllowedError") { done(false); return; }
+                    var pendingAdopt = pendingManualPlay;
+                    // Pending NOVO durante o retry adotado também é
+                    // adotado (rodada 9): exigir !isManualRetry fazia
+                    // o attemptMuted re-mutar por cima do PLAY/desmute
+                    // novo. Sem pending novo não há loop: a adoção
+                    // consome o pendente.
+                    // Pending já mudo também adota: exigir !muted
+                    // jogava o gesto manual no attemptMuted, que
+                    // ligava mutedFallbackEngaged e postava banner
+                    // por um mudo que já era do usuário/fallback.
+                    // Adoção consome o pendente, sem loop. Só pending
+                    // MANUAL adota como gesto (rodada 13): automática
+                    // com callback espera o done e retrya como
+                    // automática, sem repetir attempt com som como se
+                    // fosse gesto novo do usuário.
+                    if (pendingAdopt && pendingAdopt.manual && isLiveEl(pendingAdopt.el)) {
+                      var pending = pendingAdopt;
+                      pendingManualPlay = null;
+                      var adoptOriginalLive = isLiveEl(el);
+                      el = pending.el;
+                      playFn = pending.playFn;
+                      manual = true;
+                      // Callbacks do pendente mesclam com os da
+                      // tentativa automática: substituir perdia o
+                      // onSuccess/onMutedFail de quem começou o voo.
+                      var chainAdopt = function (a, b) {
+                        if (!a) return b;
+                        if (!b || a === b) return a;
+                        return function () { a(); b(); };
+                      };
+                      onMutedFail = chainAdopt(adoptOriginalLive ? onMutedFail : null, pending.onMutedFail);
+                      onSuccess = chainAdopt(adoptOriginalLive ? onSuccess : null, pending.onSuccess);
+                      syncActivePlayFlight();
+                      manualUnmutePending = false;
+                      attempt(true);
+                      return;
+                    }
+                    if (pendingAdopt && !isLiveEl(pendingAdopt.el)) pendingManualPlay = null;
+                    // Desmute manual sem PLAY pendente (volume/UNMUTE
+                    // durante o voo): retry COM som 1x antes de mutar.
+                    if (manualUnmutePending && isLiveEl(el) && !el.muted) {
+                      manualUnmutePending = false;
+                      manual = true;
+                      syncActivePlayFlight();
+                      attempt(true);
+                      return;
+                    }
+                    attemptMuted();
+                  });
+                };
+                if (resumeMutedFallback && el.muted && mutedFallbackEngaged) attemptMuted();
+                else { if (resumeMutedFallback) manualUnmutePending = false; attempt(manual); }
+              };
               // Seek pedido antes do loadedmetadata (readyState 0 ou
               // duration 0/NaN): diferir e aplicar no loadedmetadata/
               // canplay/durationchange, como BYSE/Saimo/StreamTape.
@@ -497,7 +1036,8 @@ const router = Router();
                 } catch (e) { try { v.currentTime = t; } catch (e2) {} }
                 if (resumePlay && v.paused && !userPauseIntent) {
                   userPauseIntent = false;
-                  try { var pp = v.play(); if (pp && pp.catch) pp.catch(function () {}); } catch (e) {}
+                  wasPaused = false;
+                  playWithMutedFallback(v, function () { return v.play(); }, true);
                 }
                 return true;
               }
@@ -647,17 +1187,88 @@ const router = Router();
                 if (shouldPostDiagnostic) {
                   try { window.parent.postMessage({ type: "WATCHPLAY_DIAGNOSTIC", provider: "srv_mixdrop", reason: mseDiagnosticReason(effectiveReason), nativeFallback: true }, "*"); } catch (e) {}
                 }
+                // Troca de fonte invalida o abort-retry armado na
+                // fase MSE (rodada 13): retry velho disparava no
+                // loadeddata/canplay da fonte nativa — inclusive
+                // dando play sozinho com wasPaused sem intenção do
+                // usuário — carregando retries/callbacks da fase
+                // anterior. Intenção MANUAL (pending ou retry
+                // armado) não morre: vira pending manual pro voo
+                // nativo consumir; pending só automático é da fase
+                // velha e a tentativa nativa o supersede.
+                playSourceGeneration++;
+                var preservedManualPlay = !!(pendingManualPlay && pendingManualPlay.manual &&
+                  pendingManualPlay.el && pendingManualPlay.el.isConnected !== false);
+                // Play manual EM VOO (rodada 14): não é pending nem
+                // armed — sem preservar aqui, wasPaused virava true
+                // (playbackEverStarted + el.paused) e o attemptPlay
+                // nativo pausava em vez de tocar; o load() abortava
+                // o voo e o done stale descartava manual/callbacks
+                // (onSuccess do overlay nunca removia o overlay).
+                // Vira pending manual com callbacks mesclados;
+                // callbacksPreserved impede o done stale de mesclar
+                // os originais de novo (duplicaria). Pausa do usuário
+                // depois do gesto não ressuscita.
+                if (activePlayFlight && activePlayFlight.manual && !userPauseIntent &&
+                    activePlayFlight.el && activePlayFlight.el.isConnected !== false) {
+                  var chainActive = function (a, b) {
+                    if (!a) return b;
+                    if (!b || a === b) return a;
+                    return function () { a(); b(); };
+                  };
+                  // Só mescla callbacks do pending se ele foi
+                  // preservado de verdade (rodada 15): pendente
+                  // automático da fase MSE velha (descartado abaixo)
+                  // ou de elemento morto encadeava onMutedFail/
+                  // onSuccess no pending manual novo. el/playFn do
+                  // voo ativo capturados em locais: closure fallback
+                  // não pode reler o mutável activePlayFlight depois.
+                  var prevPendingForActive = preservedManualPlay ? pendingManualPlay : null;
+                  var activeFlightEl = activePlayFlight.el;
+                  var activeFlightPlayFn = activePlayFlight.playFn;
+                  pendingManualPlay = {
+                    el: preservedManualPlay ? pendingManualPlay.el : activeFlightEl,
+                    playFn: preservedManualPlay ? pendingManualPlay.playFn : (activeFlightPlayFn || function () { return activeFlightEl.play(); }),
+                    manual: true,
+                    onMutedFail: chainActive(activePlayFlight.onMutedFail, prevPendingForActive && prevPendingForActive.onMutedFail),
+                    onSuccess: chainActive(activePlayFlight.onSuccess, prevPendingForActive && prevPendingForActive.onSuccess),
+                  };
+                  activePlayFlight.callbacksPreserved = true;
+                  preservedManualPlay = true;
+                }
+                if (armedAbortRetry && armedAbortRetry.manual && armedAbortRetry.el &&
+                    armedAbortRetry.el.isConnected !== false) {
+                  var armedManual = armedAbortRetry;
+                  if (preservedManualPlay) {
+                    var chainPreserved = function (a, b) {
+                      if (!a) return b;
+                      if (!b || a === b) return a;
+                      return function () { a(); b(); };
+                    };
+                    pendingManualPlay.onMutedFail = chainPreserved(armedManual.onMutedFail, pendingManualPlay.onMutedFail);
+                    pendingManualPlay.onSuccess = chainPreserved(armedManual.onSuccess, pendingManualPlay.onSuccess);
+                  } else {
+                    pendingManualPlay = {
+                      el: armedManual.el, playFn: armedManual.playFn || function () { return armedManual.el.play(); },
+                      manual: true, onMutedFail: armedManual.onMutedFail, onSuccess: armedManual.onSuccess,
+                    };
+                    preservedManualPlay = true;
+                  }
+                }
+                invalidateAbortRetry();
+                if (pendingManualPlay && !pendingManualPlay.manual) pendingManualPlay = null;
                 if (window.__piMseEngine) {
                   try { window.__piMseEngine.destroy(); } catch (e) {}
                   window.__piMseEngine = null;
                 }
                 // Pausa vigente ANTES de src/load (load reseta o elemento):
-                // intenção do usuário, ou el.paused depois de já ter tocado
-                // (pausa da recovery/holding não é do usuário). Antes só
-                // startPaused contava — fallback MSE após pausa do usuário
-                // dava play sozinho.
+                // intenção viva do usuário (userPauseIntent nasce de
+                // startPaused e PLAY/TOGGLE atualizam), ou el.paused
+                // depois de já ter tocado (pausa da recovery/holding não
+                // é do usuário). startPaused cru é stale: PLAY antes do
+                // fallback limpava a intenção e o capture re-pausava.
                 var recoveryHolding = typeof bufferRecovery !== 'undefined' && bufferRecovery && bufferRecovery.holding;
-                var wasPaused = startPaused || userPauseIntent || (!!el.paused && playbackEverStarted && !recoveryHolding);
+                wasPaused = !preservedManualPlay && (userPauseIntent || (!!el.paused && playbackEverStarted && !recoveryHolding));
                 // Seek diferido pendente vence a posição atual (que
                 // ainda é a antiga/0 antes do metadata). Sem pendente,
                 // initialResumeAt só vale enquanto nada tocou (posição
@@ -679,44 +1290,91 @@ const router = Router();
                 var savedRate = (el && el.playbackRate) || 1;
                 var savedVolume = el && typeof el.volume === 'number' ? el.volume : 1;
                 var savedMuted = !!(el && el.muted);
+                mseNativePrefsTouched = { rate: false, volume: false, muted: false };
+                // Fallback mudo que engajou na fase MSE e segue mudo
+                // continua engajado na fonte nativa (rodada 13):
+                // zerar aqui perdia o aviso — restorePrefs reaplica
+                // savedMuted, o play nativo resolve sem
+                // NotAllowedError e tocava mudo sem banner. Desmute
+                // do usuário (savedMuted false) ou mudo dele
+                // (engaged false) não gera aviso. Banner não reseta:
+                // mesmo episódio de mute.
+                mutedFallbackEngaged = mutedFallbackEngaged && savedMuted;
                 if (el) {
                   el.src = mseAttachUrl || videoUrl;
                   try { el.load(); } catch (e) {}
-                  var started = false;
-                  var startPlayback = function () {
-                    if (started) return;
-                    started = true;
-                    if (pos > 1) {
-                      if (typeof bufferRecovery !== 'undefined' && bufferRecovery && bufferRecovery.command) {
-                        try { bufferRecovery.command('SEEK'); } catch (e) {}
-                      }
-                      try { el.currentTime = clampMixdropSeekTarget(pos, el.duration, posEndMargin); } catch (e) {}
-                    }
-                    try { el.playbackRate = savedRate; el.volume = savedVolume; el.muted = savedMuted; } catch (e) {}
-                    // userPauseIntent relido aqui: pausa pedida entre o
-                    // load e o canplay também segura o play.
+                  // Seek uma vez, play em toda chance (irmão do
+                  // StreamTape): play() após o seek de retomada pode
+                  // rejeitar AbortError e o once antigo deixava a
+                  // fonte pronta pausada esperando o dedo.
+                  var seekApplied = false;
+                  // Prefs restauram UMA vez, POR PROPRIEDADE e mesmo
+                  // com play em voo: propriedade mexida durante o voo
+                  // fica (touched), as outras restauram já — esperar
+                  // o voo assentar perdia a restauração quando o
+                  // playing desarmava os listeners. Com fallback mudo
+                  // acionado, só o muted não restaura (desmutar ali só
+                  // faria o play ser negado de novo).
+                  var prefsRestored = false;
+                  var restorePrefs = function () {
+                    // Prefs restauram ANTES da pausa e mesmo já
+                    // tocando: load() resetou o rate e fonte pausada
+                    // (ou já em reprodução no canplay, sem passar pelo
+                    // attemptPlay) nunca restaurava — tocava em 1x/
+                    // volume errado e o playing desarmava os listeners.
+                    if (prefsRestored) return;
+                    prefsRestored = true;
+                    try {
+                      if (!mseNativePrefsTouched.rate) el.playbackRate = savedRate;
+                      if (!mseNativePrefsTouched.volume) el.volume = savedVolume;
+                      if (!mseNativePrefsTouched.muted && !mutedFallbackEngaged) el.muted = savedMuted;
+                    } catch (e) {}
+                  };
+                  var attemptPlay = function () {
+                    restorePrefs();
                     if (wasPaused || userPauseIntent) {
                       try { el.pause(); } catch (e) {}
                       return;
                     }
-                    var p = el.play();
-                    if (p && p.catch) {
-                      p.catch(function (err) {
-                        if (!err || err.name !== "NotAllowedError") return;
-                        el.muted = true;
-                        el.play().then(function () {
-                          try { window.parent.postMessage({ type: "WATCHPLAY_AUTOPLAY_MUTED" }, "*"); } catch (e) {}
-                          sendStatus();
-                        }).catch(function () {
-                          if (window.artInstance && window.artInstance.play) {
-                            window.artInstance.play().catch(function () {});
-                          }
-                        });
-                      });
-                    }
+                    playWithMutedFallback(el, function () { return el.play(); }, false, function () {
+                      if (window.artInstance && window.artInstance.play) {
+                        window.artInstance.play().catch(function () {});
+                      }
+                    });
                   };
-                  el.addEventListener('loadedmetadata', startPlayback, { once: true });
-                  el.addEventListener('canplay', startPlayback, { once: true });
+                  var startPlayback = function () {
+                    if (!seekApplied) {
+                      seekApplied = true;
+                      if (pos > 1) {
+                        if (typeof bufferRecovery !== 'undefined' && bufferRecovery && bufferRecovery.command) {
+                          try { bufferRecovery.command('SEEK'); } catch (e) {}
+                        }
+                        try { el.currentTime = clampMixdropSeekTarget(pos, el.duration, posEndMargin); } catch (e) {}
+                      }
+                    }
+                    // Prefs mesmo se já tocando (PLAY/ready venceu o
+                    // canplay): sem isto o restore dependia de estar
+                    // pausado e o playing desarmava sem restaurar.
+                    restorePrefs();
+                    // userPauseIntent relido aqui: pausa pedida entre o
+                    // load e o canplay também segura o play. Retry usa o
+                    // mesmo attemptPlay: AbortError do seek não perde o
+                    // fallback mudo se o retry for negado por autoplay.
+                    if (el.paused) attemptPlay();
+                  };
+                  // Desarma ao tocar: seek/canplay futuros (scrub com
+                  // pausa, stall) não podem re-disparar play sozinho.
+                  var disarmStartPlayback = function () {
+                    restorePrefs();
+                    el.removeEventListener('loadedmetadata', startPlayback);
+                    el.removeEventListener('canplay', startPlayback);
+                    el.removeEventListener('seeked', startPlayback);
+                    el.removeEventListener('playing', disarmStartPlayback);
+                  };
+                  el.addEventListener('loadedmetadata', startPlayback);
+                  el.addEventListener('canplay', startPlayback);
+                  el.addEventListener('seeked', startPlayback);
+                  el.addEventListener('playing', disarmStartPlayback);
                   if (el.readyState >= 2) {
                     startPlayback();
                   }
@@ -857,8 +1515,8 @@ const router = Router();
                             armMseDeadline(4500);
                           };
                           video.addEventListener('play', mseParkHandler);
-                          document.addEventListener('visibilitychange', mseParkHandler);
-                          window.addEventListener('online', mseParkHandler);
+                          try { document.addEventListener('visibilitychange', mseParkHandler); } catch (e) {}
+                          try { window.addEventListener('online', mseParkHandler); } catch (e) {}
                         };
                         var armMseDeadline = function (delayMs) {
                           var timerId = setTimeout(function () {
@@ -1124,21 +1782,12 @@ const router = Router();
                   v.setAttribute("referrerpolicy", "no-referrer");
                   v.setAttribute("playsinline", "true");
                 }
-                if (${req.query.paused === '1'} || userPauseIntent) { art.pause(); return; }
-                // Autoplay com fallback: tenta com som, se navegador bloquear, tenta mudo
-                art.play().catch(function(err) {
-                  if (!err || err.name !== "NotAllowedError") return;
-                  console.log("[MixDrop] Autoplay com som bloqueado pelo navegador, tentando mudo...");
-                  art.muted = true;
-                  art.play().then(function() {
-                    console.log("[MixDrop] Autoplay mudo funcionando — aguardando clique do usuário pra ativar som");
-                    // Avisa o parent que precisa de interação do usuário pra ativar som
-                    window.parent.postMessage({ type: "WATCHPLAY_STATUS", muted: true, paused: false, readyState: 4 }, "*");
-                    window.parent.postMessage({ type: "WATCHPLAY_AUTOPLAY_MUTED" }, "*");
-                  }).catch(function() {
-                    console.log("[MixDrop] Autoplay bloqueado mesmo mudo — esperando interação do usuário");
-                  });
-                });
+                // userPauseIntent já nasce do paused=1 e é vivo: PLAY
+                // antes do ready limpa e o ready não re-pausa por cima.
+                if (userPauseIntent) { art.pause(); return; }
+                // Autoplay com fallback pelo helper único (em voo,
+                // banner e engaged compartilhados com PLAY/MSE→nativo).
+                playWithMutedFallback(v, function () { return art.play(); }, false);
               });
 
               art.on("play", sendStatus);
@@ -1435,13 +2084,19 @@ const router = Router();
                 overlay.appendChild(btn);
                 overlay.addEventListener("click", function() {
                   userPauseIntent = false;
+                  wasPaused = false;
+                  mseNativePrefsTouched.muted = true;
                   art.muted = false;
-                  art.play().then(function() {
+                  manualUnmutePending = playInFlight;
+                  if (pendingManualPlay && pendingManualPlay.el && pendingManualPlay.el.isConnected === false) pendingManualPlay = null;
+                  mutedFallbackEngaged = false;
+                  autoplayMutedWarningPosted = false;
+                  var ov = art.video || document.querySelector("video");
+                  playWithMutedFallback(ov, function () { return art.play(); }, true, null, function() {
                     _playBlocked = false;
                     overlay.remove();
-                    sendStatus();
                     console.log("[MixDrop] Play iniciado por clique do usuário");
-                  }).catch(function() {});
+                  });
                 });
                 document.body.appendChild(overlay);
               }
@@ -1485,6 +2140,8 @@ const router = Router();
 
                 if (e.data.type === "TOGGLE_PLAY" && bufferRecovery.holding) {
                   userPauseIntent = true;
+                  pendingManualPlay = null;
+                  invalidateAbortRetry();
                   bufferRecovery.command("PAUSE");
                   art.pause();
                   sendStatus();
@@ -1493,64 +2150,43 @@ const router = Router();
                 bufferRecovery.command(String(e.data.type || ""));
                 switch (e.data.type) {
                   case "PLAY":
+                    if (!v || v.isConnected === false) break;
                     userPauseIntent = false;
+                    wasPaused = false;
                     _playBlocked = false;
                     var existingOv = document.getElementById("mixdrop-play-overlay");
                     if (existingOv) existingOv.remove();
                     if (v) {
-                      v.play().then(function() {
-                        sendStatus();
-                      }).catch(function(err) {
-                        if (!err || err.name !== "NotAllowedError") return;
-                        v.muted = true;
-                        return v.play().then(function() {
-                          window.parent.postMessage({ type: "WATCHPLAY_AUTOPLAY_MUTED" }, "*");
-                          sendStatus();
-                        }).catch(function() {
-                          _playBlocked = true;
-                          showPlayOverlay();
-                          sendStatus();
-                        });
+                      playWithMutedFallback(v, function () { return v.play(); }, true, function() {
+                        _playBlocked = true;
+                        showPlayOverlay();
                       });
                     }
                     break;
                   case "PAUSE":
                     userPauseIntent = true;
+                    pendingManualPlay = null;
+                    invalidateAbortRetry();
                     if (art) art.pause();
                     else if (v) v.pause();
                     sendStatus();
                     break;
                   case "TOGGLE_PLAY":
                     if (_playBlocked) { showPlayOverlay(); return; }
-                    if (v) {
+                    if (v && v.isConnected !== false) {
                       userPauseIntent = !v.paused;
+                      if (v.paused) wasPaused = false;
                       if (!v.paused) {
+                        pendingManualPlay = null;
+                        invalidateAbortRetry();
                         if (art) art.pause();
                         else v.pause();
                         sendStatus();
                       } else {
-                        var playPromise = art ? art.play() : v.play();
-                        if (playPromise && typeof playPromise.then === "function") {
-                          playPromise.then(function() {
-                            sendStatus();
-                          }).catch(function(err) {
-                            if (!err || err.name !== "NotAllowedError") {
-                              sendStatus();
-                              return;
-                            }
-                            v.muted = true;
-                            v.play().then(function() {
-                              window.parent.postMessage({ type: "WATCHPLAY_AUTOPLAY_MUTED" }, "*");
-                              sendStatus();
-                            }).catch(function() {
-                              _playBlocked = true;
-                              showPlayOverlay();
-                              sendStatus();
-                            });
-                          });
-                        } else {
-                          sendStatus();
-                        }
+                        playWithMutedFallback(v, function () { return art ? art.play() : v.play(); }, true, function() {
+                          _playBlocked = true;
+                          showPlayOverlay();
+                        });
                       }
                     }
                     break;
@@ -1575,7 +2211,7 @@ const router = Router();
                       // Clamp só com duration > 0 (duration 0 zerava o
                       // alvo) e aplicação diferida sem metadata; o
                       // resumePlay espera o seek pousar.
-                      if (e.data.resumePlay) userPauseIntent = false;
+                      if (e.data.resumePlay) { userPauseIntent = false; wasPaused = false; }
                       requestSeek(t, 0, !!(e.data.resumePlay && v && v.paused));
                       sendStatus();
                     }
@@ -1592,28 +2228,50 @@ const router = Router();
                     break;
                   case "SET_VOLUME":
                     if (typeof e.data.volume === "number") {
+                      mseNativePrefsTouched.volume = true;
                       var volVal = Math.max(0, Math.min(1, e.data.volume));
                       window.__piMixdropVolumeSet = true;
                       if (art) {
                         art.volume = volVal;
                         // Volume 0 manual muta; preserveMuted (restore
                         // automático) não desmuta nem muta.
-                        if (!e.data.preserveMuted) art.muted = (volVal === 0);
+                        if (!e.data.preserveMuted) { mseNativePrefsTouched.muted = true; art.muted = (volVal === 0); if (!art.muted) { manualUnmutePending = playInFlight; if (pendingManualPlay && pendingManualPlay.el && pendingManualPlay.el.isConnected === false) pendingManualPlay = null; mutedFallbackEngaged = false; autoplayMutedWarningPosted = false; } else { manualUnmutePending = false; mutedFallbackEngaged = false; } }
                       } else if (v) {
                         v.volume = volVal;
-                        if (!e.data.preserveMuted) v.muted = (volVal === 0);
+                        if (!e.data.preserveMuted) { mseNativePrefsTouched.muted = true; v.muted = (volVal === 0); if (!v.muted) { manualUnmutePending = playInFlight; if (pendingManualPlay && pendingManualPlay.el && pendingManualPlay.el.isConnected === false) pendingManualPlay = null; mutedFallbackEngaged = false; autoplayMutedWarningPosted = false; } else { manualUnmutePending = false; mutedFallbackEngaged = false; } }
                       }
                       sendStatus();
                     }
                     break;
+                  case "MUTE":
+                    manualUnmutePending = false;
+                    mutedFallbackEngaged = false;
+                    mseNativePrefsTouched.muted = true;
+                    if (art) art.muted = true;
+                    else if (v) v.muted = true;
+                    sendStatus();
+                    break;
+                  case "UNMUTE":
+                    manualUnmutePending = playInFlight;
+                    if (pendingManualPlay && pendingManualPlay.el && pendingManualPlay.el.isConnected === false) pendingManualPlay = null;
+                    mseNativePrefsTouched.muted = true;
+                    if (art) art.muted = false;
+                    else if (v) v.muted = false;
+                    mutedFallbackEngaged = false;
+                    autoplayMutedWarningPosted = false;
+                    sendStatus();
+                    break;
                   case "SET_MUTED":
                   case "setMuted":
+                    mseNativePrefsTouched.muted = true;
                     if (art) art.muted = !!e.data.muted;
                     else if (v) v.muted = !!e.data.muted;
+                    if (!e.data.muted) { manualUnmutePending = playInFlight; if (pendingManualPlay && pendingManualPlay.el && pendingManualPlay.el.isConnected === false) pendingManualPlay = null; mutedFallbackEngaged = false; autoplayMutedWarningPosted = false; } else { manualUnmutePending = false; mutedFallbackEngaged = false; }
                     sendStatus();
                     break;
                   case "SET_PLAYBACK_RATE":
                     if (typeof e.data.rate === "number") {
+                      mseNativePrefsTouched.rate = true;
                       if (art) art.playbackRate = e.data.rate;
                       else if (v) v.playbackRate = e.data.rate;
                       sendStatus();

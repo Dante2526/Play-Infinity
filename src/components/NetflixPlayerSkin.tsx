@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useCallback, useMemo } from "react";
+import React, { useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo } from "react";
 import {
   Gauge,
   Layers,
@@ -154,6 +154,9 @@ export interface NetflixPlayerSkinProps {
   serversLoading?: boolean;
   /** Abrir o modal Áudio+Servidor pede refresh da evidência ao modal. */
   onServersModalOpen?: () => void;
+  /** Fechar o modal Áudio+Servidor avisa o modal: refresh de evidência
+   * não dispara com o seletor fechado (troca de episódio em voo). */
+  onServersModalClose?: () => void;
   iframeRef: React.RefObject<HTMLIFrameElement | null>;
   onBrightnessChange?: (brightness: number) => void;
   isCam?: boolean;
@@ -338,6 +341,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   serversList,
   serversLoading = false,
   onServersModalOpen,
+  onServersModalClose,
   nextMovieInfo = null,
   onPlayNextMovie,
   onPlaybackPausedChange,
@@ -737,14 +741,39 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   const selectedServerBtnRef = useRef<HTMLButtonElement | null>(null);
   const activeDrawerEpisodeRef = useRef<HTMLButtonElement | null>(null);
 
+  // Callbacks em refs: identidade instável do pai (selected/episódio
+  // mudando com o seletor aberto) não pode rodar cleanup→close→open,
+  // re-disparando refresh e puxando o scroll de volta ao selecionado.
+  const serversModalOpenRef = useRef(onServersModalOpen);
+  serversModalOpenRef.current = onServersModalOpen;
+  const serversModalCloseRef = useRef(onServersModalClose);
+  serversModalCloseRef.current = onServersModalClose;
+  const serversScrolledForOpenRef = useRef(false);
+  useLayoutEffect(() => {
+    if (!showAudioSubtitleModal) {
+      serversScrolledForOpenRef.current = false;
+      serversModalCloseRef.current?.();
+      return;
+    }
+    serversModalOpenRef.current?.();
+    return () => {
+      serversModalCloseRef.current?.();
+    };
+  }, [showAudioSubtitleModal]);
+  // Scroll até o selecionado só quando a lista existe (pós-skeleton:
+  // durante a verificação o botão nem renderiza e o rAF da abertura
+  // se perdia), 1x por abertura — troca de selected/lista com o
+  // seletor aberto não puxa o scroll de volta.
   useEffect(() => {
-    if (!showAudioSubtitleModal) return;
-    onServersModalOpen?.();
+    if (!showAudioSubtitleModal || serversLoading || serversScrolledForOpenRef.current) return;
     const rafId = requestAnimationFrame(() => {
-      selectedServerBtnRef.current?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+      if (selectedServerBtnRef.current) {
+        serversScrolledForOpenRef.current = true;
+        selectedServerBtnRef.current.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+      }
     });
     return () => cancelAnimationFrame(rafId);
-  }, [showAudioSubtitleModal, onServersModalOpen]);
+  }, [showAudioSubtitleModal, serversLoading, serversList]);
 
   useEffect(() => {
     if (!showEpisodeDrawer) return;

@@ -164,7 +164,7 @@ test('episode advancement remains available independently of the removed Vizer p
     // pra evidência de um episódio não vazar pro próximo.
     assertStrict.match(modalSrc, /const mergedHints=demoteDeniedWarm\(identity,startupHintsRef\.current\.identity===identity\?mergeServerHintsPreservingWarm\(startupHintsRef\.current\.hints,result\.hints\):result\.hints\);\s*startupHintsRef\.current=\{identity,hints:mergedHints\};setStartupHints\(startupHintsRef\.current\);/);
     assertStrict.match(modalSrc, /normalizeVisibleServerKey\(selectedServerKey,\s*serversRef\.current\)/);
-    assertStrict.match(skinSrc, /selectedServerBtnRef\.current\?\.scrollIntoView/);
+    assertStrict.match(skinSrc, /selectedServerBtnRef\.current\.scrollIntoView/);
   });
 
   nodeTest('seletor segura skeleton até verificação concluir, sem lista completa nem fallback', () => {
@@ -176,9 +176,9 @@ test('episode advancement remains available independently of the removed Vizer p
     // nesse estado (nenhum botão de servidor exposto).
     // Download offline não espera verificação de rede (só ele aparece);
     // streaming segue skeleton até verificar, sem lista completa.
-    assertStrict.match(modalSrc, /serversLoading=\{!isOfflineMediaUrl && selectedServerKey !== "srv_download" && startupVerifiedIdentity !== healthIdentity\}/);
+    assertStrict.match(modalSrc, /serversLoading=\{!isOfflineMediaUrl && selectedServerKey !== "srv_download" && \(startupVerifiedIdentity !== healthIdentity \|\| selectorVerifyingIdentity !== ''\)\}/);
     assertStrict.match(modalSrc, /serversList=\{isOfflineMediaUrl \|\| selectedServerKey === "srv_download"\s*\? \[\{ key: "srv_download"/);
-    assertStrict.match(modalSrc, /: startupVerifiedIdentity !== healthIdentity \? \[\] : filterServersWithContent\(/);
+    assertStrict.match(modalSrc, /: startupVerifiedIdentity !== healthIdentity \|\| selectorVerifyingIdentity !== '' \? \[\] : filterServersWithContent\(/);
     // Marca verificado: sucesso, sem selecionado terminal e erro não-cancelado.
     assertStrict.ok((modalSrc.match(/setStartupVerifiedIdentity\(identity\)/g) || []).length >= 3);
     assertStrict.match(modalSrc, /if\(epoch===serverSelectionEpochRef\.current&&!controller\.signal\.aborted\)setStartupVerifiedIdentity\(identity\);/);

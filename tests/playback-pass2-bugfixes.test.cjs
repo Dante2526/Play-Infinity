@@ -25,17 +25,17 @@ test('Bug 2 (Pass 2): Seriesflix/vidsrc removido (blacklist) — sem rotas nem e
   assert.doesNotMatch(read('server.ts'), /vidsrc/);
 });
 
-test('Bug 3 (Pass 2): MixDrop passa initialTime ao MSE e mseNative (MixDrop + StreamTape) tem guarda anti-duplo startPlayback', () => {
+test('Bug 3 (Pass 2): MixDrop passa initialTime ao MSE e mseNative (MixDrop + StreamTape) seek uma vez, play re-tenta', () => {
   const mixdrop = read('server/routes/mixdrop.ts');
   assert.match(mixdrop, /var initialResumeAt = \$\{Math\.max\(0, Number\(req\.query\.t\) \|\| 0\)\};/);
   assert.match(mixdrop, /initialTime:\s*initialResumeAt > 2 \? initialResumeAt : 0/);
-  assert.match(mixdrop, /var started = false;\s*var startPlayback = function \(\) \{\s*if \(started\) return;\s*started = true;/);
+  assert.match(mixdrop, /var seekApplied = false;[\s\S]*?var startPlayback = function \(\) \{/);
   // Bateria Drive item 7b: pausa do usuário (userPauseIntent/wasPaused), não só startPaused inicial.
   assert.match(mixdrop, /var userPauseIntent = startPaused;/);
   assert.match(mixdrop, /if \(wasPaused \|\| userPauseIntent\)/);
 
   const streamtape = read('server/routes/streamtapeRoutes.ts');
-  assert.match(streamtape, /var started = false;\s*var startPlayback = function \(\) \{\s*if \(started\) return;\s*started = true;/);
+  assert.match(streamtape, /var seekApplied = false;[\s\S]*?var startPlayback = function \(\) \{/);
 });
 
 test('Bug 4 (Pass 2): Saimo possui idle timeout por chunk e X-Accel-Buffering: no', () => {
@@ -73,7 +73,7 @@ test('Bug 5 (Pass 2): NetflixPlayerSkin trata seek reverso via seekOriginTimeRef
   assert.match(byse, /if \(d\.type === "SET_VOLUME"[\s\S]{0,200}if \(!d\.preserveMuted\) v\.muted = \(Math\.max\(0, Math\.min\(1, d\.volume\)\) === 0\)/);
 
   const mixdrop = read('server/routes/mixdrop.ts');
-  assert.match(mixdrop, /case "SET_VOLUME":[\s\S]{0,600}if \(!e\.data\.preserveMuted\) art\.muted = \(volVal === 0\)/);
+  assert.match(mixdrop, /case "SET_VOLUME":[\s\S]{0,600}if \(!e\.data\.preserveMuted\) \{ mseNativePrefsTouched\.muted = true; art\.muted = \(volVal === 0\); if \(!art\.muted\) \{ manualUnmutePending = (playInFlight|autoPlayInFlight); if \(pendingManualPlay && pendingManualPlay\.el && pendingManualPlay\.el\.isConnected === false\) pendingManualPlay = null; mutedFallbackEngaged = false; autoplayMutedWarningPosted = false; \} else \{ manualUnmutePending = false; mutedFallbackEngaged = false; \} \}/);
 
   const scrapers = read('server/routes/animeStreamRoutes.ts');
   assert.match(scrapers, /case "SET_VOLUME":[\s\S]{0,360}if \(!e\.data\.preserveMuted\) art\.muted = \(volNext === 0\)/);
