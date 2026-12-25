@@ -104,9 +104,13 @@ export function isAutoplayBlockedMessage(msgType: unknown): boolean {
 export function shouldHoldStartupWatchdog(input: {
   awaitingGesture: boolean;
   playbackConfirmed: boolean;
-  /** Pausa intencional já confirmada pronta (metadados + paused):
-   * fallback trocaria o servidor escolhido por cima da pausa. Antes
-   * da confirmação o watchdog segue valendo (fonte morta não prende). */
+  /** Pausa intencional vigente, com ou sem metadados: fallback
+   * trocaria o servidor por cima da pausa pedida (inclusive pausa
+   * antes do loadedmetadata ou pausedReady invalidado pelo load
+   * nativo pós-MSE). Quem chama rearma a checagem — play/expiração
+   * do registro volta a julgar a fonte, sem prender pra sempre. */
+  intentionalPause?: boolean;
+  /** Alias legado de intentionalPause. */
   intentionalPausedReady?: boolean;
   /** Wrapper renovando a fonte por dentro (BYSE: resolve fresco com
    * deadline próprio de 45s + guarda de 15s e erro fatal ao fim):
@@ -122,12 +126,22 @@ export function shouldHoldStartupWatchdog(input: {
    * chama sonda a volta (online+visível) e concede a graça de retorno
    * antes de comutar — a fonte atual prova-se com rede de volta. */
   offline?: boolean;
+  /** Graça do gesto de play (fireGestureGrace) ainda vigente: o
+   * watchdog não pode julgar a fonte antes dela — a graça pós-pausa
+   * de 4,5s vencia antes dos 8s do gesto e matava fonte saudável
+   * que o gesto ainda estava provando. */
+  gestureGrace?: boolean;
   /** Aba/app oculto: timers e carregamento estrangulados pelo SO não
    * provam fonte morta (mesma regra do stall da skin). Segura e
    * rearma igual ao offline; PiP tocando já confirmou reprodução. */
   documentHidden?: boolean;
 }): boolean {
-  if (input.intentionalPausedReady) return true;
+  // Startup já provado: nenhum hold segura mais nada. Sem isto,
+  // pausa intencional DEPOIS de tocar mantinha main/fast rearmando
+  // poll de 5s pelo filme inteiro (loop de rearm + timers vazando).
+  if (input.playbackConfirmed) return false;
+  if (input.intentionalPause || input.intentionalPausedReady) return true;
+  if (input.gestureGrace) return true;
   if (input.renewing) return true;
   if ((input.offline || input.documentHidden) && !input.playbackConfirmed) return true;
   return input.awaitingGesture && !input.playbackConfirmed;

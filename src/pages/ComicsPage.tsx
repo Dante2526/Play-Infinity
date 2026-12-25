@@ -1,6 +1,7 @@
 import React, {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -13,8 +14,6 @@ import {
   ChevronRight,
   Crown,
   Loader2,
-  Maximize,
-  Minimize,
   Minus,
   Plus,
   RefreshCw,
@@ -43,6 +42,13 @@ import {
   type HqProgressEntry,
   type HqProgressStore,
 } from "../services/hqProgress";
+import {
+  captureFocalPoint,
+  displayedImageRect,
+  focalScrollDelta,
+  type FocalPoint,
+  type FocalRect,
+} from "../services/hqReaderZoom";
 
 type HqId = string | number;
 /** Fonte do item: HQ Now (quadrinhos) ou Jon/MangaLivre (mangás). */
@@ -474,18 +480,37 @@ function Reader({
     const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
     return () => window.clearInterval(timer);
   }, [session.accessUntil]);
-  const [isFullscreen, setIsFullscreen] = useState(false);
   const overlayRef = useRef<HTMLDivElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const pageRefs = useRef<Array<HTMLElement | null>>([]);
   const pinchRef = useRef<{
     distance: number;
     zoom: number;
+    focal: FocalPoint | null;
+  } | null>(null);
+  // Foco pendente: aplicado no useLayoutEffect do zoom, DEPOIS que o
+  // layout novo existe. Aplicar em rAF logo após o setZoom corria o
+  // risco de medir/rolar com o layout velho — o scroll era clampado
+  // no máximo antigo (em 100% horizontal, zero) e o zoom grudava no
+  // canto em vez de focar onde os dedos estavam.
+  const pendingFocalRef = useRef<{
+    focal: FocalPoint;
     centerX: number;
     centerY: number;
-    scrollLeft: number;
-    scrollTop: number;
+    mode: HqReaderMode;
+    chapterId: HqId;
+    targetZoom: number;
   } | null>(null);
+  // Sequência do foco pendente: pinça que vai e volta ao zoom
+  // commitado no mesmo lote (2 -> 2,1 -> 2) faz o React sofrer
+  // bailout no setZoom (estado final igual) e o useLayoutEffect
+  // chaveado só por [zoom] nunca rodava — o pendente ficava preso e
+  // o pan seguinte aplicava foco velho ou nenhum. O seq muda a cada
+  // foco agendado e força o layout effect a julgar o pendente no
+  // layout final, mesmo com bailout do zoom.
+  const [focalSeq, setFocalSeq] = useState(0);
+  const contentRef = useRef<HTMLDivElement | null>(null);
+  const horizontalPageRef = useRef<HTMLElement | null>(null);
   const lastTapRef = useRef<{ at: number; x: number; y: number } | null>(null);
   const singleTapTimerRef = useRef<number | null>(null);
   const suppressClickUntilRef = useRef(0);
@@ -499,8 +524,123 @@ function Reader({
   modeRef.current = mode;
   const currentPageRef = useRef(currentPage);
   currentPageRef.current = currentPage;
+  const chapterIdRef = useRef(chapter.id);
+  chapterIdRef.current = chapter.id;
+  const dragXRef = useRef(dragX);
+  dragXRef.current = dragX;
 
   const clampZoom = useCallback((value: number) => Math.min(3, Math.max(1, value)), []);
+
+  // Retângulo do conteúdo de fato exibido, em coordenadas de tela:
+  // horizontal mede a imagem dentro da folha (letterbox do
+  // object-contain em 100% fora da conta); vertical mede a coluna
+  // sem o padding fixo do topo/fundo, que não escala com o zoom.
+  const focalRect = useCallback((): FocalRect | null => {
+    if (modeRef.current === "horizontal") {
+      const figure = horizontalPageRef.current;
+      if (!figure) return null;
+      const img = figure.querySelector("img");
+      const box = (img ?? figure).getBoundingClientRect();
+      const rect = img
+        ? displayedImageRect(box, img.naturalWidth, img.naturalHeight)
+        : { left: box.left, top: box.top, width: box.width, height: box.height };
+      // Swipe em andamento desloca o palco: o retângulo focal é o
+      // do conteúdo SEM o arrasto (pós-snap, que é onde o foco vai
+      // ser aplicado). Quem captura precisa descontar o mesmo
+      // arrasto do centro dos dedos (captureFocalAt) — retângulo
+      // sem arrasto com centro arrastado contava o dragX duas
+      // vezes e o zoom focava dragX/width ao lado do ponto real.
+      return { ...rect, left: rect.left - dragXRef.current };
+    }
+    const column = contentRef.current;
+    if (!column) return null;
+    const rect = column.getBoundingClientRect();
+    const style = window.getComputedStyle(column);
+    const padTop = Number.parseFloat(style.paddingTop) || 0;
+    const padBottom = Number.parseFloat(style.paddingBottom) || 0;
+    return {
+      left: rect.left,
+      top: rect.top + padTop,
+      width: rect.width,
+      height: Math.max(1, rect.height - padTop - padBottom),
+    };
+  }, []);
+
+  // Captura na mesma convenção do focalRect (conteúdo sem arrasto):
+  // o centro dos dedos/toque está sobre o conteúdo ARRASTADO, então
+  // desconta o dragX dele antes de virar fração. O centro guardado
+  // no pendente continua o de tela (alvo pós-snap do applyFocal).
+  const captureFocalAt = useCallback((clientX: number, clientY: number) => {
+    const dragOffset = modeRef.current === "horizontal" ? dragXRef.current : 0;
+    return captureFocalPoint(focalRect(), clientX - dragOffset, clientY);
+  }, [focalRect]);
+
+  const applyFocal = useCallback((pending: NonNullable<typeof pendingFocalRef.current>) => {
+    const root = scrollRef.current;
+    if (!root) return;
+    const { dx, dy } = focalScrollDelta(focalRect(), pending.focal, pending.centerX, pending.centerY);
+    root.scrollLeft += dx;
+    root.scrollTop += dy;
+  }, [focalRect]);
+
+  // Zoom ancorado num ponto da tela (toque duplo, botões, teclado):
+  // captura a fração do conteúdo sob o ponto e agenda o foco pra
+  // depois do layout novo. Sem mudança de zoom, nada fica pendente
+  // pra vazar pro próximo zoom alheio.
+  const queueZoomWithFocal = useCallback((
+    nextZoom: number,
+    pending: NonNullable<typeof pendingFocalRef.current>,
+  ) => {
+    pendingFocalRef.current = pending;
+    setZoom(nextZoom);
+    setFocalSeq((value) => value + 1);
+  }, []);
+
+  const zoomAtPoint = useCallback((nextZoomRaw: number, clientX: number, clientY: number) => {
+    const nextZoom = clampZoom(nextZoomRaw);
+    if (nextZoom === zoomRef.current && !pendingFocalRef.current) return;
+    const focal = captureFocalAt(clientX, clientY);
+    if (!focal) {
+      pendingFocalRef.current = null;
+      setZoom(nextZoom);
+      return;
+    }
+    queueZoomWithFocal(nextZoom, {
+      focal, centerX: clientX, centerY: clientY,
+      mode: modeRef.current, chapterId: chapterIdRef.current, targetZoom: nextZoom,
+    });
+  }, [captureFocalAt, clampZoom, queueZoomWithFocal]);
+
+  // Zoom vigente p/ gesto novo: alvo pendente ainda não commitado
+  // vence o zoom renderizado. Clique/tecla rápido (dois +0,25 antes
+  // do re-render) calculava os dois sobre o mesmo zoomRef e o
+  // segundo passo se perdia; toque duplo idem (não alternava).
+  const effectiveZoom = useCallback(
+    () => pendingFocalRef.current?.targetZoom ?? zoomRef.current,
+    [],
+  );
+
+  const zoomBy = useCallback((delta: number) => {
+    const root = scrollRef.current;
+    if (!root) {
+      pendingFocalRef.current = null;
+      setZoom((value) => clampZoom(value + delta));
+      return;
+    }
+    const rect = root.getBoundingClientRect();
+    zoomAtPoint(effectiveZoom() + delta, rect.left + rect.width / 2, rect.top + rect.height / 2);
+  }, [clampZoom, effectiveZoom, zoomAtPoint]);
+
+  useLayoutEffect(() => {
+    const pending = pendingFocalRef.current;
+    if (!pending) return;
+    // Pendente de zoom ainda não commitado (fila à frente deste
+    // render) espera o próximo: aplicar agora mediria layout velho.
+    if (pending.targetZoom !== zoom) return;
+    pendingFocalRef.current = null;
+    if (pending.mode !== modeRef.current || pending.chapterId !== chapterIdRef.current) return;
+    applyFocal(pending);
+  }, [zoom, focalSeq, applyFocal]);
 
   const showControls = useCallback(() => {
     setControlsVisible(true);
@@ -521,6 +661,8 @@ function Reader({
   }, [openingChapter, showControls]);
 
   const changeMode = useCallback((next: HqReaderMode) => {
+    pendingFocalRef.current = null;
+    pinchRef.current = null;
     setMode(next);
     setDragX(0);
     showControls();
@@ -532,6 +674,8 @@ function Reader({
   }, [session.profileId, session.uid, showControls]);
 
   useEffect(() => {
+    pendingFocalRef.current = null;
+    pinchRef.current = null;
     setCurrentPage(Math.min(Math.max(0, session.initialPage), Math.max(0, pageCount - 1)));
     setZoom(1);
     setPageErrors({});
@@ -546,11 +690,6 @@ function Reader({
     overlayRef.current?.focus({ preventScroll: true });
     const previousOverflow = document.body.style.overflow;
     document.body.style.overflow = "hidden";
-    const onFullscreen = () => {
-      setIsFullscreen(Boolean(document.fullscreenElement));
-      showControls();
-    };
-    document.addEventListener("fullscreenchange", onFullscreen);
     // App instalado: status bar some durante toda a leitura (plugin
     // nativo já usado pelo player de vídeo) e volta ao fechar. O
     // reforço periódico cobre a barra transitória que fica "presa"
@@ -564,12 +703,10 @@ function Reader({
     }
     return () => {
       document.body.style.overflow = previousOverflow;
-      document.removeEventListener("fullscreenchange", onFullscreen);
       if (enforceTimer) window.clearInterval(enforceTimer);
       if (Capacitor.isNativePlatform()) void StatusBar.show().catch(() => undefined);
-      if (document.fullscreenElement) void document.exitFullscreen().catch(() => undefined);
     };
-  }, [showControls]);
+  }, []);
 
   const onPageChangeRef = useRef(onPageChange);
   onPageChangeRef.current = onPageChange;
@@ -624,6 +761,7 @@ function Reader({
   useEffect(() => {
     if (previousModeRef.current === mode) return;
     previousModeRef.current = mode;
+    pendingFocalRef.current = null;
     setZoom(1);
     setDragX(0);
     if (mode === "vertical") {
@@ -638,6 +776,8 @@ function Reader({
   const goToPage = useCallback((next: number) => {
     const clamped = Math.min(Math.max(0, next), Math.max(0, pageCount - 1));
     if (clamped === currentPageRef.current) return;
+    pendingFocalRef.current = null;
+    pinchRef.current = null;
     setTurnDirection(clamped > currentPageRef.current ? 1 : -1);
     setTurnSeq((value) => value + 1);
     setCurrentPage(clamped);
@@ -668,37 +808,14 @@ function Reader({
         event.preventDefault();
         scrollByScreen(-1);
       } else if (event.key === "+" || event.key === "=") {
-        setZoom((value) => clampZoom(value + 0.25));
+        zoomBy(0.25);
       } else if (event.key === "-") {
-        setZoom((value) => clampZoom(value - 0.25));
+        zoomBy(-0.25);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [clampZoom, onClose, scrollByScreen, showControls]);
-
-  const toggleFullscreen = async () => {
-    showControls();
-    try {
-      if (document.fullscreenElement) {
-        await document.exitFullscreen();
-      } else {
-        const elem = overlayRef.current as (HTMLDivElement & {
-          webkitRequestFullscreen?: () => Promise<void> | void;
-        }) | null;
-        if (!elem) return;
-        try {
-          await elem.requestFullscreen({ navigationUI: "hide" } as FullscreenOptions);
-        } catch {
-          if (elem.requestFullscreen) await elem.requestFullscreen();
-          else await elem.webkitRequestFullscreen?.();
-        }
-      }
-      if (Capacitor.isNativePlatform()) void StatusBar.hide().catch(() => undefined);
-    } catch {
-      // Alguns navegadores/TVs não liberam tela cheia; a leitura continua.
-    }
-  };
+  }, [onClose, scrollByScreen, showControls, zoomBy]);
 
   // Pinça de verdade: listener nativo NÃO passivo. O onTouchMove do
   // React é passivo no Chrome e o scroll nativo roubava o gesto de
@@ -711,14 +828,16 @@ function Reader({
     const onTouchStart = (event: TouchEvent) => {
       if (event.touches.length !== 2) return;
       event.preventDefault();
-      const rect = root.getBoundingClientRect();
+      const centerX = (event.touches[0].clientX + event.touches[1].clientX) / 2;
+      const centerY = (event.touches[0].clientY + event.touches[1].clientY) / 2;
       pinchRef.current = {
         distance: Math.max(1, distance(event.touches)),
-        zoom: zoomRef.current,
-        centerX: (event.touches[0].clientX + event.touches[1].clientX) / 2 - rect.left,
-        centerY: (event.touches[0].clientY + event.touches[1].clientY) / 2 - rect.top,
-        scrollLeft: root.scrollLeft,
-        scrollTop: root.scrollTop,
+        // Base é o alvo pendente se houver: pinça logo após botão/
+        // toque duplo ainda não commitado não volta ao zoom velho.
+        zoom: effectiveZoom(),
+        // Ponto do conteúdo entre os dedos ao começar: é ele que
+        // fica entre os dedos o gesto inteiro, onde quer que estejam.
+        focal: captureFocalAt(centerX, centerY),
       };
       swipeRef.current = null;
       setDragX(0);
@@ -728,12 +847,36 @@ function Reader({
       event.preventDefault();
       const pinch = pinchRef.current;
       const nextZoom = clampZoom(pinch.zoom * (distance(event.touches) / pinch.distance));
-      setZoom(nextZoom);
-      const ratio = nextZoom / Math.max(0.01, pinch.zoom);
-      window.requestAnimationFrame(() => {
-        root.scrollLeft = (pinch.scrollLeft + pinch.centerX) * ratio - pinch.centerX;
-        root.scrollTop = (pinch.scrollTop + pinch.centerY) * ratio - pinch.centerY;
-      });
+      if (!pinch.focal) {
+        pendingFocalRef.current = null;
+        setZoom(nextZoom);
+        return;
+      }
+      // Centro ATUAL dos dedos: pinça que anda pela tela arrasta o
+      // conteúdo junto (pan de dois dedos), não ancora no ponto
+      // onde o gesto começou.
+      const pending = {
+        focal: pinch.focal,
+        centerX: (event.touches[0].clientX + event.touches[1].clientX) / 2,
+        centerY: (event.touches[0].clientY + event.touches[1].clientY) / 2,
+        mode: modeRef.current,
+        chapterId: chapterIdRef.current,
+        targetZoom: nextZoom,
+      };
+      if (nextZoom === zoomRef.current &&
+          (!pendingFocalRef.current || pendingFocalRef.current.targetZoom === zoomRef.current)) {
+        // Zoom não mudou (pan puro ou teto/piso) e nenhum layout novo
+        // está a caminho: foco aplica na hora. Pendente preso de
+        // bailout anterior (target já commitado) é substituído por
+        // este, nunca aplicado depois com centro velho.
+        pendingFocalRef.current = null;
+        applyFocal(pending);
+        return;
+      }
+      // Zoom muda — ou voltou ao commitado com render na fila
+      // (bailout): agenda com seq, o layout effect julga no layout
+      // final mesmo se o estado do zoom não mudar no commit.
+      queueZoomWithFocal(nextZoom, pending);
     };
     const onTouchEnd = (event: TouchEvent) => {
       if (event.touches.length < 2) pinchRef.current = null;
@@ -753,7 +896,7 @@ function Reader({
       root.removeEventListener("gesturestart", onGesture);
       root.removeEventListener("gesturechange", onGesture);
     };
-  }, [clampZoom, mode]);
+  }, [applyFocal, captureFocalAt, clampZoom, effectiveZoom, queueZoomWithFocal]);
 
   const handleTap = useCallback((x: number, y: number) => {
     const now = Date.now();
@@ -761,7 +904,7 @@ function Reader({
     if (last && now - last.at < 320 && Math.hypot(x - last.x, y - last.y) < 40) {
       if (singleTapTimerRef.current) window.clearTimeout(singleTapTimerRef.current);
       lastTapRef.current = null;
-      setZoom((value) => (value > 1 ? 1 : 2));
+      zoomAtPoint(effectiveZoom() > 1 ? 1 : 2, x, y);
       showControls();
       return;
     }
@@ -777,7 +920,7 @@ function Reader({
         return !visible;
       });
     }, 280);
-  }, [showControls]);
+  }, [effectiveZoom, showControls, zoomAtPoint]);
 
   const renderPage = (index: number, horizontal: boolean) => {
     const url = pages[index];
@@ -787,14 +930,20 @@ function Reader({
     return (
       <figure
         key={`${chapter.id}-${index}${horizontal ? `-${turnSeq}` : ""}`}
-        ref={horizontal ? undefined : (node) => { pageRefs.current[index] = node; }}
+        ref={horizontal
+          ? (node) => { horizontalPageRef.current = node; }
+          : (node) => { pageRefs.current[index] = node; }}
         data-page={index}
         className={`relative shrink-0 bg-neutral-950 ${
           horizontal
             ? `pi-hq-leaf mx-auto ${turnSeq > 0 ? (turnDirection === 1 ? "pi-hq-page-next" : "pi-hq-page-prev") : ""} ${zoom <= 1 ? "h-full" : ""}`
             : "w-full"
         }`}
-        style={horizontal ? { width: `${zoom * 100}%`, maxWidth: zoom <= 1 ? "920px" : "none" } : undefined}
+        // Largura contínua: o teto de 920px escala junto do zoom.
+        // Antes ele sumia ao passar de 100% e, em tela larga, um
+        // beliscão mínimo saltava a página de 920px pra largura
+        // inteira da tela de uma vez.
+        style={horizontal ? { width: `min(${zoom * 100}%, ${zoom * 920}px)` } : undefined}
         aria-label={`Página ${index + 1} de ${pageCount}`}
       >
         {failed ? (
@@ -896,17 +1045,14 @@ function Reader({
           </button>
         </div>
         <div className="flex shrink-0 items-center gap-1" aria-label="Zoom do leitor">
-          <button type="button" aria-label="Diminuir zoom" onClick={() => { setZoom((v) => clampZoom(v - 0.25)); showControls(); }} className="rounded-full bg-white/10 p-2.5 hover:bg-white/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 cursor-pointer">
+          <button type="button" aria-label="Diminuir zoom" onClick={() => { zoomBy(-0.25); showControls(); }} className="rounded-full bg-white/10 p-2.5 hover:bg-white/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 cursor-pointer">
             <Minus className="h-4 w-4" />
           </button>
-          <button type="button" aria-label="Voltar zoom para 100%" onClick={() => { setZoom(1); showControls(); }} className="hidden min-w-14 rounded-full bg-white/10 px-2 py-2 text-xs font-black hover:bg-white/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 cursor-pointer sm:block">
+          <button type="button" aria-label="Voltar zoom para 100%" onClick={() => { zoomBy(1 - effectiveZoom()); showControls(); }} className="hidden min-w-14 rounded-full bg-white/10 px-2 py-2 text-xs font-black hover:bg-white/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 cursor-pointer sm:block">
             {Math.round(zoom * 100)}%
           </button>
-          <button type="button" aria-label="Aumentar zoom" onClick={() => { setZoom((v) => clampZoom(v + 0.25)); showControls(); }} className="rounded-full bg-white/10 p-2.5 hover:bg-white/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 cursor-pointer">
+          <button type="button" aria-label="Aumentar zoom" onClick={() => { zoomBy(0.25); showControls(); }} className="rounded-full bg-white/10 p-2.5 hover:bg-white/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 cursor-pointer">
             <Plus className="h-4 w-4" />
-          </button>
-          <button type="button" aria-label={isFullscreen ? "Sair da tela cheia" : "Tela cheia"} onClick={() => void toggleFullscreen()} className="rounded-full bg-white/10 p-2.5 hover:bg-white/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 cursor-pointer">
-            {isFullscreen ? <Minimize className="h-4 w-4" /> : <Maximize className="h-4 w-4" />}
           </button>
           <button type="button" aria-label="Fechar leitor" onClick={onClose} className="rounded-full bg-white/10 p-2.5 hover:bg-white/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 cursor-pointer">
             <X className="h-4 w-4" />
@@ -920,7 +1066,10 @@ function Reader({
         aria-label={mode === "horizontal"
           ? "Página do capítulo. Deslize para o lado, toque nas bordas ou use as setas para virar a folha."
           : "Páginas do capítulo. Use as setas ou PageDown para rolar."}
-        className={`relative min-h-0 flex-1 overscroll-contain focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-orange-400 ${
+        // overflow-anchor desligado: a âncora automática do browser
+        // reajustava o scroll quando as páginas cresciam no zoom e
+        // brigava com o foco da pinça, pulando pra pontos dela.
+        className={`relative min-h-0 flex-1 overscroll-contain [overflow-anchor:none] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-orange-400 ${
           mode === "horizontal" ? "pi-hq-leaf-stage" : ""
         } ${mode === "horizontal" && zoom <= 1 ? "overflow-hidden" : "overflow-auto"}`}
         style={{ touchAction: mode === "horizontal" && zoom <= 1 ? "none" : "pan-x pan-y" }}
@@ -984,10 +1133,10 @@ function Reader({
           </div>
         ) : (
           <div
+            ref={contentRef}
             className="mx-auto flex flex-col items-center"
             style={{
-              width: `${zoom * 100}%`,
-              maxWidth: zoom === 1 ? "920px" : "none",
+              width: `min(${zoom * 100}%, ${zoom * 920}px)`,
               paddingTop: `calc(5.5rem + ${readerTopInset})`,
               paddingBottom: "calc(5.5rem + var(--pi-safe-bottom, 0px))",
             }}

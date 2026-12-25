@@ -209,16 +209,16 @@ test('mp4-mse-engine: buildMime rejeita áudio não-mp4a (ex: ac-3) para fallbac
   );
 });
 
-test('MixDrop e StreamTape: cache-bust ?v=7 no MSE engine, load() e retomada/autoplay no mseNative', () => {
+test('MixDrop e StreamTape: cache-bust ?v=8 no MSE engine, load() e retomada/autoplay no mseNative', () => {
   const mixdrop = fs.readFileSync(path.join(ROOT, 'server/routes/mixdrop.ts'), 'utf8');
   const streamtape = fs.readFileSync(path.join(ROOT, 'server/routes/streamtapeRoutes.ts'), 'utf8');
 
-  assert.match(mixdrop, /\/mp4-mse-engine\.js\?v=7/);
-  assert.match(streamtape, /\/mp4-mse-engine\.js\?v=7/);
+  assert.match(mixdrop, /\/mp4-mse-engine\.js\?v=8/);
+  assert.match(streamtape, /\/mp4-mse-engine\.js\?v=8/);
 
   assert.match(
     mixdrop,
-    /el\.src\s*=\s*videoUrl;[\s\S]{0,120}el\.load\(\);[\s\S]{0,4000}WATCHPLAY_AUTOPLAY_MUTED/,
+    /el\.src\s*=\s*mseAttachUrl \|\| videoUrl;[\s\S]{0,120}el\.load\(\);[\s\S]{0,4000}WATCHPLAY_AUTOPLAY_MUTED/,
     'MixDrop mseNative deve chamar el.load() e fazer fallback para autoplay mudo'
   );
   assert.match(

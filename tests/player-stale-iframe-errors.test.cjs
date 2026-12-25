@@ -86,7 +86,7 @@ test('VideoPlayerModal: transitionEpochRef continua sendo bumped por handleServe
   // o bump pra ~4k chars do início do handler — ele continua DENTRO do
   // handleServerSwitch, antes do dispose do iframe.
   const switchBlock = content.slice(switchIdx, switchIdx + 6000);
-  const bumpAt = switchBlock.indexOf('transitionEpochRef.current = Date.now();');
+  const bumpAt = switchBlock.indexOf('bumpTransitionEpoch();');
   const disposeAt = switchBlock.indexOf('setActiveIframeUrl(null);');
   assert.ok(bumpAt > 0, 'handleServerSwitch bumpa o epoch');
   assert.ok(disposeAt > bumpAt,
@@ -143,7 +143,7 @@ test('VideoPlayerModal: URL commitada e flag de morte resetam a cada novo iframe
   // o hold de watchdog da renovação do frame anterior.
   assert.match(
     content,
-    /useEffect\(\(\) => \{\s*activeIframeUrlRef\.current = activeIframeUrl;\s*frameFatalRef\.current = false;\s*renewingSinceRef\.current = 0;\s*renewingUntilRef\.current = 0;\s*\}, \[activeIframeUrl\]\);/,
+    /useEffect\(\(\) => \{\s*activeIframeUrlRef\.current = activeIframeUrl;\s*frameFatalRef\.current = false;\s*renewingSinceRef\.current = 0;\s*renewingUntilRef\.current = 0;\s*mseNativeGraceFrameRef\.current = \"\";\s*mseNativeGraceUntilRef\.current = 0;\s*intentionalPauseClearedAtRef\.current = 0;[\s\S]*?gestureGraceFrameRef\.current !== `\$\{activeIframeUrl \|\| ""\}:\$\{frameEpoch\}`[\s\S]*?clearTimeout\(gestureGraceTimerRef\.current\)[\s\S]*?gestureGraceUntilRef\.current = 0;[\s\S]*?\}, \[activeIframeUrl, frameEpoch\]\);/,
     'frame anterior moribundo não contamina o frame novo',
   );
 });

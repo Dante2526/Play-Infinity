@@ -400,6 +400,49 @@ export function VideoPlayerModal({
   // frame no meio do resolve fresco — ver shouldHoldStartupWatchdog.
   const renewingUntilRef = useRef(0);
   const renewingSinceRef = useRef(0);
+  // Graça única MSE→nativo por frame: o wrapper MP4 (StreamTape/
+  // MixDrop) avisa que desistiu do MSE e o <video> nativo acabou de
+  // nascer — sem graça, o watchdog sem-metadados (8s) descartava o
+  // frame no mesmo instante em que o nativo começava a carregar.
+  const mseNativeGraceFrameRef = useRef("");
+  // Prazo próprio da graça: NÃO reutiliza renewingUntil/renewingSince
+  // (contrato do BYSE). Status sem renewing de StreamTape/MixDrop não
+  // pode apagar a graça, e renewing velho de outro frame não a estica.
+  const mseNativeGraceUntilRef = useRef(0);
+  // Rearm registrado pelo efeito do watchdog do frame atual: se um
+  // timer já venceu segurando por gesto/pausa (hold sem rearm) ANTES
+  // do diagnóstico MSE→nativo limpar esse estado, ninguém rechecava
+  // no fim da graça e o nativo morto pendurava pra sempre. O handler
+  // do diagnóstico chama isto ao conceder a graça.
+  const mseNativeGraceRearmRef = useRef<((graceFrameKey: string) => void) | null>(null);
+  // PLAY que encerra pausa intencional pré-confirmação: o watchdog
+  // estacionado rearma em poll e não pode cair em fallback no mesmo
+  // tick do play — a fonte ganha a mesma graça de 4,5s do nativo.
+  const intentionalPauseClearedAtRef = useRef(0);
+  // Prazo da graça do gesto (fireGestureGrace, 8s): o watchdog segura
+  // até ele vencer — a graça pós-pausa de 4,5s sozinha vencia antes e
+  // o poll de rearm descartava a fonte no meio da prova do gesto.
+  const gestureGraceUntilRef = useRef(0);
+  // Dono da graça do gesto (url:epoch do frame onde o gesto nasceu):
+  // timer/prazo de frame morto não vazam pro novo — a troca de frame
+  // cancela o timer (não só zera o prazo) e return terminal só zera
+  // o prazo se ainda for o dono (não apaga graça de gesto novo).
+  const gestureGraceFrameRef = useRef("");
+  useEffect(() => () => {
+    if (gestureGraceTimerRef.current) clearTimeout(gestureGraceTimerRef.current);
+    gestureGraceTimerRef.current = null;
+    gestureGraceUntilRef.current = 0;
+    gestureGraceFrameRef.current = "";
+  }, []);
+  // Fallback de startup 1x por frame (url:epoch): graça do gesto e
+  // watchdog (main/fast, graça de retorno offline/oculto) vencem
+  // praticamente juntos — sem guarda compartilhada os dois chamavam
+  // silentFallback e queimavam dois servidores da cascata pelo
+  // mesmo frame morto. Chavear só pelo epoch bloqueava frame novo
+  // com epoch igual (reabertura, troca de URL sem bump, epoch 0
+  // inicial): a chave inclui a URL e os resets de frame/sessão
+  // zeram a guarda — frame/sessão novos liberam de novo.
+  const startupFallbackFiredFrameRef = useRef("");
   const healthPlaybackStartedRef = useRef(false);
   const serverSelectionEpochRef = useRef(0);
   const mixdropRoutingRef = useRef(createMixdropSourceRouting());
@@ -461,6 +504,20 @@ export function VideoPlayerModal({
   const wasMiniBeforePiPRef = useRef<boolean>(false);
   // Marca o timestamp da última troca de mídia/episódio para descartar mensagens residuais
   const transitionEpochRef = useRef<number>(0);
+  // Epoch também em state: bump com a MESMA URL (reload da mesma
+  // fonte) precisa recriar watchdog e resetar as graças do frame —
+  // só no ref, o efeito chaveado por activeIframeUrl sofria bailout
+  // (URL igual) e graça/renewing do frame anterior vazavam pro novo,
+  // com frameClockKey novo que o watchdog velho nem conhecia.
+  const [frameEpoch, setFrameEpoch] = useState(0);
+  const bumpTransitionEpoch = useCallback(() => {
+    // Monotônico: dois bumps no mesmo milissegundo não colidem no
+    // mesmo epoch (frameClockKey idêntico = graça do frame velho).
+    const next = Math.max(Date.now(), transitionEpochRef.current + 1);
+    transitionEpochRef.current = next;
+    setFrameEpoch(next);
+    return next;
+  }, []);
 
   // Configuração do Salto de Abertura Manual (Tecla S ou Botão)
   const [skipDurationSeconds, setSkipDurationSeconds] = useState<number>(() => {
@@ -2309,7 +2366,7 @@ export function VideoPlayerModal({
     // Só recarrega se a URL mudou de verdade (evita recargas desnecessárias)
     if (resolvedNewUrl && resolvedNewUrl !== activeIframeUrl) {
       console.log("[MixDrop] Recarregando iframe com fileId HD resolvido");
-      transitionEpochRef.current = Date.now();
+      bumpTransitionEpoch();
       setIsLoading(true);
       setPlayerSkinReady(true);
       setUrlInput(newUrl);
@@ -2407,7 +2464,7 @@ export function VideoPlayerModal({
     });
     hasSeekedInitialTimeRef.current = false; // Permite resumir do momento do erro
     setSelectedServerKey(serverKey);
-    transitionEpochRef.current = Date.now();
+    bumpTransitionEpoch();
     setIsLoading(true);
     setActiveIframeUrl(null); // Dispose previous frame before asynchronous lookup.
     // Para o MixDrop liberamos a skin imediatamente; para outros servidores aguardamos evento do stream real
@@ -2462,7 +2519,7 @@ export function VideoPlayerModal({
     // NÃO definimos setIsLoading(false) aqui. 
     // Para servidores com skin (VIP, Watchplay, Mixdrop), o spinner só some quando houver confirmação real (WATCHPLAY_STATUS).
     // Para outros servidores, o onLoad do iframe vai limpar o isLoading.
-  }, [servers, isSeries, resolvedId, season, episode, tmdbId, lookupMixdropFileId, buildMixdropFallbackUrl, buildBalancedMixdropUrl, mixdropRoutingIdentity, clearAutoplayCandidate, setAwaitingGesture, hasIntentionalPause, setPausedReady]);
+  }, [servers, isSeries, resolvedId, season, episode, tmdbId, lookupMixdropFileId, buildMixdropFallbackUrl, buildBalancedMixdropUrl, mixdropRoutingIdentity, clearAutoplayCandidate, setAwaitingGesture, hasIntentionalPause, setPausedReady, bumpTransitionEpoch]);
 
   // Fallback silencioso automático: comuta para o próximo player sem intervenção ou botões na tela
   const fallbackAttemptsRef = useRef<Set<string>>(new Set());
@@ -2566,7 +2623,7 @@ export function VideoPlayerModal({
             cold: false,
             label: `server:${selectedServerKey}`,
           });
-          hasSeekedInitialTimeRef.current = false; transitionEpochRef.current = Date.now();
+          hasSeekedInitialTimeRef.current = false; bumpTransitionEpoch();
           playbackConfirmedRef.current = false;
           metadataStartedRef.current = false;
           healthPlaybackStartedRef.current = false;
@@ -2662,6 +2719,12 @@ export function VideoPlayerModal({
 
   const silentFallbackRef = useRef(handleSilentFallback);
   silentFallbackRef.current = handleSilentFallback;
+  const fireStartupFallbackOnce = useCallback((frameKey: string) => {
+    if (startupFallbackFiredFrameRef.current === frameKey) return false;
+    startupFallbackFiredFrameRef.current = frameKey;
+    void silentFallbackRef.current();
+    return true;
+  }, []);
 
   // Gesto do usuário sobre a capa (autoplay bloqueado): retoma a MESMA
   // fonte já carregada — PLAY no frame atual, sem recarregar URL nem
@@ -2669,6 +2732,7 @@ export function VideoPlayerModal({
   // graça, aí sim é falha real e o fallback age (se o bloqueio voltar,
   // o botão reaparece e o fallback não pune).
   const handleGesturePlay = useCallback(() => {
+    if (hasIntentionalPause() && !playbackConfirmedRef.current) intentionalPauseClearedAtRef.current = Date.now();
     pendingManualPauseRef.current = null;
     intentionalPauseRef.current = null;
     clearAutoplayCandidate();
@@ -2688,31 +2752,109 @@ export function VideoPlayerModal({
       } catch { /* frame trocando */ }
     }
     if (gestureGraceTimerRef.current) clearTimeout(gestureGraceTimerRef.current);
+    const gestureFrameKey = `${activeIframeUrlRef.current || ""}:${epoch}`;
+    gestureGraceFrameRef.current = gestureFrameKey;
+    gestureGraceUntilRef.current = Date.now() + GESTURE_PLAY_GRACE_MS;
     const fireGestureGrace = () => {
       gestureGraceTimerRef.current = null;
-      if (transitionEpochRef.current !== epoch) return;
-      if (playbackConfirmedRef.current || awaitingGestureRef.current) return;
+      // Return terminal zera o prazo: gestureGraceUntil futuro vazava
+      // pro watchdog (hold pela graça de um gesto já julgado/velho,
+      // inclusive em frame novo se o reset ainda não rodou). Só o
+      // dono zera: timer velho não apaga a graça de um gesto novo.
+      if (transitionEpochRef.current !== epoch || gestureGraceFrameRef.current !== gestureFrameKey || `${activeIframeUrlRef.current || ""}:${epoch}` !== gestureFrameKey) {
+        if (gestureGraceFrameRef.current === gestureFrameKey) {
+          gestureGraceUntilRef.current = 0;
+          gestureGraceFrameRef.current = "";
+        }
+        return;
+      }
+      if (playbackConfirmedRef.current || healthPlaybackStartedRef.current || awaitingGestureRef.current) {
+        if (gestureGraceFrameRef.current === gestureFrameKey) {
+          gestureGraceUntilRef.current = 0;
+          gestureGraceFrameRef.current = "";
+        }
+        return;
+      }
+      // Pausa intencional DEPOIS do gesto (ou graça pós-play dela):
+      // parado porque pediram não é fonte morta — poll igual ao
+      // watchdog, esticando o prazo do gesto pra ele não sair do
+      // hold e julgar junto. Play que encerra a pausa ganha a graça
+      // de retomada antes do julgamento.
+      const pauseResumeRemainingMs = intentionalPauseClearedAtRef.current > 0
+        ? 4500 - (Date.now() - intentionalPauseClearedAtRef.current)
+        : 0;
+      if (hasIntentionalPause() || pauseResumeRemainingMs > 0) {
+        const pausePollMs = hasIntentionalPause() ? 5000 : pauseResumeRemainingMs + 50;
+        gestureGraceUntilRef.current = Date.now() + pausePollMs;
+        gestureGraceTimerRef.current = setTimeout(fireGestureGrace, pausePollMs);
+        return;
+      }
+      // MSE caiu pro nativo durante a graça do gesto: quem julga é o
+      // fim da graça MSE→nativo (4,5s do diagnóstico), não o relógio
+      // do gesto — senão o gesto matava a fonte com o nativo ainda
+      // dentro do prazo de entregar metadados. Dispara no vencimento
+      // da graça MSE, antes do rearm do watchdog (graça+50ms).
+      const mseGraceRemainingMs = mseNativeGraceFrameRef.current === gestureFrameKey
+        ? mseNativeGraceUntilRef.current - Date.now()
+        : 0;
+      if (mseGraceRemainingMs > 0) {
+        // Prazo do gesto acompanha o adiamento: watchdog segurando
+        // pela graça do gesto não julga antes do novo vencimento.
+        gestureGraceUntilRef.current = Date.now() + mseGraceRemainingMs;
+        gestureGraceTimerRef.current = setTimeout(fireGestureGrace, mseGraceRemainingMs);
+        return;
+      }
       // Offline/oculto após o gesto não prova fonte morta: rearma
       // sondando a volta + graça de retorno, sem comutar servidor.
       const graceOffline = typeof navigator !== "undefined" && navigator.onLine === false;
       const graceHidden = typeof document !== "undefined" && document.visibilityState === "hidden";
       if (graceOffline || graceHidden) {
-        gestureGraceTimerRef.current = setTimeout(() => {
+        // Poll recursivo igual ao holdWatchdog: sonda a volta a cada
+        // REARM e só agenda o julgamento com a graça de retorno
+        // quando online+visível. Reagendar fireGestureGrace direto
+        // (versão anterior) pulava a graça de retorno se a volta
+        // caísse num ciclo par — julgamento imediato sem os
+        // RETURN_GRACE_MS prometidos no prazo esticado.
+        const pollGestureReturn = () => {
+          gestureGraceTimerRef.current = null;
+          // Frame trocou durante a espera: não ressuscita prazo nem
+          // rearma julgamento de gesto de frame morto (o reset do
+          // frame novo cancela este timer; se ainda não rodou, esta
+          // guarda impede o vazamento até ele rodar).
+          if (transitionEpochRef.current !== epoch || gestureGraceFrameRef.current !== gestureFrameKey || `${activeIframeUrlRef.current || ""}:${epoch}` !== gestureFrameKey) return;
+          // Playback confirmou (inclusive só pelo health) ou voltou
+          // a aguardar gesto enquanto offline/oculto: poll é zumbi —
+          // encerra e limpa a graça em vez de renovar até a volta.
+          if (playbackConfirmedRef.current || healthPlaybackStartedRef.current || awaitingGestureRef.current) {
+            gestureGraceUntilRef.current = 0;
+            gestureGraceFrameRef.current = "";
+            return;
+          }
           const stillOffline = typeof navigator !== "undefined" && navigator.onLine === false;
           const stillHidden = typeof document !== "undefined" && document.visibilityState === "hidden";
           if (stillOffline || stillHidden) {
-            gestureGraceTimerRef.current = setTimeout(fireGestureGrace, STARTUP_WATCHDOG_REARM_MS);
+            // Graça de retorno também estica o prazo do gesto: sem
+            // isso gestureGraceUntil vencia offline/oculto, o
+            // watchdog saía do hold do gesto e os dois julgavam
+            // juntos na volta.
+            gestureGraceUntilRef.current = Date.now() + STARTUP_WATCHDOG_REARM_MS + STARTUP_WATCHDOG_RETURN_GRACE_MS;
+            gestureGraceTimerRef.current = setTimeout(pollGestureReturn, STARTUP_WATCHDOG_REARM_MS);
             return;
           }
+          gestureGraceUntilRef.current = Date.now() + STARTUP_WATCHDOG_RETURN_GRACE_MS;
           gestureGraceTimerRef.current = setTimeout(fireGestureGrace, STARTUP_WATCHDOG_RETURN_GRACE_MS);
-        }, STARTUP_WATCHDOG_REARM_MS);
+        };
+        gestureGraceUntilRef.current = Date.now() + STARTUP_WATCHDOG_REARM_MS + STARTUP_WATCHDOG_RETURN_GRACE_MS;
+        gestureGraceTimerRef.current = setTimeout(pollGestureReturn, STARTUP_WATCHDOG_REARM_MS);
         return;
       }
+      gestureGraceUntilRef.current = 0;
+      gestureGraceFrameRef.current = "";
       console.warn("[VideoPlayerModal] Sem reprodução mesmo após gesto do usuário. Acionando fallback.");
-      void silentFallbackRef.current();
+      fireStartupFallbackOnce(gestureFrameKey);
     };
     gestureGraceTimerRef.current = setTimeout(fireGestureGrace, GESTURE_PLAY_GRACE_MS);
-  }, [clearAutoplayCandidate, setAwaitingGesture]);
+  }, [clearAutoplayCandidate, setAwaitingGesture, hasIntentionalPause, fireStartupFallbackOnce]);
 
   // ── Retomada após pausa longa (Frente A) ──────────────────────────────
   // Pausa intencional não é stall: enquanto pausado, renovamos/aquecemos a
@@ -2984,6 +3126,7 @@ export function VideoPlayerModal({
       // manual e o registro intencional (pausedReady fica até a
       // reprodução confirmar, p/ a capa não voltar no assentamento).
       if (type === "PLAY" || type === "TOGGLE_PLAY") {
+        if (hasIntentionalPause() && !playbackConfirmedRef.current) intentionalPauseClearedAtRef.current = Date.now();
         pendingManualPauseRef.current = null;
         intentionalPauseRef.current = null;
       }
@@ -3045,7 +3188,7 @@ export function VideoPlayerModal({
     };
     window.addEventListener("message", onIntent);
     return () => window.removeEventListener("message", onIntent);
-  }, [isOpen, season, episode]);
+  }, [isOpen, season, episode, hasIntentionalPause]);
 
   // Fechar/trocar de conteúdo encerra o episódio de pausa sem fallback.
   useEffect(() => {
@@ -3170,61 +3313,158 @@ export function VideoPlayerModal({
       !plan.candidates.some(key=>key!==selectedServerKey&&!fallbackAttemptsRef.current.has(key)&&
         (health[key]?.state==='available'||plan.hints?.[key]?.listed===true));
     const limit=startupMediaLimit(selectedServerKey,alternative,!!plan?.urls[selectedServerKey],soleProven,coldSelect);
-    const frameClockKey=`${activeIframeUrl}:${transitionEpochRef.current}`;
+    const frameClockKey=`${activeIframeUrl || ""}:${frameEpoch}`;
     const timeoutDuration=plan&&plan.identity===healthIdentityRef.current&&!healthPlaybackStartedRef.current&&!playbackConfirmedRef.current
       ? startupClockRef.current.remaining(frameClockKey,limit)
       : watchdogClockRef.current.remaining(frameClockKey,providerTimeout);
     let graceTimer: ReturnType<typeof setTimeout> | undefined;
     const rearmTimers: Array<ReturnType<typeof setTimeout>> = [];
+    // Timer de rearm se remove da lista ao disparar: poll de pausa/
+    // offline/renovação rearma por tempo indeterminado e o push puro
+    // fazia o array crescer sem teto até o cleanup do efeito.
+    const scheduleRearm = (fn: () => void, delayMs: number) => {
+      const timerId = setTimeout(() => {
+        const idx = rearmTimers.indexOf(timerId);
+        if (idx >= 0) rearmTimers.splice(idx, 1);
+        fn();
+      }, delayMs);
+      rearmTimers.push(timerId);
+    };
+    // Timers que venceram segurando por gesto/pausa intencional: hold
+    // sem rearm (o gesto arma a própria graça). Se o diagnóstico
+    // MSE→nativo limpar gesto/pausa depois, estes precisam rechecar
+    // no fim da graça — senão nenhum timer resta pra fallback.
+    let mainHeldWithoutRearm = false;
+    let fastHeldWithoutRearm = false;
+    let lastHoldWithoutRearm = false;
+    // Fallback uma vez por frame: rearm da graça pode rechecar main+
+    // fast juntos, e os dois vencendo no mesmo tick não podem queimar
+    // dois servidores da cascata.
+    let watchdogFallbackFired = false;
+    const fireWatchdogFallback = () => {
+      if (watchdogFallbackFired) return;
+      watchdogFallbackFired = true;
+      // Guarda compartilhada com a graça do gesto (mesma chave
+      // url:epoch): main/fast e gesto vencendo juntos na graça de
+      // retorno não queimam dois servidores pelo mesmo frame.
+      fireStartupFallbackOnce(frameClockKey);
+    };
     // Segura aguardando gesto/pausa intencional (sem rearmar: o gesto
     // arma o prazo de graça) e durante renovação interna do wrapper
     // (rearmando a checagem a cada 5s: a janela renewing é limitada e
     // frame que morre renovando volta a cair no fallback, sem spinner
     // eterno nem morte no meio do resolve fresco).
     const holdWatchdog = (rearm: () => void) => {
-      const renewing = Date.now() < renewingUntilRef.current;
+      const nowMs = Date.now();
+      lastHoldWithoutRearm = false;
+      // Startup já provado (confirmado ou health-started, mesma prova
+      // que barra o fallback nos callers): nenhum hold/rearm mais.
+      // Sem o curto-circuito aqui, pausa intencional/renovação/
+      // offline DEPOIS de tocar mantinha main/fast rearmando poll de
+      // 5s pelo filme inteiro — shouldHoldStartupWatchdog já devolvia
+      // false p/ confirmado, mas health-started sem confirmação
+      // ainda entrava nos ramos de rearm.
+      if (playbackConfirmedRef.current || healthPlaybackStartedRef.current) return true;
+      // Graça é POR FRAME: prazo de frame anterior (mesma URL, epoch
+      // novo) não segura o watchdog deste frame.
+      const mseGraceRemainingMs = mseNativeGraceFrameRef.current === frameClockKey
+        ? mseNativeGraceUntilRef.current - nowMs
+        : 0;
+      const renewing = nowMs < renewingUntilRef.current || mseGraceRemainingMs > 0;
       const offline = typeof navigator !== "undefined" && navigator.onLine === false;
       const documentHidden = typeof document !== "undefined" && document.visibilityState === "hidden";
-      if (!shouldHoldStartupWatchdog({ awaitingGesture: awaitingGestureRef.current, playbackConfirmed: playbackConfirmedRef.current, intentionalPausedReady: pausedReadyRef.current && hasIntentionalPause(), renewing, offline, documentHidden })) return false;
-      if (renewing) {
-        rearmTimers.push(setTimeout(rearm, 5000));
+      // Pausa intencional estaciona mesmo SEM metadados (pausa antes
+      // do loadedmetadata; pausedReady invalidado pelo load nativo
+      // pós-MSE): exigir pausedReady fazia fireFastMeta/main trocar
+      // de servidor por cima da pausa pedida.
+      const intentionalPause = hasIntentionalPause();
+      const pauseResumeGraceRemainingMs = intentionalPauseClearedAtRef.current > 0 && !playbackConfirmedRef.current
+        ? 4500 - (nowMs - intentionalPauseClearedAtRef.current)
+        : 0;
+      // Irmão da graça MSE: prazo residual de outro frame não
+      // segura o watchdog deste frame.
+      const gestureGraceRemainingMs = !playbackConfirmedRef.current && gestureGraceFrameRef.current === frameClockKey
+        ? gestureGraceUntilRef.current - nowMs
+        : 0;
+      if (!shouldHoldStartupWatchdog({ awaitingGesture: awaitingGestureRef.current, playbackConfirmed: playbackConfirmedRef.current, intentionalPause: intentionalPause || pauseResumeGraceRemainingMs > 0, gestureGrace: gestureGraceRemainingMs > 0, renewing, offline, documentHidden })) return false;
+      if (gestureGraceRemainingMs > 0) {
+        // Quem julga no fim da graça do gesto é o fireGestureGrace
+        // (8s); o watchdog só recheca depois dele — nunca aos 4,5s
+        // da graça pós-pausa, que é mais curta que a do gesto.
+        scheduleRearm(rearm, gestureGraceRemainingMs + 50);
+      } else if (renewing) {
+        // Graça MSE→nativo é curta (4,5s): recheca logo que ela vence,
+        // sem somar os 5s fixos da renovação do BYSE ao fallback.
+        const rearmMs = mseGraceRemainingMs > 0
+          ? Math.min(5000, mseGraceRemainingMs + 50)
+          : 5000;
+        scheduleRearm(rearm, rearmMs);
       } else if (offline || documentHidden) {
         // Offline/oculto não comuta servidor nem queima a cascata:
         // sonda a volta e, ao voltar online+visível, concede a graça
         // de retorno p/ o frame provar-se antes de qualquer fallback
         // (rearm recheca gesto/pausa/renovação e confirmação).
         const pollReturn = () => {
+          // Irmão do pollGestureReturn: playback provou enquanto
+          // offline/oculto — poll é zumbi, encerra sem rearmar nem
+          // agendar graça de retorno p/ frame já tocando.
+          if (playbackConfirmedRef.current || healthPlaybackStartedRef.current) return;
           const stillOffline = typeof navigator !== "undefined" && navigator.onLine === false;
           const stillHidden = typeof document !== "undefined" && document.visibilityState === "hidden";
           if (stillOffline || stillHidden) {
-            rearmTimers.push(setTimeout(pollReturn, STARTUP_WATCHDOG_REARM_MS));
+            scheduleRearm(pollReturn, STARTUP_WATCHDOG_REARM_MS);
             return;
           }
-          rearmTimers.push(setTimeout(rearm, STARTUP_WATCHDOG_RETURN_GRACE_MS));
+          scheduleRearm(rearm, STARTUP_WATCHDOG_RETURN_GRACE_MS);
         };
-        rearmTimers.push(setTimeout(pollReturn, STARTUP_WATCHDOG_REARM_MS));
+        scheduleRearm(pollReturn, STARTUP_WATCHDOG_REARM_MS);
+      } else if (intentionalPause || pauseResumeGraceRemainingMs > 0) {
+        // Pausa intencional estaciona COM rearm (fireFastMeta/main
+        // incluídos): poll de 5s julga de novo no play ou na
+        // expiração do registro — hold sem rearm perdia o timer e
+        // fonte morta sem metadados pendurava depois do PLAY. Na
+        // graça pós-play recheca logo que ela vence.
+        const rearmMs = intentionalPause
+          ? 5000
+          : Math.min(5000, pauseResumeGraceRemainingMs + 50);
+        scheduleRearm(rearm, rearmMs);
+      } else {
+        // Gesto: hold sem rearm — quem chamou marca o timer como
+        // segurado p/ graça MSE→nativo rearmar depois.
+        lastHoldWithoutRearm = true;
       }
       return true;
     };
     const fireMainWatchdog = () => {
-      if (holdWatchdog(fireMainWatchdog)) return;
+      if (holdWatchdog(fireMainWatchdog)) {
+        mainHeldWithoutRearm = lastHoldWithoutRearm;
+        return;
+      }
+      mainHeldWithoutRearm = false;
       if (!(healthPlaybackStartedRef.current||playbackConfirmedRef.current) && !error) {
         // Se os metadados já carregaram (ex.: moov de 1–2 MB baixado, aguardando apenas o 1º GOP),
         // concede 1 extensão única de +6s em vez de matar um player vivo e funcional.
         if (metadataStartedRef.current) {
           console.info(`[VideoPlayerModal] Metadados já carregados (${selectedServerKey}) — aguardando +6s pelo primeiro quadro antes de trocar.`);
           const fireGrace = () => {
-            if (holdWatchdog(fireGrace)) return;
+            if (holdWatchdog(fireGrace)) {
+              // Graça de metadados segurada por gesto/pausa também
+              // entra no rearm da graça MSE→nativo (mainHeld).
+              mainHeldWithoutRearm = lastHoldWithoutRearm;
+              return;
+            }
+            mainHeldWithoutRearm = false;
             if (!(healthPlaybackStartedRef.current||playbackConfirmedRef.current) && !error) {
               console.warn(`[VideoPlayerModal] Player atual (${selectedServerKey}) demorou mais de ${(timeoutDuration + 6000) / 1000}s sem iniciar. Tentando fallback automático.`);
-              silentFallbackRef.current();
+              fireWatchdogFallback();
             }
           };
+          if (graceTimer) clearTimeout(graceTimer);
           graceTimer = setTimeout(fireGrace, 6000);
           return;
         }
         console.warn(`[VideoPlayerModal] Player atual (${selectedServerKey}) demorou mais de ${timeoutDuration / 1000}s sem iniciar. Tentando fallback automático.`);
-        silentFallbackRef.current();
+        fireWatchdogFallback();
       }
     };
     const timer = setTimeout(fireMainWatchdog, timeoutDuration);
@@ -3238,20 +3478,43 @@ export function VideoPlayerModal({
     // frame): re-render/recriação do efeito não reinicia a conta.
     const noMetaRemaining = noMetaClockRef.current.remaining(frameClockKey, noMetaLimit);
     const fireFastMeta = () => {
-      if (holdWatchdog(fireFastMeta)) return;
+      if (holdWatchdog(fireFastMeta)) {
+        fastHeldWithoutRearm = lastHoldWithoutRearm;
+        return;
+      }
+      fastHeldWithoutRearm = false;
       if (!metadataStartedRef.current && !(healthPlaybackStartedRef.current||playbackConfirmedRef.current) && !error) {
         console.warn(`[VideoPlayerModal] Player atual (${selectedServerKey}) sem metadados após ${noMetaLimit / 1000}s. Acionando fallback rápido.`);
-        silentFallbackRef.current();
+        fireWatchdogFallback();
       }
     };
     const fastMetaTimer = (alternative || soleProven) && timeoutDuration > noMetaRemaining ? setTimeout(fireFastMeta, noMetaRemaining) : undefined;
+    // Graça MSE→nativo concedida DEPOIS de timer segurado sem rearm:
+    // agenda a rechecagem dos timers segurados pro fim da graça.
+    // Timer ainda pendente não entra (ele mesmo segura/rearma ao
+    // vencer) — graça cedo não encurta o prazo sem-metadados/main.
+    const rearmAfterMseGrace = (graceFrameKey: string) => {
+      if (graceFrameKey !== frameClockKey) return;
+      if (!mainHeldWithoutRearm && !fastHeldWithoutRearm) return;
+      const delayMs = Math.max(50, mseNativeGraceUntilRef.current - Date.now() + 50);
+      scheduleRearm(() => {
+        const recheckFast = fastHeldWithoutRearm;
+        const recheckMain = mainHeldWithoutRearm;
+        fastHeldWithoutRearm = false;
+        mainHeldWithoutRearm = false;
+        if (recheckFast) fireFastMeta();
+        if (recheckMain) fireMainWatchdog();
+      }, delayMs);
+    };
+    mseNativeGraceRearmRef.current = rearmAfterMseGrace;
     return () => {
+      if (mseNativeGraceRearmRef.current === rearmAfterMseGrace) mseNativeGraceRearmRef.current = null;
       clearTimeout(timer);
       if (graceTimer) clearTimeout(graceTimer);
       if (fastMetaTimer) clearTimeout(fastMetaTimer);
       for (const rearmTimer of rearmTimers) clearTimeout(rearmTimer);
     };
-  }, [activeIframeUrl, selectedServerKey, error, isAnimeMedia, hasIntentionalPause]);
+  }, [activeIframeUrl, frameEpoch, selectedServerKey, error, hasIntentionalPause, fireStartupFallbackOnce]);
 
   // Um novo iframe commitado começa limpo: sincroniza a URL commitada (usada
   // para aceitar erros do frame NOVO mesmo dentro da janela de transição) e
@@ -3261,7 +3524,25 @@ export function VideoPlayerModal({
     frameFatalRef.current = false;
     renewingSinceRef.current = 0;
     renewingUntilRef.current = 0;
-  }, [activeIframeUrl]);
+    mseNativeGraceFrameRef.current = "";
+    mseNativeGraceUntilRef.current = 0;
+    intentionalPauseClearedAtRef.current = 0;
+    // Frame novo (URL/epoch) libera o fallback de startup de novo:
+    // sem reset, reabertura ou troca de URL sem bump de epoch com
+    // a mesma chave bloqueava o fallback do frame novo em silêncio.
+    startupFallbackFiredFrameRef.current = "";
+    // Graça do gesto é do frame onde nasceu: frame novo cancela o
+    // TIMER junto do prazo (só zerar o prazo deixava o timer vivo —
+    // o ramo offline/oculto ressuscitava o prazo no frame novo e o
+    // julgamento velho vazava pra ele). Gesto já nascido neste frame
+    // (mesma chave) não é tocado.
+    if (gestureGraceFrameRef.current !== `${activeIframeUrl || ""}:${frameEpoch}`) {
+      if (gestureGraceTimerRef.current) clearTimeout(gestureGraceTimerRef.current);
+      gestureGraceTimerRef.current = null;
+      gestureGraceUntilRef.current = 0;
+      gestureGraceFrameRef.current = "";
+    }
+  }, [activeIframeUrl, frameEpoch]);
 
   // Watchdog de segurança do Overlay de Carregamento e Iframe:
   // Em Smart TVs (TCL, Samsung, LG) ou navegadores com política estrita de autoplay, o navegador
@@ -4244,9 +4525,45 @@ export function VideoPlayerModal({
         }
       } else if (event.data.type === "WATCHPLAY_DIAGNOSTIC") {
         // Diagnóstico interno do iframe (ex.: mse_timeout/mse_codec/
-        // mse_fatal/native_error do StreamTape): só registro. Não é
+        // mse_fatal/native_error): registro + graça única quando o
+        // wrapper MP4 cai pro nativo antes de qualquer metadado. Não é
         // indisponibilidade — não aciona fallback nem esconde o servidor.
         console.info(`[VideoPlayerModal] Diagnóstico do player (${event.data.provider || selectedServerKey}): ${event.data.reason || "desconhecido"}`);
+        if (event.data.nativeFallback === true &&
+            event.data.provider === selectedServerKey &&
+            (selectedServerKey === "srv_streamtape" || selectedServerKey === "srv_mixdrop") &&
+            !playbackConfirmedRef.current && !healthPlaybackStartedRef.current) {
+          const graceFrameKey = `${activeIframeUrlRef.current || ""}:${transitionEpochRef.current}`;
+          if (mseNativeGraceFrameRef.current !== graceFrameKey) {
+            mseNativeGraceFrameRef.current = graceFrameKey;
+            mseNativeGraceUntilRef.current = Date.now() + 4500;
+            // O load nativo invalida metadados/autoplay do elemento MSE:
+            // duration antiga não pode segurar o watchdog como "vivo",
+            // nem candidato de gesto velho declarar capa sobre o nativo
+            // ainda carregando. Ele redeclara com os metadados novos.
+            // pausedReady idem: era do elemento MSE (pausa intencional
+            // + metadados dele) — velho, segurava o watchdog pra sempre
+            // (hold sem rearm) e escondia a capa sobre o nativo preto
+            // recarregando, mesmo se o nativo nunca entregasse metadado.
+            // A intenção de pausa (intentionalPauseRef) fica: o nativo
+            // redeclara pausedReady com os metadados novos; sem
+            // metadados, o watchdog estaciona na pausa intencional
+            // (com rearm) em vez de trocar por cima da pausa pedida.
+            metadataStartedRef.current = false;
+            setPausedReady(false);
+            clearAutoplayCandidate();
+            if (awaitingGestureRef.current) setAwaitingGesture(false);
+            // Renewing é do BYSE/frame anterior: limpa p/ não apagar nem
+            // esticar a graça (prazo próprio acima).
+            renewingSinceRef.current = 0;
+            renewingUntilRef.current = 0;
+            // Timer que já venceu segurando por gesto/pausa (hold sem
+            // rearm) recheca no fim da graça — sem isto, limpar
+            // gesto/pausa aqui deixava o frame sem watchdog nenhum.
+            mseNativeGraceRearmRef.current?.(graceFrameKey);
+            console.info(`[VideoPlayerModal] MSE→nativo (${selectedServerKey}): graça de 4,5s pro nativo entregar metadados.`);
+          }
+        }
       } else if (event.data.type === "WATCHPLAY_INTRO_ACTIVE") {
         setIsIntroActive(!!event.data.active);
         const m = event.data.introMarker;
@@ -4809,6 +5126,18 @@ export function VideoPlayerModal({
     setAwaitingGesture(false);
     if (gestureGraceTimerRef.current) clearTimeout(gestureGraceTimerRef.current);
     gestureGraceTimerRef.current = null;
+    gestureGraceUntilRef.current = 0;
+    gestureGraceFrameRef.current = "";
+    // Sessão nova (episódio/título/abrir/fechar) também libera o
+    // fallback de startup: reabrir o mesmo título na mesma URL e
+    // epoch não pode herdar a guarda da sessão anterior. Irmãos do
+    // reset de frame idem: graça MSE→nativo e timestamp de pausa
+    // da sessão anterior bloqueavam/vazavam na reabertura com a
+    // mesma URL/epoch (efeito de frame não dispara).
+    startupFallbackFiredFrameRef.current = "";
+    mseNativeGraceFrameRef.current = "";
+    mseNativeGraceUntilRef.current = 0;
+    intentionalPauseClearedAtRef.current = 0;
     lastAdvanceRef.current = { time: 0, at: Date.now(), playing: false };
     slowTrackerRef.current = createSlowConnectionState(Date.now());
   }, [season, episode, isOpen, playerTitleKey, clearAutoplayCandidate, setAwaitingGesture]);
@@ -4836,7 +5165,7 @@ export function VideoPlayerModal({
       setSeason, setEpisode, setActiveIframeUrl, setIsLoading, setError, setIsIntroActive,
       setPlayerSkinReady, setIframeVisible, setSelectedServerKey, setUrlInput, setExtractedSource,
       setSkipDurationSeconds, setSkipNotice, setLastSkippedSeconds,
-      iframeRef, serverSelectionEpochRef, transitionEpochRef, lastKnownTimeRef, lastKnownDurationRef,
+      iframeRef, serverSelectionEpochRef, bumpTransitionEpoch, lastKnownTimeRef, lastKnownDurationRef,
       hasPlayedRef, pausedAtRef, retrySameServerRef, forceRetrySameServerRef, hasSeekedInitialTimeRef,
       healthPlaybackStartedRef, playbackConfirmedRef, metadataStartedRef, fallbackAttemptsRef,
       startupExpandedRef, startupPlanRef, mixdropFileIdsRef,
@@ -5721,7 +6050,7 @@ export function VideoPlayerModal({
                 // Sem controls nativos: a interface é a própria NetflixPlayerSkin, que controla
                 // este elemento através da Ponte Local (localPlayerBridge) — play/pause/seek/volume.
                 <video
-                  key={`blob-${activeIframeUrl}-${transitionEpochRef.current}`}
+                  key={`blob-${activeIframeUrl}-${frameEpoch}`}
                   ref={localVideoRef}
                   src={activeIframeUrl}
                   playsInline
@@ -5879,7 +6208,7 @@ export function VideoPlayerModal({
                 // de storage + origem real nos wrappers do servidor
                 // (padrão do embed-player do Live) e teste em aparelho.
                 <iframe
-                  key={`${activeIframeUrl}-${transitionEpochRef.current}`}
+                  key={`${activeIframeUrl}-${frameEpoch}`}
                   ref={iframeRef}
                   src={activeIframeUrl}
                   title={title}

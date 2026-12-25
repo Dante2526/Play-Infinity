@@ -59,7 +59,12 @@ interface UseEpisodeNavigationOptions {
   setLastSkippedSeconds: Dispatch<SetStateAction<number | null>>;
   iframeRef: { current: HTMLIFrameElement | null };
   serverSelectionEpochRef: { current: number };
-  transitionEpochRef: { current: number };
+  /** Bump do epoch de transição PELO helper do modal: ref e
+   *  frameEpoch (state) sobem juntos. Atribuir o ref direto aqui
+   *  dessincronizava os dois — watchdog/graças chaveados pelo state
+   *  julgavam frame velho e a graça MSE (chave pelo ref) nunca
+   *  casava com o frameClockKey (chave pelo state). */
+  bumpTransitionEpoch: () => number;
   lastKnownTimeRef: { current: number };
   lastKnownDurationRef: { current: number };
   hasPlayedRef: { current: boolean };
@@ -145,7 +150,7 @@ export function useEpisodeNavigation({
   setLastSkippedSeconds,
   iframeRef,
   serverSelectionEpochRef,
-  transitionEpochRef,
+  bumpTransitionEpoch,
   lastKnownTimeRef,
   lastKnownDurationRef,
   hasPlayedRef,
@@ -354,7 +359,7 @@ const handleEpisodeChange = async (newEpisode: number) => {
     iframeRef.current?.contentWindow?.postMessage({ type: "PAUSE" }, "*");
   } catch (e) { console.warn("Silenced error:", e); }
 
-  transitionEpochRef.current = Date.now();
+  bumpTransitionEpoch();
   beginEpisodeTransition?.(season, newEpisode);
   setEpisode(newEpisode);
   setActiveIframeUrl(null);
@@ -433,7 +438,7 @@ const handleSeasonChange = async (newSeason: number, targetEpisode = 1) => {
     iframeRef.current?.contentWindow?.postMessage({ type: "PAUSE" }, "*");
   } catch (e) { console.warn("Silenced error:", e); }
 
-  transitionEpochRef.current = Date.now();
+  bumpTransitionEpoch();
   beginEpisodeTransition?.(newSeason, targetEpisode);
   setSeason(newSeason);
   setEpisode(targetEpisode);

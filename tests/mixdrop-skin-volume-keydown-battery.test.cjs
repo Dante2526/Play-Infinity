@@ -71,7 +71,7 @@ test('7a: sem MSE não atribui video.src de novo quando mseNative assumiu a carg
   assert.match(noMse, /if \(!mseNative\('no_mse'\)\) video\.src = url;/);
   assert.doesNotMatch(noMse, /^\s*mseNative\('no_mse'\);\s*\n\s*video\.src = url;/m);
   const native = slice(mixdrop, 'var mseNative = function (reason) {', 'var art = new Artplayer({');
-  assert.match(native, /el\.src = videoUrl;/);
+  assert.match(native, /el\.src = mseAttachUrl \|\| videoUrl;/);
   assert.match(native, /el\.load\(\)/);
   // Retorna se assumiu (true) ou não achou o elemento (false).
   assert.match(native, /return true;/);
@@ -82,7 +82,7 @@ test('7b: mseNative respeita pausa do usuário sem matar o autoplay inicial', ()
   const native = slice(mixdrop, 'var mseNative = function (reason) {', 'var art = new Artplayer({');
   // Captura a pausa ANTES de src/load (load reseta o elemento).
   const captureAt = native.indexOf('wasPaused');
-  const loadAt = native.indexOf('el.src = videoUrl;');
+  const loadAt = native.indexOf('el.src = mseAttachUrl');
   assert.ok(captureAt !== -1 && captureAt < loadAt, 'wasPaused capturado antes de el.src');
   assert.match(native, /userPauseIntent/);
   // el.paused só conta como pausa do usuário depois que tocou alguma vez

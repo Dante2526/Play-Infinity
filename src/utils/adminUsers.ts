@@ -144,15 +144,22 @@ export function buildReferralNetworks(usersList: ClientUser[]) {
 }
 
 export function buildCredentialWhatsAppMessage(user: {name?: string, email: string, password?: string, expirationDate: string, monthlyFee?: string}) {
-  const greeting = user.name ? `Olá, ${user.name}! 👋` : "Olá! 👋";
+  // Sem emoji nem marcação: no rascunho aberto pelo wa.me eles já viraram
+  // "?" no aparelho do dono. Texto e pontuação simples chegam intactos.
+  const name = user.name?.trim();
+  const greeting = name ? `Olá, ${name}!` : "Olá!";
   return `${greeting}\n\n` +
-    `Seu acesso ao *Play Infinity* foi liberado com sucesso! 🎉\n\n` +
-    `🌐 *Acesso:* https://play-infinity.stream\n` +
-    `📧 *E-mail:* ${user.email}\n` +
-    `🔑 *Senha:* ${user.password || ""}\n` +
-    (user.monthlyFee ? `💰 *Mensalidade:* ${user.monthlyFee}\n` : "") +
-    `⏰ *Vencimento:* ${user.expirationDate}\n\n` +
-    `Para assistir, basta acessar o link acima e fazer login com seu e-mail e senha. Bom proveito! 🍿✨`;
+    `Seu acesso ao Play Infinity já está liberado.\n\n` +
+    `Dados de acesso:\n` +
+    `Site: https://play-infinity.stream\n` +
+    `App Android: https://play.google.com/store/apps/details?id=com.playinfinity.app\n` +
+    `E-mail: ${user.email}\n` +
+    (user.password ? `Senha: ${user.password}\n` : "") +
+    (user.monthlyFee ? `Mensalidade: ${user.monthlyFee}\n` : "") +
+    `Vencimento: ${user.expirationDate}\n\n` +
+    `É só abrir o site ou o app e entrar com seu e-mail e senha.\n` +
+    `Guarde esses dados e não compartilhe sua senha.\n\n` +
+    `Qualquer dúvida, é só me chamar por aqui. Bom filme!`;
 }
 
 // Helper para parsing flexivel de moeda (aceita 20, 20,5, 20.5, 100, etc)

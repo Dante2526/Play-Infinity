@@ -35,6 +35,26 @@ async function loadProgress() {
   return compiled.exports;
 }
 
+async function loadZoomHelper() {
+  const output = await esbuild.build({
+    stdin: {
+      contents: "export * from './src/services/hqReaderZoom';",
+      resolveDir: root,
+      loader: 'ts',
+    },
+    bundle: true,
+    platform: 'node',
+    format: 'cjs',
+    write: false,
+  });
+  const filename = path.join(root, 'tests/virtual-hq-reader-zoom.cjs');
+  const compiled = new Module(filename, module);
+  compiled.filename = filename;
+  compiled.paths = module.paths;
+  compiled._compile(output.outputFiles[0].text, filename);
+  return compiled.exports;
+}
+
 function fakeStorage() {
   const map = new Map();
   return {
@@ -285,9 +305,71 @@ test('pinça dois dedos: listener não passivo nos dois modos', () => {
   assert.match(page, /root\.addEventListener\("touchmove", onTouchMove, \{ passive: false \}\)/, 'touchmove não passivo');
   assert.match(page, /event\.touches\.length !== 2 \|\| !pinchRef\.current/, 'pinça só com dois dedos');
   assert.match(page, /pinch\.zoom \* \(distance\(event\.touches\) \/ pinch\.distance\)/, 'zoom pela razão da pinça');
-  assert.match(page, /root\.scrollLeft = \(pinch\.scrollLeft \+ pinch\.centerX\) \* ratio - pinch\.centerX/, 'foco da pinça mantido');
   assert.match(page, /gesturestart/, 'Safari não rouba o gesto');
   assert.doesNotMatch(page, /pinch-zoom/, 'browser não dá zoom na página inteira');
+});
+
+test('zoom focal: ponto entre os dedos fica entre os dedos, onde quer que estejam', async () => {
+  const page = read('src/pages/ComicsPage.tsx');
+  // Foco capturado como fração do conteúdo exibido e aplicado no
+  // layout novo (useLayoutEffect), nunca em rAF sobre o layout
+  // velho — era o scroll clampado no máximo antigo grudando o zoom
+  // no canto. Centro é o atual dos dedos, não o do início do gesto.
+  assert.match(page, /focal: captureFocalAt\(centerX, centerY\)/, 'foco nasce entre os dedos');
+  // Arrasto do swipe não conta duas vezes: focalRect devolve o
+  // conteúdo sem dragX, então a captura desconta o dragX do centro
+  // (centro está sobre o conteúdo arrastado; alvo do apply é o
+  // centro de tela pós-snap).
+  assert.match(page, /const captureFocalAt = useCallback\(\(clientX: number, clientY: number\) => \{[\s\S]*?captureFocalPoint\(focalRect\(\), clientX - dragOffset, clientY\)/, 'captura desconta o arrasto do centro');
+  assert.match(page, /const focal = captureFocalAt\(clientX, clientY\);/, 'toque duplo/botões na mesma convenção');
+  assert.match(page, /useLayoutEffect\(\(\) => \{\s*const pending = pendingFocalRef\.current;/, 'foco aplica depois do layout novo');
+  assert.match(page, /centerX: \(event\.touches\[0\]\.clientX \+ event\.touches\[1\]\.clientX\) \/ 2/, 'centro atual dos dedos');
+  assert.doesNotMatch(page, /requestAnimationFrame\(\(\) => \{\s*root\.scrollLeft/, 'sem rAF sobre layout velho');
+  assert.match(page, /\[overflow-anchor:none\]/, 'âncora do browser não briga com o foco');
+  assert.match(page, /displayedImageRect\(box, img\.naturalWidth, img\.naturalHeight\)/, 'letterbox fora da conta no horizontal');
+  assert.ok((page.match(/min\(\$\{zoom \* 100\}%, \$\{zoom \* 920\}px\)/g) || []).length >= 2, 'largura contínua nos dois modos, sem salto do teto');
+  assert.doesNotMatch(page, /maxWidth: zoom/, 'teto de 920px não some ao passar de 100%');
+  assert.match(page, /zoomAtPoint\(effectiveZoom\(\) > 1 \? 1 : 2, x, y\)/, 'toque duplo foca onde tocou');
+  assert.match(page, /zoomBy\(0\.25\)/, 'botão/teclado focam no centro da tela');
+
+  // Geometria de verdade: captura num retângulo, layout dobra com
+  // padding/margem novos, delta recoloca o ponto sob os dedos.
+  const zoomHelper = await loadZoomHelper();
+  const before = { left: 8, top: 124, width: 396, height: 594 };
+  const focal = zoomHelper.captureFocalPoint(before, 300, 500);
+  assert.ok(Math.abs(focal.fx - (300 - 8) / 396) < 1e-9);
+  assert.ok(Math.abs(focal.fy - (500 - 124) / 594) < 1e-9);
+  // Zoom 2x: conteúdo dobra, topo segue no padding fixo (124) e a
+  // margem de centralização some — o retângulo medido já traz isso.
+  const after = { left: 8, top: 124, width: 792, height: 1188 };
+  const delta = zoomHelper.focalScrollDelta(after, focal, 300, 500);
+  const pointAfterScroll = {
+    x: after.left + focal.fx * after.width - delta.dx,
+    y: after.top + focal.fy * after.height - delta.dy,
+  };
+  assert.ok(Math.abs(pointAfterScroll.x - 300) < 1e-9, 'ponto volta pra baixo dos dedos (x)');
+  assert.ok(Math.abs(pointAfterScroll.y - 500) < 1e-9, 'ponto volta pra baixo dos dedos (y)');
+  // Dedos andaram durante a pinça: o ponto acompanha o centro novo.
+  const moved = zoomHelper.focalScrollDelta(after, focal, 340, 460);
+  assert.ok(Math.abs(after.left + focal.fx * after.width - moved.dx - 340) < 1e-9, 'pan de dois dedos acompanha');
+  // Swipe em andamento (dragX=80): retângulo sem arrasto left=8,
+  // dedos em 300 sobre o conteúdo arrastado (left visual 88). A
+  // fração capturada com o centro descontado é a do ponto real sob
+  // os dedos — sem desconto, focava 80/396 ao lado.
+  const dragFocal = zoomHelper.captureFocalPoint(before, 300 - 80, 500);
+  assert.ok(Math.abs(dragFocal.fx - (300 - 88) / 396) < 1e-9, 'dragX não conta duas vezes no foco');
+  // Letterbox: imagem 2:3 numa folha mais alta centra com sobra.
+  const shown = zoomHelper.displayedImageRect({ left: 8, top: 124, width: 396, height: 650 }, 800, 1200);
+  assert.equal(shown.width, 396);
+  assert.equal(shown.height, 594);
+  assert.equal(shown.top, 124 + 28);
+  assert.deepEqual(
+    zoomHelper.displayedImageRect({ left: 0, top: 0, width: 100, height: 100 }, 0, 0),
+    { left: 0, top: 0, width: 100, height: 100 },
+    'sem tamanho natural, caixa inteira',
+  );
+  assert.equal(zoomHelper.captureFocalPoint(null, 10, 10), null);
+  assert.deepEqual(zoomHelper.focalScrollDelta(null, focal, 0, 0), { dx: 0, dy: 0 });
 });
 
 test('imersivo: status bar some lendo, controles voltam no toque', () => {
@@ -295,8 +377,13 @@ test('imersivo: status bar some lendo, controles voltam no toque', () => {
   assert.match(page, /import \{ StatusBar \} from "\.\.\/utils\/statusBar"/);
   assert.match(page, /Capacitor\.isNativePlatform\(\)\) \{\s*void StatusBar\.hide\(\)/, 'app instalado esconde status bar ao ler');
   assert.match(page, /StatusBar\.show\(\)/, 'status bar volta ao fechar');
-  assert.match(page, /navigationUI: "hide"/, 'web fullscreen esconde UI do navegador');
-  assert.doesNotMatch(page, /hidden rounded-full bg-white\/10 p-2\.5[^"]*sm:block/, 'botão tela cheia visível no celular');
+  // Sem botão de tela cheia: o leitor já entra imersivo (status bar
+  // e nav global somem, controles somem sozinhos). O botão antigo
+  // era morto no app instalado — o Capacitor cancela
+  // requestFullscreen de elemento na hora — e foi removido com o
+  // código morto junto, por decisão do dono.
+  assert.doesNotMatch(page, /toggleFullscreen|requestFullscreen|fullscreenElement|Maximize|Minimize/, 'sem botão/código de tela cheia');
+  assert.doesNotMatch(page, /aria-label=\{[^}]*"Tela cheia"/, 'sem botão tela cheia no cabeçalho');
   assert.match(page, /setControlsVisible\(false\), 3500/, 'controles somem sozinhos');
   assert.match(page, /Toque simples: controles somem\/voltam/, 'toque traz controles de volta');
 });

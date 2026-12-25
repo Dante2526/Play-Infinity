@@ -77,11 +77,30 @@ test('adminUsers: moeda, data local e mensagem WhatsApp', async () => {
   assert.equal(m.formatIsoToLocalInput('lixo'), '');
   assert.match(m.formatIsoToLocalInput('2026-12-12T15:30:00'), /^2026-12-12T15:30$/);
   const msg = m.buildCredentialWhatsAppMessage({ name: 'Ana', email: 'ana@x.com', password: 'segredo', expirationDate: '12/01/2027', monthlyFee: 'R$ 13,00' });
-  assert.match(msg, /Olá, Ana!/);
-  assert.match(msg, /\*E-mail:\* ana@x\.com/);
-  assert.match(msg, /\*Mensalidade:\* R\$ 13,00/);
+  assert.equal(msg, [
+    'Olá, Ana!',
+    '',
+    'Seu acesso ao Play Infinity já está liberado.',
+    '',
+    'Dados de acesso:',
+    'Site: https://play-infinity.stream',
+    'App Android: https://play.google.com/store/apps/details?id=com.playinfinity.app',
+    'E-mail: ana@x.com',
+    'Senha: segredo',
+    'Mensalidade: R$ 13,00',
+    'Vencimento: 12/01/2027',
+    '',
+    'É só abrir o site ou o app e entrar com seu e-mail e senha.',
+    'Guarde esses dados e não compartilhe sua senha.',
+    '',
+    'Qualquer dúvida, é só me chamar por aqui. Bom filme!',
+  ].join('\n'));
+  // Emoji já virou "?" no rascunho do wa.me no aparelho do dono: a mensagem
+  // fica só com texto e pontuação simples, sem símbolo nem marcação.
+  assert.doesNotMatch(msg, /[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}*\uFFFD]/u);
   const semFee = m.buildCredentialWhatsAppMessage({ email: 'a@x.com', expirationDate: '12/01/2027' });
   assert.doesNotMatch(semFee, /Mensalidade/);
+  assert.doesNotMatch(semFee, /Senha:/);
 });
 
 test('liveStreamUrl: derivação preserva proxy, interno, externo e cache-bust', async () => {

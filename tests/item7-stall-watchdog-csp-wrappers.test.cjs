@@ -116,10 +116,10 @@ test('7 wiring modal: stall conta telemetria, offline/oculto não comuta, rearme
   // Startup watchdog: os 3 timers passam pelo holdWatchdog com
   // offline/documentHidden, sonda de volta + graça de retorno.
   assert.match(modal, /shouldHoldStartupWatchdog\(\{[^}]*renewing, offline, documentHidden \}\)/);
-  assert.match(modal, /setTimeout\(pollReturn, STARTUP_WATCHDOG_REARM_MS\)/);
-  assert.match(modal, /setTimeout\(rearm, STARTUP_WATCHDOG_RETURN_GRACE_MS\)/);
+  assert.match(modal, /scheduleRearm\(pollReturn, STARTUP_WATCHDOG_REARM_MS\)/);
+  assert.match(modal, /scheduleRearm\(rearm, STARTUP_WATCHDOG_RETURN_GRACE_MS\)/);
   for (const timer of ['fireMainWatchdog', 'fireGrace', 'fireFastMeta']) {
-    assert.match(modal, new RegExp(`if \\(holdWatchdog\\(${timer}\\)\\) return;`), timer);
+    assert.match(modal, new RegExp(`if \\(holdWatchdog\\(${timer}\\)\\) \\{`), timer);
   }
   // Graça pós-gesto rearma offline/oculto em vez de fallback.
   assert.match(modal, /const fireGestureGrace = \(\) => \{/);

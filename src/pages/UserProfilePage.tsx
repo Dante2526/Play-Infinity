@@ -847,7 +847,7 @@ export function UserProfilePage({
                       type="button"
                       onClick={() => {
                         const link = buildReferralLink(userReferralCode);
-                        const msg = encodeURIComponent(`🍿 Assista a filmes, séries, doramas e animes em alta definição no Play Infinity!\n\nAcesse pelo meu link e teste grátis por 30 minutos:\n${link}`);
+                        const msg = encodeURIComponent(`Assista a filmes, séries, doramas e animes em alta definição no Play Infinity!\n\nAcesse pelo meu link e teste grátis por 30 minutos:\n${link}`);
                         window.open(`https://api.whatsapp.com/send?text=${msg}`, '_blank');
                       }}
                       className="px-4 py-2.5 bg-emerald-600 hover:bg-emerald-500 active:scale-95 text-white rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-1.5 cursor-pointer shadow-lg shadow-emerald-600/20 min-h-[44px]"

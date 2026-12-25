@@ -897,10 +897,11 @@ export function createStartupMediaClock() {
  * - BYSE frio, sem ticket preparado e sem alternativa restante: 45s, pois a
  *   seleção da rota (PoW + sondagem) pode legitimamente levar esse tempo.
  * - MixDrop sem alternativa: 18s, o prazo de seleção entre cópias.
- * - StreamTape: o iframe dá 8s pro MSE entregar o primeiro frame e então
- *   força o nativo; o orçamento precisa cobrir os dois caminhos. Sozinho:
- *   20s (8s MSE + 12s nativo/recovery). Com alternativa ou preparado: 14s
- *   (8s MSE + 6s nativo) — fallback continua rápido, sem matar o nativo
+ * - StreamTape/MixDrop: o iframe dá 4,5s pro MSE entregar o primeiro
+ *   frame e então força o nativo (com graça única de 4,5s no modal);
+ *   o orçamento precisa cobrir os dois caminhos. StreamTape sozinho:
+ *   20s. Com alternativa ou preparado: 14s — fallback continua rápido,
+ *   sem matar o nativo
  *   recém-acionado; o fallback rápido do modal (10,5s sem metadados)
  *   continua valendo com alternativa.
  * - Com alternativa restante ou fonte já preparada (ticket/URL pronta), os

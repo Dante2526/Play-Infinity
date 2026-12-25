@@ -920,6 +920,10 @@
 
     // ---------- fetch com Range ----------
     async function fetchRange(start, end, timeoutMs, stopCheck) {
+      // Engine destruído (fallback nativo/reattach) não busca mais:
+      // o boot assíncrono seguia baixando header e montava MSE por
+      // cima do src nativo — engine zumbi brigando pelo <video>.
+      if (engine.destroyed) throw new Error('mse_destroyed');
       const controller = new AbortController();
       fetchController = controller;
       const timer = setTimeout(function () { controller.abort(); }, timeoutMs || opts.segmentTimeoutMs);
@@ -1108,6 +1112,7 @@
     }
 
     async function fileSize() {
+      if (engine.destroyed) throw new Error('mse_destroyed');
       if (totalFileBytes && totalFileBytes > 0) return totalFileBytes;
       const response = await fetch(url, { headers: { Range: 'bytes=0-0' }, cache: 'no-store' });
       const cr = response.headers.get('content-range');
@@ -1184,6 +1189,7 @@
     }
 
     function setupMse() {
+      if (engine.destroyed) return;
       ms = new global.MediaSource();
       objectUrl = URL.createObjectURL(ms);
       engine.usingMse = true;
@@ -1637,6 +1643,7 @@
     }
 
     function resetMse(startAt) {
+      if (engine.destroyed) return;
       // circuit breaker: se os resets entram em loop sem o vídeo progredir
       // (edge: seek pós-ended com pipeline lazy do Chromium), cai pro nativo
       // em vez de girar pra sempre — o caller faz video.src = url e segue.
@@ -1824,9 +1831,13 @@
     (async function boot() {
       try {
         const header = await loadHeader();
+        // Destroy durante o header (deadline MSE→nativo, reattach):
+        // não monta MSE nem chama fallback por cima do nativo.
+        if (engine.destroyed) return;
         parsed = header.parsed;
         mime = buildMime(parsed);
         if (!mime || !global.MediaSource.isTypeSupported(mime)) {
+          if (engine.destroyed) return;
           engine.destroyed = true;
           if (opts.onFallback) opts.onFallback('codec_unsupported:' + (mime || 'none'));
           return;
@@ -1843,6 +1854,7 @@
         }
         setupMse();
       } catch (err) {
+        if (engine.destroyed) return;
         engine.destroyed = true;
         if (opts.onFallback) opts.onFallback('header_failed:' + (err && err.message));
       }

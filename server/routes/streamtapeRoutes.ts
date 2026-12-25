@@ -276,7 +276,7 @@ streamtapeRouter.get("/api/streamtape-proxy-iframe", async (req: Request, res: R
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
-  <script src="/mp4-mse-engine.js?v=7"></script>
+  <script src="/mp4-mse-engine.js?v=8"></script>
   <style>
     body, html { margin: 0; padding: 0; background: #000; overflow: hidden; width: 100%; height: 100%; }
     #container { width: 100%; height: 100%; position: relative; }
@@ -315,14 +315,29 @@ streamtapeRouter.get("/api/streamtape-proxy-iframe", async (req: Request, res: R
 
       // Diagnóstico pro modal (só registro; nunca esconde o servidor):
       // mse_timeout | mse_codec | mse_fatal | native_error.
-      var reportDiagnostic = function (reason) {
-        try { window.parent.postMessage({ type: "WATCHPLAY_DIAGNOSTIC", provider: "srv_streamtape", reason: reason }, "*"); } catch(e) {}
+      var reportDiagnostic = function (reason, nativeFallback) {
+        try { window.parent.postMessage({ type: "WATCHPLAY_DIAGNOSTIC", provider: "srv_streamtape", reason: reason, nativeFallback: !!nativeFallback }, "*"); } catch(e) {}
       };
       var diagnosticReason = function (reason) {
-        var r = String(reason || "");
+        var raw = String(reason || "");
+        // Prefixo de quem chamou não entra no motivo: fatal:codec_*
+        // escondia o codec e fatal:mse_* duplicava o mse_fatal:.
+        while (raw.indexOf("fatal:") === 0) raw = raw.slice("fatal:".length);
+        // Codec: corta DEPOIS do prefixo e preserva o mime inteiro
+        // (vídeo+áudio); slice(0,80) no bruto comia o codec de áudio.
+        // Sem colon/mime (codec_unsupported seco ou com mime vazio)
+        // continua sendo codec — não vira mse_fatal genérico nem
+        // mse_codec: com detalhe vazio pendurado.
+        if (raw === "codec_unsupported" || raw.indexOf("codec_unsupported:") === 0) {
+          var codecDetail = raw.slice("codec_unsupported".length).replace(/^:/, "")
+            .replace(/[^a-zA-Z0-9_:.\/=;,-]/g, "").slice(0, 140);
+          return codecDetail ? "mse_codec:" + codecDetail : "mse_codec";
+        }
+        var r = raw.replace(/[^a-zA-Z0-9_:.\/-]/g, "").slice(0, 80);
         if (r === "mse_timeout") return "mse_timeout";
-        if (r.indexOf("codec_unsupported") === 0) return "mse_codec";
-        return "mse_fatal";
+        if (r === "mse_fatal" || r === "mse_fatal:") return "mse_fatal";
+        if (r.indexOf("mse_fatal:") === 0) return r;
+        return r ? "mse_fatal:" + r : "mse_fatal";
       };
 
       // Opção A: transmuxing MP4 → fMP4 via MSE (janelas de ~6s com fetch Range).
@@ -330,17 +345,45 @@ streamtapeRouter.get("/api/streamtape-proxy-iframe", async (req: Request, res: R
       var engineAttached = false;
       var mseNativeFn = null;
       var mseDeadlineTimer = null;
+      var msePlayingHandler = null;
+      var mseParkHandler = null;
+      var mseSeekHandler = null;
+      // Deadline + listeners nascem e morrem juntos: listener once
+      // esquecido disparava no playing do nativo e limpava timer que
+      // não era dele; handler estacionado idem.
+      var clearMseDeadline = function () {
+        if (mseDeadlineTimer) { clearTimeout(mseDeadlineTimer); mseDeadlineTimer = null; }
+        if (msePlayingHandler) { try { v.removeEventListener("playing", msePlayingHandler); } catch (e) {} msePlayingHandler = null; }
+        if (mseSeekHandler) { try { v.removeEventListener("seeked", mseSeekHandler); } catch (e) {} mseSeekHandler = null; }
+        if (mseParkHandler) {
+          try { v.removeEventListener("play", mseParkHandler); } catch (e) {}
+          try { document.removeEventListener("visibilitychange", mseParkHandler); } catch (e) {}
+          try { window.removeEventListener("online", mseParkHandler); } catch (e) {}
+          mseParkHandler = null;
+        }
+      };
       if (window.PlayInfinityMp4Mse && window.MediaSource && typeof window.MediaSource.isTypeSupported === 'function') {
         var mseNative = function (reason) {
           try { console.log('[st-mse] fallback nativo:', reason); } catch (e) {}
-          if (mseDeadlineTimer) { clearTimeout(mseDeadlineTimer); mseDeadlineTimer = null; }
-          if (!window.__piMseNative) reportDiagnostic(diagnosticReason(reason));
+          clearMseDeadline();
+          if (window.__piMseNative) return;
+          // Guarda ANTES do diagnóstico/destroy/load (igual ao
+          // MixDrop): destroy do engine pode chamar onFatal/onFallback
+          // de forma síncrona e, sem a guarda já subida, a reentrada
+          // duplicava o diagnóstico e recarregava o src por cima da
+          // carga que esta chamada ainda ia iniciar.
+          window.__piMseNative = true;
+          // Nasceu nativo (sem MSE/attach null) não é transição
+          // MSE→nativo: sem diagnóstico nem graça falsa no modal,
+          // igual ao MixDrop. Callback síncrono real (codec/fatal)
+          // posta aqui mesmo, antes do attach retornar.
+          if (reason !== "no_mse" && reason !== "attach_null") {
+            reportDiagnostic(diagnosticReason(reason), true);
+          }
           if (window.__piMseEngine) {
             try { window.__piMseEngine.destroy(); } catch (e) {}
             window.__piMseEngine = null;
           }
-          if (window.__piMseNative) return;
-          window.__piMseNative = true;
           // Posição 0 legítima (já tocou e voltou pro início, ou seek
           // já aplicado) fica 0: initialSeek só vale enquanto a
           // retomada ainda não pousou (não carregou/não tocou). Sem a
@@ -381,22 +424,126 @@ streamtapeRouter.get("/api/streamtape-proxy-iframe", async (req: Request, res: R
             onFatal: mseNative,
             onFallback: mseNative
           });
-          window.__piMseEngine = engine;
-          engineAttached = !!engine;
+          if (window.__piMseNative) {
+            // Callback síncrono do attach já caiu pro nativo: engine
+            // retornado depois é zumbi — destrói e não sobrescreve
+            // o src nativo nem arma deadline por cima dele.
+            if (engine) { try { engine.destroy(); } catch (e) {} }
+            window.__piMseEngine = null;
+            engineAttached = true;
+          } else {
+            window.__piMseEngine = engine;
+            engineAttached = !!engine;
+          }
         } catch (e) {
-          engineAttached = false;
+          engineAttached = !!window.__piMseNative;
         }
         if (engineAttached && !window.__piMseNative) {
-          // Prazo do MSE: sem primeiro frame/playing em 8s (arquivo frio,
-          // moov grande, CDN lenta), força o nativo uma vez em vez de
-          // estourar o watchdog do modal sem nunca reportar erro.
-          mseDeadlineTimer = setTimeout(function () {
-            mseDeadlineTimer = null;
-            if (!hasEverPlayed && !window.__piMseNative) mseNative("mse_timeout");
-          }, 8000);
-          v.addEventListener("playing", function () {
-            if (mseDeadlineTimer) { clearTimeout(mseDeadlineTimer); mseDeadlineTimer = null; }
-          }, { once: true });
+          // Prazo do MSE: sem primeiro frame/playing em 4,5s (arquivo
+          // frio, moov grande, CDN lenta), força o nativo uma vez. O
+          // watchdog sem-metadados do modal também é 8s com alternativa
+          // verificada: prazo MSE de 8s fazia os dois vencerem juntos e
+          // o nativo nascia já descartado (Harry Potter S1E1, Near
+          // 2026-12-25: mse_fatal + sem metadados após 8s).
+          var mseDeadlineRearms = 0;
+          // Baseline já nasce no alvo da retomada: currentTime ainda
+          // em 0 e o seek inicial pousando em 1800s não é progresso,
+          // mas tocar a partir de 1800s também não pode parecer salto.
+          var mseDeadlineLastTime = Math.max(v.currentTime || 0, initialSeek || 0);
+          var mseDeadlineLastCheckAt = Date.now();
+          // Pausa intencional/autoplay bloqueado com fonte provada,
+          // aba oculta ou offline: o prazo ESTACIONA (sem polling de
+          // 1s pra sempre) e só volta a contar no play/volta da aba/
+          // volta da rede. Sem isto era loop infinito de rearm — e
+          // pausa sem metadado ainda virava mse_timeout falso.
+          var mseDeadlineParkWorthy = function () {
+            return (v.paused && (userPaused || (v.readyState >= 2 && v.duration > 0))) ||
+              (typeof document !== "undefined" && document.hidden) ||
+              (typeof navigator !== "undefined" && navigator.onLine === false);
+          };
+          var parkMseDeadline = function () {
+            if (mseParkHandler) return;
+            mseParkHandler = function () {
+              var handler = mseParkHandler;
+              mseParkHandler = null;
+              try { v.removeEventListener("play", handler); } catch (e) {}
+              try { document.removeEventListener("visibilitychange", handler); } catch (e) {}
+              try { window.removeEventListener("online", handler); } catch (e) {}
+              if (hasEverPlayed || window.__piMseNative) { clearMseDeadline(); return; }
+              if (mseDeadlineParkWorthy()) { parkMseDeadline(); return; }
+              // Progresso feito ESTACIONADO (aba oculta/offline
+              // tocando, evento playing perdido) prova reprodução:
+              // resetar a baseline sem julgar apagava a prova e o
+              // prazo novo virava mse_timeout falso na volta. Seek
+              // ainda pousando não prova (salto, não reprodução).
+              var parkedCur = v.currentTime || 0;
+              var parkedElapsedSec = Math.max(0, (Date.now() - mseDeadlineLastCheckAt) / 1000);
+              var parkedDeltaSec = parkedCur - mseDeadlineLastTime;
+              if (!v.paused && !v.seeking && parkedDeltaSec > 0.25 && parkedDeltaSec <= parkedElapsedSec * 2 + 0.5) {
+                hasEverPlayed = true;
+                clearMseDeadline();
+                return;
+              }
+              mseDeadlineRearms = 0;
+              // Alvo de retomada só entra na baseline se o seek ainda
+              // não pousou (seeking ou sem metadados): seek que falhou
+              // e tocou do início deixava a baseline no alvo velho,
+              // delta sempre negativo e a prova de progresso morta.
+              mseDeadlineLastTime = Math.max(parkedCur, (v.seeking || v.readyState < 1) ? (initialSeek || 0) : 0);
+              mseDeadlineLastCheckAt = Date.now();
+              armMseDeadline(4500);
+            };
+            v.addEventListener("play", mseParkHandler);
+            document.addEventListener("visibilitychange", mseParkHandler);
+            window.addEventListener("online", mseParkHandler);
+          };
+          var armMseDeadline = function (delayMs) {
+            var timerId = setTimeout(function () {
+              if (mseDeadlineTimer === timerId) mseDeadlineTimer = null;
+              if (hasEverPlayed || window.__piMseNative) { clearMseDeadline(); return; }
+              // Progresso real sem evento playing (perdido): currentTime
+              // avançou em ritmo de reprodução — timeout aqui era falso.
+              // Salto de seek/retomada não prova: seeking o currentTime
+              // já está no alvo e seek curto cabia na janela do delta
+              // (falso progresso, deadline desarmado com MSE travado).
+              var cur = v.currentTime || 0;
+              var elapsedSec = Math.max(0, (Date.now() - mseDeadlineLastCheckAt) / 1000);
+              var deltaSec = cur - mseDeadlineLastTime;
+              // Não zerar baseline antes do seek pousar: estacionar/
+              // rearmar com currentTime=0 apagava o alvo e salto
+              // curto posterior virava falso progresso.
+              mseDeadlineLastTime = Math.max(cur, (v.seeking || v.readyState < 1) ? (initialSeek || 0) : 0);
+              mseDeadlineLastCheckAt = Date.now();
+              if (!v.paused && !v.seeking && deltaSec > 0.25 && deltaSec <= elapsedSec * 2 + 0.5) {
+                hasEverPlayed = true;
+                clearMseDeadline();
+                return;
+              }
+              if (mseDeadlineParkWorthy()) { parkMseDeadline(); return; }
+              // Fonte provada (dados atuais/futuros) com play pendente:
+              // graça LIMITADA de 3×1s — nem timeout falso imediato aos
+              // 4,5s, nem loop de rearm que nunca força o nativo.
+              var mseProvenReady = v.readyState >= 3 || (v.readyState >= 2 && v.duration > 0);
+              if (mseProvenReady && mseDeadlineRearms < 3) {
+                mseDeadlineRearms++;
+                armMseDeadline(1000);
+                return;
+              }
+              mseNative("mse_timeout");
+            }, delayMs);
+            mseDeadlineTimer = timerId;
+          };
+          armMseDeadline(4500);
+          msePlayingHandler = function () { clearMseDeadline(); };
+          v.addEventListener("playing", msePlayingHandler, { once: true });
+          // Seek/retomada que pousa depois do attach zera a baseline:
+          // salto curto (ex.: retomada em 8s) não vira prova de
+          // reprodução, e avanço real depois do pouso volta a provar.
+          mseSeekHandler = function () {
+            mseDeadlineLastTime = v.currentTime || 0;
+            mseDeadlineLastCheckAt = Date.now();
+          };
+          v.addEventListener("seeked", mseSeekHandler);
         }
       }
       if (!engineAttached) v.src = streamUrl;

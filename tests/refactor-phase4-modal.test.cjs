@@ -200,7 +200,10 @@ test('fiação: modal usa hook + função pura; núcleo permanece no modal', () 
   assert.match(nav, /newEpisode > episode && isCompletedPosition\(/);
   assert.match(nav, /const selectionEpoch = \+\+serverSelectionEpochRef\.current;/);
   assert.match(nav, /if \(selectionEpoch !== serverSelectionEpochRef\.current\) return;/);
-  assert.match(nav, /transitionEpochRef\.current = Date\.now\(\);/);
+  // Bump de epoch só pelo helper do modal (ref + frameEpoch state
+  // sincronizados); atribuir o ref direto no hook dessincronizava.
+  assert.equal((nav.match(/bumpTransitionEpoch\(\);/g) || []).length, 2, 'episódio e temporada bumpam pelo helper');
+  assert.ok(!/transitionEpochRef/.test(nav), 'hook não toca o ref cru');
 
   // Blacklist + blocks continuam aplicados na construção pura
   assert.match(servers, /list = list\.filter\(s => !isServerBlacklisted\(s\.key\)\);/);

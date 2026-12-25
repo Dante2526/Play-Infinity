@@ -444,7 +444,7 @@ const router = Router();
             }
           </style>
           <script src="${ARTPLAYER_ASSET_URL}"></script>
-          <script src="/mp4-mse-engine.js?v=7"></script>
+          <script src="/mp4-mse-engine.js?v=8"></script>
         </head>
         <body>
           <div id="artplayer-container"></div>
@@ -519,19 +519,138 @@ const router = Router();
               // Opção A: transmuxing MP4 → fMP4 via MSE — baixa o vídeo em janelas
               // de ~6s (fetch Range) e alimenta o MediaSource com buffer controlado.
               // Fallback gracioso pro playback nativo (src direto) em qualquer falha.
+              var mseDeadlineTimer = null;
+              var msePlayingHandler = null;
+              var msePlayingVideo = null;
+              var mseParkHandler = null;
+              var mseParkVideo = null;
+              var mseSeekHandler = null;
+              var mseSeekVideo = null;
+              // Geração por attach: callback/listener/deadline de attach
+              // anterior (reattach, engine destruído) não pode derrubar
+              // nem limpar o prazo do attach atual.
+              var mseAttachGeneration = 0;
+              // URL do attach vigente: reattach com URL nova e fallback
+              // nativo não pode recarregar a videoUrl original.
+              var mseAttachUrl = videoUrl;
+              // Elemento do attach vigente: mseNative só era chamado
+              // de dentro do customType (que RECEBE o video), mas
+              // procurava o elemento em artInstance/querySelector —
+              // no callback síncrono do attach o Artplayer ainda nem
+              // terminou de construir (artInstance só nasce depois)
+              // e, se a busca falhasse, o fallback retornava false
+              // sem marcar __piMseNative nem postar o diagnóstico:
+              // quem chamava atribuía o src nativo por fora da
+              // guarda e a graça MSE→nativo nunca chegava ao modal.
+              var mseAttachVideo = null;
+              // Motivo de transição real que não pôde postar por
+              // falta de elemento: o retry (attach_null do mesmo
+              // attach) posta ELE, não o attach_null suprimido.
+              var msePendingDiagnosticReason = null;
+              var clearMseDeadline = function () {
+                if (mseDeadlineTimer) { clearTimeout(mseDeadlineTimer); mseDeadlineTimer = null; }
+                if (msePlayingHandler && msePlayingVideo) {
+                  try { msePlayingVideo.removeEventListener('playing', msePlayingHandler); } catch (e) {}
+                }
+                msePlayingHandler = null;
+                msePlayingVideo = null;
+                if (mseSeekHandler && mseSeekVideo) {
+                  try { mseSeekVideo.removeEventListener('seeked', mseSeekHandler); } catch (e) {}
+                }
+                mseSeekHandler = null;
+                mseSeekVideo = null;
+                if (mseParkHandler) {
+                  if (mseParkVideo) {
+                    try { mseParkVideo.removeEventListener('play', mseParkHandler); } catch (e) {}
+                  }
+                  try { document.removeEventListener('visibilitychange', mseParkHandler); } catch (e) {}
+                  try { window.removeEventListener('online', mseParkHandler); } catch (e) {}
+                  mseParkHandler = null;
+                  mseParkVideo = null;
+                }
+              };
+              // Diagnóstico nativeFallback só se um engine MSE existiu
+              // de fato: no_mse/attach_null nascem nativos em t≈0 (sem
+              // tempo MSE comido, watchdog do modal já cobre) e postar
+              // a graça ali era falso MSE→nativo — StreamTape sem
+              // engine também não posta. Flag (não o engine atual):
+              // mseNative destrói o engine antes de postar, e retry
+              // após el ausente ainda é transição MSE→nativo real.
+              // A flag liga também no callback do attach (síncrono ou
+              // não): codec/fatal síncrono caía pro nativo ANTES do
+              // attach retornar engine, a flag ainda era false e o
+              // diagnóstico/graça nunca postava.
+              var mseEngineEverAttached = false;
+              var mseDiagnosticReason = function (reason) {
+                var raw = String(reason || "");
+                // Prefixo de quem chamou não entra no motivo:
+                // fatal:codec_* escondia o codec e fatal:mse_*
+                // duplicava o mse_fatal: (igual ao StreamTape).
+                while (raw.indexOf("fatal:") === 0) raw = raw.slice("fatal:".length);
+                // Codec: corta DEPOIS do prefixo e preserva o mime
+                // inteiro (vídeo+áudio), igual ao StreamTape. Sem
+                // colon/mime continua codec, sem detalhe vazio.
+                if (raw === "codec_unsupported" || raw.indexOf("codec_unsupported:") === 0) {
+                  var codecDetail = raw.slice("codec_unsupported".length).replace(/^:/, "")
+                    .replace(/[^a-zA-Z0-9_:.\/=;,-]/g, "").slice(0, 140);
+                  return codecDetail ? "mse_codec:" + codecDetail : "mse_codec";
+                }
+                var r = raw.replace(/[^a-zA-Z0-9_:.\/-]/g, "").slice(0, 80);
+                if (r === "mse_timeout") return "mse_timeout";
+                if (r === "mse_fatal" || r === "mse_fatal:") return "mse_fatal";
+                if (r.indexOf("mse_fatal:") === 0) return r;
+                return r ? "mse_fatal:" + r : "mse_fatal";
+              };
               var mseNative = function (reason) {
                 try { console.log('[md-mse] fallback nativo:', reason); } catch (e) {}
+                clearMseDeadline();
+                if (window.__piMseNative) return true; // já está no nativo (recovery pode ter recarregado)
+                // Destroy só DEPOIS da guarda __piMseNative (igual ao
+                // StreamTape): destroy pode disparar onFatal/onFallback
+                // síncrono (sb.abort/ms.close) e, com a guarda ainda
+                // baixa, a reentrada recursava no mseNative, postava o
+                // diagnóstico com o motivo do callback e recarregava o
+                // src por cima da carga que esta chamada ia iniciar.
+                // mseAttachVideo primeiro: em reattach que recria o
+                // Artplayer, customType.mp4 recebe o <video> novo
+                // enquanto window.artInstance ainda pode apontar pra
+                // instância antiga — priorizar artInstance atribuía
+                // o src no elemento velho e deixava o novo sem src.
+                var el = mseAttachVideo || (window.artInstance && window.artInstance.video) || document.querySelector('video');
+                // Sem elemento não assumiu a carga: quem chamou atribui o
+                // src direto (customType). Marcar __piMseNative aqui sem
+                // elemento travaria qualquer retry posterior — mas o
+                // motivo de uma transição real fica pendente pro retry
+                // postar o diagnóstico/graça em vez de perdê-lo.
+                if (!el) {
+                  if (window.__piMseEngine) {
+                    try { window.__piMseEngine.destroy(); } catch (e) {}
+                    window.__piMseEngine = null;
+                  }
+                  // Callback síncrono do destroy pode ter achado o
+                  // elemento e assumido o nativo: não retorna false
+                  // (quem chamou atribuiria o src de novo por cima).
+                  if (window.__piMseNative) return true;
+                  if (mseEngineEverAttached && reason !== 'no_mse' && reason !== 'attach_null') {
+                    msePendingDiagnosticReason = reason;
+                  }
+                  return false;
+                }
+                var effectiveReason = msePendingDiagnosticReason || reason;
+                msePendingDiagnosticReason = null;
+                var shouldPostDiagnostic = mseEngineEverAttached &&
+                  effectiveReason !== 'no_mse' && effectiveReason !== 'attach_null';
+                // Guarda ANTES do post/load: reentrada (callback do
+                // load, segundo mseNative) já enxerga o nativo e não
+                // duplica diagnóstico nem recarrega o src.
+                window.__piMseNative = true;
+                if (shouldPostDiagnostic) {
+                  try { window.parent.postMessage({ type: "WATCHPLAY_DIAGNOSTIC", provider: "srv_mixdrop", reason: mseDiagnosticReason(effectiveReason), nativeFallback: true }, "*"); } catch (e) {}
+                }
                 if (window.__piMseEngine) {
                   try { window.__piMseEngine.destroy(); } catch (e) {}
                   window.__piMseEngine = null;
                 }
-                if (window.__piMseNative) return true; // já está no nativo (recovery pode ter recarregado)
-                var el = (window.artInstance && window.artInstance.video) || document.querySelector('video');
-                // Sem elemento não assumiu a carga: quem chamou atribui o
-                // src direto (customType). Marcar __piMseNative aqui sem
-                // elemento travaria qualquer retry posterior.
-                if (!el) return false;
-                window.__piMseNative = true;
                 // Pausa vigente ANTES de src/load (load reseta o elemento):
                 // intenção do usuário, ou el.paused depois de já ter tocado
                 // (pausa da recovery/holding não é do usuário). Antes só
@@ -561,7 +680,7 @@ const router = Router();
                 var savedVolume = el && typeof el.volume === 'number' ? el.volume : 1;
                 var savedMuted = !!(el && el.muted);
                 if (el) {
-                  el.src = videoUrl;
+                  el.src = mseAttachUrl || videoUrl;
                   try { el.load(); } catch (e) {}
                   var started = false;
                   var startPlayback = function () {
@@ -612,13 +731,197 @@ const router = Router();
                 type: "mp4",
                 customType: {
                   mp4: function (video, url, artInstance) {
+                    // Novo attach invalida tudo do anterior: geração
+                    // nova (callback/listener velho vira no-op), prazo
+                    // e listener playing removidos, engine anterior
+                    // destruído (senão dois engines brigam pelo mesmo
+                    // <video> no reattach).
+                    var attachGeneration = ++mseAttachGeneration;
+                    mseAttachUrl = url;
+                    mseAttachVideo = video;
+                    msePendingDiagnosticReason = null;
+                    clearMseDeadline();
+                    if (window.__piMseEngine) {
+                      try { window.__piMseEngine.destroy(); } catch (e) {}
+                      window.__piMseEngine = null;
+                    }
+                    // Flag do diagnóstico é DESTE attach: callback
+                    // síncrono (no_mse) antes do engine retornar não
+                    // herda o "engine existiu" do attach anterior.
+                    mseEngineEverAttached = false;
+                    if (window.__piMseNative) { video.src = url; return; }
                     if (window.PlayInfinityMp4Mse && window.MediaSource && typeof window.MediaSource.isTypeSupported === 'function') {
-                      var engine = window.PlayInfinityMp4Mse.attach(video, url, {
-                        initialTime: initialResumeAt > 2 ? initialResumeAt : 0,
-                        onFatal: function (reason) { mseNative('fatal:' + reason); },
-                        onFallback: function (reason) { mseNative(reason); }
-                      });
+                      var engine = null;
+                      try {
+                        engine = window.PlayInfinityMp4Mse.attach(video, url, {
+                          initialTime: initialResumeAt > 2 ? initialResumeAt : 0,
+                          onFatal: function (reason) {
+                            if (attachGeneration !== mseAttachGeneration) return;
+                            mseEngineEverAttached = true;
+                            mseNative('fatal:' + reason);
+                          },
+                          onFallback: function (reason) {
+                            if (attachGeneration !== mseAttachGeneration) return;
+                            // no_mse nasce nativo (sem graça); qualquer
+                            // outro fallback é engine real, mesmo síncrono.
+                            if (reason !== 'no_mse') mseEngineEverAttached = true;
+                            mseNative(reason);
+                          }
+                        });
+                      } catch (e) {
+                        engine = null;
+                      }
+                      if (attachGeneration !== mseAttachGeneration) {
+                        // Reattach reentrante durante callback síncrono:
+                        // este engine é do attach velho.
+                        if (engine) { try { engine.destroy(); } catch (e) {} }
+                        return;
+                      }
+                      if (window.__piMseNative) {
+                        // Callback síncrono já caiu pro nativo e atribuiu
+                        // src+load: engine retornado depois é zumbi, não
+                        // sobrescreve __piMseEngine nem arma deadline.
+                        if (engine) { try { engine.destroy(); } catch (e) {} }
+                        window.__piMseEngine = null;
+                        return;
+                      }
                       window.__piMseEngine = engine;
+                      if (engine) mseEngineEverAttached = true;
+                      if (engine) {
+                        // Mesmo prazo do StreamTape: sem playing em 4,5s o
+                        // nativo assume com tempo de entregar metadados
+                        // antes do watchdog de 8s do modal (MixDrop não
+                        // tinha prazo e o MSE comia a janela inteira).
+                        // Guarda POR ATTACH: playbackEverStarted é da
+                        // sessão (fonte anterior tocou não prova esta).
+                        var attachPlayed = false;
+                        var mseDeadlineRearms = 0;
+                        // Baseline já nasce no alvo da retomada/seek
+                        // pendente: salto inicial não é progresso, mas
+                        // tocar a partir dele também não parece salto.
+                        var mseDeadlineLastTime = Math.max(video.currentTime || 0, initialResumeAt || 0);
+                        var mseDeadlineLastCheckAt = Date.now();
+                        // Mesmo contrato do StreamTape: pausa intencional/
+                        // autoplay bloqueado com fonte provada, aba oculta
+                        // ou offline ESTACIONA o prazo (sem loop de 1s) e
+                        // volta a contar no play/volta da aba/rede; fonte
+                        // provada com play pendente ganha graça limitada.
+                        var mseDeadlineParkWorthy = function () {
+                          // userPauseIntent nasce de startPaused e é
+                          // atualizado nos comandos; startPaused cru é
+                          // stale depois do primeiro play e estacionaria
+                          // pausa que não é mais do usuário.
+                          return (video.paused && (userPauseIntent || (video.readyState >= 2 && video.duration > 0))) ||
+                            (typeof document !== 'undefined' && document.hidden) ||
+                            (typeof navigator !== 'undefined' && navigator.onLine === false);
+                        };
+                        var parkMseDeadline = function () {
+                          if (mseParkHandler) return;
+                          mseParkVideo = video;
+                          mseParkHandler = function () {
+                            if (attachGeneration !== mseAttachGeneration) return;
+                            var handler = mseParkHandler;
+                            mseParkHandler = null;
+                            mseParkVideo = null;
+                            try { video.removeEventListener('play', handler); } catch (e) {}
+                            try { document.removeEventListener('visibilitychange', handler); } catch (e) {}
+                            try { window.removeEventListener('online', handler); } catch (e) {}
+                            if (attachPlayed || window.__piMseNative) { clearMseDeadline(); return; }
+                            if (mseDeadlineParkWorthy()) { parkMseDeadline(); return; }
+                            // Progresso feito ESTACIONADO (aba oculta/
+                            // offline tocando, playing perdido) prova
+                            // reprodução: resetar a baseline sem julgar
+                            // apagava a prova e o prazo novo virava
+                            // mse_timeout falso na volta. Seek pousando
+                            // (seeking/pendente) não prova.
+                            var parkedCur = video.currentTime || 0;
+                            var parkedElapsedSec = Math.max(0, (Date.now() - mseDeadlineLastCheckAt) / 1000);
+                            var parkedDeltaSec = parkedCur - mseDeadlineLastTime;
+                            if (!video.paused && !video.seeking && pendingSeekTarget === null && parkedDeltaSec > 0.25 && parkedDeltaSec <= parkedElapsedSec * 2 + 0.5) {
+                              attachPlayed = true;
+                              playbackEverStarted = true;
+                              clearMseDeadline();
+                              return;
+                            }
+                            mseDeadlineRearms = 0;
+                            // Alvo só entra na baseline se o seek ainda
+                            // não pousou (pendente/seeking/sem
+                            // metadados): seek que falhou e tocou do
+                            // início deixava a baseline no alvo velho,
+                            // delta sempre negativo, prova morta.
+                            var parkedTarget = pendingSeekTarget !== null
+                              ? pendingSeekTarget
+                              : ((video.seeking || video.readyState < 1) ? (initialResumeAt || 0) : 0);
+                            mseDeadlineLastTime = Math.max(parkedCur, parkedTarget);
+                            mseDeadlineLastCheckAt = Date.now();
+                            armMseDeadline(4500);
+                          };
+                          video.addEventListener('play', mseParkHandler);
+                          document.addEventListener('visibilitychange', mseParkHandler);
+                          window.addEventListener('online', mseParkHandler);
+                        };
+                        var armMseDeadline = function (delayMs) {
+                          var timerId = setTimeout(function () {
+                            // Timer velho não anula a referência do timer
+                            // do attach atual (clear não alcançaria ele).
+                            if (mseDeadlineTimer === timerId) mseDeadlineTimer = null;
+                            if (attachGeneration !== mseAttachGeneration) return;
+                            if (attachPlayed || window.__piMseNative) { clearMseDeadline(); return; }
+                            // Progresso real sem playing: timeout era falso.
+                            // Salto de seek/retomada não prova reprodução:
+                            // seeking/pendente o currentTime já está no
+                            // alvo, e seek curto cabia na janela do delta
+                            // (falso progresso, deadline desarmado com o
+                            // MSE travado no pouso). Igual ao estacionado.
+                            var cur = video.currentTime || 0;
+                            var elapsedSec = Math.max(0, (Date.now() - mseDeadlineLastCheckAt) / 1000);
+                            var deltaSec = cur - mseDeadlineLastTime;
+                            // Não zerar baseline antes do seek pousar:
+                            // estacionar/rearmar com currentTime=0
+                            // apagava o alvo e salto curto posterior
+                            // virava falso progresso.
+                            var armTarget = pendingSeekTarget !== null
+                              ? pendingSeekTarget
+                              : ((video.seeking || video.readyState < 1) ? (initialResumeAt || 0) : 0);
+                            mseDeadlineLastTime = Math.max(cur, armTarget);
+                            mseDeadlineLastCheckAt = Date.now();
+                            if (!video.paused && !video.seeking && pendingSeekTarget === null && deltaSec > 0.25 && deltaSec <= elapsedSec * 2 + 0.5) {
+                              attachPlayed = true;
+                              playbackEverStarted = true;
+                              clearMseDeadline();
+                              return;
+                            }
+                            if (mseDeadlineParkWorthy()) { parkMseDeadline(); return; }
+                            var mseProvenReady = video.readyState >= 3 || (video.readyState >= 2 && video.duration > 0);
+                            if (mseProvenReady && mseDeadlineRearms < 3) {
+                              mseDeadlineRearms++;
+                              armMseDeadline(1000);
+                              return;
+                            }
+                            mseNative('mse_timeout');
+                          }, delayMs);
+                          mseDeadlineTimer = timerId;
+                        };
+                        armMseDeadline(4500);
+                        msePlayingVideo = video;
+                        msePlayingHandler = function () {
+                          if (attachGeneration !== mseAttachGeneration) return;
+                          attachPlayed = true;
+                          playbackEverStarted = true;
+                          clearMseDeadline();
+                        };
+                        video.addEventListener('playing', msePlayingHandler, { once: true });
+                        // Seek/retomada que pousa depois do attach zera
+                        // a baseline: salto curto não vira prova de
+                        // reprodução; avanço real depois do pouso prova.
+                        mseSeekVideo = video;
+                        mseSeekHandler = function () {
+                          if (attachGeneration !== mseAttachGeneration) return;
+                          mseDeadlineLastTime = video.currentTime || 0;
+                          mseDeadlineLastCheckAt = Date.now();
+                        };
+                        video.addEventListener('seeked', mseSeekHandler);
+                      }
                       if (!engine && !mseNative('attach_null')) video.src = url;
                     } else {
                       // mseNative já atribui src+load; atribuir video.src

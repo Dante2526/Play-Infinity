@@ -41,6 +41,13 @@ test('item 3: pausa intencional pronta não é autoplay bloqueado nem fallback',
   // Renovação interna do wrapper (BYSE) também segura; sem ela, não.
   assert.equal(rec.shouldHoldStartupWatchdog({ awaitingGesture: false, playbackConfirmed: false, renewing: true }), true);
   assert.equal(rec.shouldHoldStartupWatchdog({ awaitingGesture: false, playbackConfirmed: false, renewing: false }), false);
+  // Rodada 6: confirmado, nenhum hold de startup segura (pausa
+  // depois de tocar não polla rearm pelo filme inteiro) e a graça
+  // do gesto segura o watchdog até o fireGestureGrace julgar.
+  assert.equal(rec.shouldHoldStartupWatchdog({ awaitingGesture: false, playbackConfirmed: true, intentionalPause: true }), false);
+  assert.equal(rec.shouldHoldStartupWatchdog({ awaitingGesture: false, playbackConfirmed: true, renewing: true }), false);
+  assert.equal(rec.shouldHoldStartupWatchdog({ awaitingGesture: false, playbackConfirmed: false, gestureGrace: true }), true);
+  assert.equal(rec.shouldHoldStartupWatchdog({ awaitingGesture: false, playbackConfirmed: true, gestureGrace: true }), false);
 });
 
 test('item 3: modal libera visibilidade no pausado-pronto sem fingir playback', () => {
@@ -54,23 +61,23 @@ test('item 3: modal libera visibilidade no pausado-pronto sem fingir playback', 
   // Overlay e skin enxergam o pausado-pronto (clique liberado).
   assert.match(modal, /\(\(!playbackConfirmedRef\.current && !pausedReady\) \|\| !iframeVisible\)/);
   assert.match(modal, /!iframeVisible \|\| \(!playbackConfirmedRef\.current && !pausedReady\)/);
-  // Watchdog segura só com pausa intencional confirmada pronta (ou
-  // renovação interna): os 3 timers (principal, graça +6s e
-  // sem-metadados) passam pelo MESMO helper holdWatchdog — uma única
-  // definição do critério, três pontos de guarda. Rearme de 5s só
-  // durante renewing (janela limitada; gesto/pausa não rearmam) e o
-  // cleanup do efeito cancela os rearmes pendentes.
-  assert.equal((modal.match(/intentionalPausedReady: pausedReadyRef\.current && hasIntentionalPause\(\)/g) || []).length, 1);
+  // Watchdog segura com pausa intencional vigente mesmo sem
+  // metadados (rodada 5: pausedReady não é pré-requisito): os 3
+  // timers (principal, graça +6s e sem-metadados) passam pelo MESMO
+  // helper holdWatchdog — uma única definição do critério, três
+  // pontos de guarda. Pausa estaciona COM rearm de 5s (play/
+  // expiração volta a julgar); gesto segue sem rearm.
+  assert.equal((modal.match(/intentionalPause: intentionalPause \|\| pauseResumeGraceRemainingMs > 0/g) || []).length, 1);
   // Item 7: offline/oculto também segura (sem comutar), sondando a
   // volta + graça de retorno; renewing rearma em 5s como antes.
   assert.match(modal, /const holdWatchdog = \(rearm: \(\) => void\) => \{/);
   assert.match(modal, /shouldHoldStartupWatchdog\(\{[^}]*renewing, offline, documentHidden \}\)/);
-  assert.match(modal, /if \(renewing\) \{\s*\n\s*rearmTimers\.push\(setTimeout\(rearm, 5000\)\);/);
+  assert.match(modal, /if \(renewing\) \{[\s\S]*?const rearmMs = mseGraceRemainingMs > 0\s*\n\s*\? Math\.min\(5000, mseGraceRemainingMs \+ 50\)\s*\n\s*: 5000;\s*\n\s*scheduleRearm\(rearm, rearmMs\);/);
   assert.match(modal, /else if \(offline \|\| documentHidden\)/);
-  assert.match(modal, /setTimeout\(pollReturn, STARTUP_WATCHDOG_REARM_MS\)/);
-  assert.match(modal, /setTimeout\(rearm, STARTUP_WATCHDOG_RETURN_GRACE_MS\)/);
+  assert.match(modal, /scheduleRearm\(pollReturn, STARTUP_WATCHDOG_REARM_MS\)/);
+  assert.match(modal, /scheduleRearm\(rearm, STARTUP_WATCHDOG_RETURN_GRACE_MS\)/);
   for (const timer of ['fireMainWatchdog', 'fireGrace', 'fireFastMeta']) {
-    assert.match(modal, new RegExp(`if \\(holdWatchdog\\(${timer}\\)\\) return;`), `${timer} guardado pelo holdWatchdog`);
+    assert.match(modal, new RegExp(`if \\(holdWatchdog\\(${timer}\\)\\) \\{`), `${timer} guardado pelo holdWatchdog`);
   }
   assert.match(modal, /for \(const rearmTimer of rearmTimers\) clearTimeout\(rearmTimer\);/);
   // Metadata não autoplaya com pausa intencional; gesto suprimido.
@@ -91,7 +98,7 @@ test('item 3 irmãos: guest/host pausado, episódio pausado, fallback pausado', 
   assert.match(capture, /nextTransitionTriggerRef\.current !== "autoplay" && !showEndScreen && !autoplayCountdown/);
   // PAUSE da skin durante loading registra intenção; PLAY limpa.
   assert.match(modal, /if \(type === "PAUSE"\) \{\s*\n\s*intentionalPauseRef\.current = \{/);
-  assert.match(modal, /if \(type === "PLAY" \|\| type === "TOGGLE_PLAY"\) \{\s*\n\s*pendingManualPauseRef\.current = null;\s*\n\s*intentionalPauseRef\.current = null;/);
+  assert.match(modal, /if \(type === "PLAY" \|\| type === "TOGGLE_PLAY"\) \{[\s\S]*?pendingManualPauseRef\.current = null;\s*\n\s*intentionalPauseRef\.current = null;/);
   // Download offline não autoplaya com pausa intencional (sem cair p/ online).
   assert.match(modal, /offlinePlayAfterSeekRef\.current = !hasIntentionalPause\(\)/);
 });

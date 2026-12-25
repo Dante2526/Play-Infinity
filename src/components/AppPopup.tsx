@@ -140,7 +140,7 @@ export function AppPopup({ uid, enabled, onOpenComics }: { uid: string | null; e
   const shareWhatsApp = () => {
     if (!link) return;
     const msg = encodeURIComponent(
-      `🍿 Assista a filmes, séries, doramas e animes em alta definição no Play Infinity!\n\nAcesse pelo meu link e teste grátis por 30 minutos:\n${link}`
+      `Assista a filmes, séries, doramas e animes em alta definição no Play Infinity!\n\nAcesse pelo meu link e teste grátis por 30 minutos:\n${link}`
     );
     window.open(`https://api.whatsapp.com/send?text=${msg}`, "_blank", "noopener,noreferrer");
   };
