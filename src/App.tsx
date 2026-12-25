@@ -158,6 +158,7 @@ import {
   type PlaybackLeaseBlockReason,
   type PlaybackLeaseSlot,
 } from "./services/playbackLease";
+import { prefetchPlaybackCandidates } from "./services/playbackStartup";
 import { ScreenLimitOverlay } from "./components/ScreenLimitOverlay";
 
 const FALLBACK_POSTER = "https://images.unsplash.com/photo-1536440136628-849c177e76a1?auto=format&fit=crop&w=500&q=80";
@@ -2092,6 +2093,17 @@ export default function App() {
     if (isOfflinePlaybackUrl(resolvedUrl)) {
       releasePlaybackLease("vod");
     } else {
+      // Candidates em paralelo ao lease: consulta pura, o modal consome
+      // a mesma promise — clique não paga lease -> candidates em série.
+      const candId = tmdbId || imdbId;
+      if (candId) prefetchPlaybackCandidates({
+        id: String(candId),
+        type: resolvedMediaType === 'series' ? 'tv' : 'movie',
+        season: resolvedSeason || 1,
+        episode: resolvedEpisode || 1,
+        name: title ? title.split(/\s*-\s*(?:T\d|Temporada|\d+ª\s*Temp)/i)[0].trim() : '',
+        preferred: resolvedServerKey,
+      });
       const lease = await acquirePlaybackLease("vod", "vod", {
         takeover: leaseOpts?.takeover,
         onRevoked: (active, reason) => handleLeaseRevoked("vod", active, reason),

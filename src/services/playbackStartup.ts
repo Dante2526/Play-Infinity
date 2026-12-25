@@ -323,6 +323,30 @@ export function unprobedPossibleDubbedReserveKeys(
 
 const apiOrigin = getApiBaseUrl;
 
+// Prefetch de candidates em paralelo ao lease de telas: candidates é
+// consulta pura de catálogo (não depende do lease), então o clique não
+// paga lease -> candidates em série. O modal consome a mesma promise
+// (em voo ou resolvida há <30s); refresh explícito ignora o prefetch.
+let candidatesPrefetch: { identity: string; at: number; promise: Promise<Record<string, CatalogueHint> | null> } | null = null;
+export function prefetchPlaybackCandidates(input: { id: string; type: 'movie' | 'tv'; season: number; episode: number; name?: string; preferred?: string }, fetcher: typeof fetch = fetch) {
+  const identity = `${input.type}:${input.id}:${input.type === 'tv' ? `${input.season}:${input.episode}` : ''}`;
+  if (candidatesPrefetch?.identity === identity && Date.now() - candidatesPrefetch.at < 30000) return;
+  const params = new URLSearchParams({ id: input.id, type: input.type, s: String(input.season), e: String(input.episode), name: input.name || '', refresh: '0', ...(input.preferred ? { preferred: input.preferred } : {}) });
+  const promise = (async (): Promise<Record<string, CatalogueHint> | null> => {
+    const ctrl = new AbortController();
+    const t = setTimeout(() => ctrl.abort(), 5000);
+    try {
+      const r = await fetcher(apiOrigin() + '/api/playback-candidates?' + params, { signal: ctrl.signal });
+      const d = await r.json();
+      return r.ok && d.identity === identity ? (d.servers || {}) : null;
+    } catch { return null; }
+    finally { clearTimeout(t); }
+  })();
+  candidatesPrefetch = { identity, at: Date.now(), promise };
+  // Falha não fica cacheada: próximo clique tenta de novo.
+  void promise.then(v => { if (!v && candidatesPrefetch?.promise === promise) candidatesPrefetch = null; });
+}
+
 export async function preparePlaybackStartup(
   input: StartupInput,
   signal: AbortSignal,
@@ -342,7 +366,28 @@ export async function preparePlaybackStartup(
       : {})
   });
 
+  if (signal.aborted) throw new DOMException('Cancelled', 'AbortError');
   let hints: Record<string, CatalogueHint> = {};
+  if (input.refresh && candidatesPrefetch?.identity === identity) candidatesPrefetch = null;
+  const prefetched = !input.refresh && candidatesPrefetch?.identity === identity && Date.now() - candidatesPrefetch.at < 30000
+    ? candidatesPrefetch.promise : null;
+  if (prefetched) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let onAbort: (() => void) | undefined;
+    const got = await Promise.race([prefetched, new Promise<null>(resolve => {
+      timer = setTimeout(() => resolve(null), 5000);
+      onAbort = () => resolve(null);
+      signal.addEventListener('abort', onAbort, { once: true });
+    })]).finally(() => {
+      if (timer) clearTimeout(timer);
+      if (onAbort) signal.removeEventListener('abort', onAbort);
+    });
+    if (signal.aborted) throw new DOMException('Cancelled', 'AbortError');
+    // Falha/timeout do prefetch degrada p/ hints vazios numa tentativa
+    // só (igual ao fluxo original) — sem segunda requisição em série.
+    if (got) hints = got;
+    if (candidatesPrefetch?.promise === prefetched) candidatesPrefetch = null;
+  } else {
   const meta = new AbortController();
   const stop = () => meta.abort();
   signal.addEventListener('abort', stop, { once: true });
@@ -356,6 +401,7 @@ export async function preparePlaybackStartup(
   finally {
     clearTimeout(mt);
     signal.removeEventListener('abort', stop);
+  }
   }
 
   if (signal.aborted) throw new DOMException('Cancelled', 'AbortError');

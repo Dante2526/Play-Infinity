@@ -660,3 +660,30 @@ test('explicitPreferred inconclusivo lidera a cauda inconclusiva, provado dublad
  assert.match(modal,/nextStartupKey\(plan\.candidates[^;]*plan\.hints,plan\.preferred\)/);
  assert.match(modal,/nextStartupKey\(rankPlaybackServers[\s\S]{0,200}?verifiedHints, planPreferred\)/);
 });
+
+test('prefetch candidates paralelo ao lease + signal já abortado não busca', async () => {
+  let calls = 0;
+  const fetcher = async (url) => {
+    calls++;
+    const u = new URL(url, 'https://test');
+    if (u.pathname.endsWith('/api/playback-candidates')) {
+      return { ok: true, json: async () => ({ identity: 'tv:99:1:2', servers: { srv_mixdrop: { listed: true, warm: true, audioPriority: 0 } } }) };
+    }
+    return { ok: true, json: async () => ({ identity: 'tv:99:1:2', servers: {} }) };
+  };
+  api.prefetchPlaybackCandidates({ id: '99', type: 'tv', season: 1, episode: 2 }, fetcher);
+  const p = await api.preparePlaybackStartup(
+    { id: '99', type: 'tv', season: 1, episode: 2, keys: ['srv_mixdrop'] },
+    new AbortController().signal, () => {}, fetcher);
+  assert.equal(p.selected, 'srv_mixdrop', 'warm dublado do prefetch abre direto');
+  assert.equal(calls, 1, 'candidates buscado uma vez só (prefetch), prepare não repete');
+  const c = new AbortController(); c.abort();
+  await assert.rejects(
+    api.preparePlaybackStartup({ id: '100', type: 'movie', season: 1, episode: 1, keys: ['srv_byse'] }, c.signal, () => {}, fetcher),
+    { name: 'AbortError' });
+  assert.equal(calls, 1, 'signal já abortado não dispara fetch');
+  const fs = require('node:fs');
+  const app = fs.readFileSync(require('node:path').join(__dirname, '../src/App.tsx'), 'utf8');
+  assert.match(app, /prefetchPlaybackCandidates\(\{[\s\S]{0,500}?const lease = await acquirePlaybackLease/,
+    'prefetch dispara antes do await do lease');
+});
