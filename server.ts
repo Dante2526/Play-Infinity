@@ -297,7 +297,7 @@ process.on("uncaughtException", (err) => {
       }
 
       // Converter o base64
-      const base64Data = imageBase64.replace(/^data:image\/\w+;base64,/, "");
+      const base64Data = imageBase64.replace(/^data:image\/\w+;base64,/i, "");
       const buffer = Buffer.from(base64Data, 'base64');
 
       // Valida tamanho real pós-decode: máximo 5MB (mesmo limite prometido na UI)
@@ -492,7 +492,7 @@ process.on("uncaughtException", (err) => {
     "/saimo-lookup",
     "/anidigital-lookup",
     "/extract-player",
-    "/player-diagnostics",
+    "/admin/player-diagnostics",
     "/find-cast-source",
     "/native-player",
     "/anime-stream",

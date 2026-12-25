@@ -265,7 +265,7 @@ test('continuar lendo: remover item e limpar histórico só da seção/perfil', 
   assert.match(page, /Limpar histórico/, 'botão limpar histórico');
   assert.match(page, /Remover \$\{entry\.seriesName\} do Continuar lendo/, 'remover por item');
   assert.match(page, /<ConfirmModal/, 'confirmação antes de apagar');
-  assert.match(page, /sectionOfId\(entry\.seriesId\) === section/, 'limpeza escopada na seção');
+  assert.match(page, /sectionOfEntry\(entry\) === section/, 'limpeza escopada na seção (kind persistido manda)');
 });
 
 test('spinner só no item clicado (continuar lendo e capítulos)', () => {

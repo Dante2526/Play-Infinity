@@ -60,24 +60,24 @@ export function detectDeviceMetadata(uaString?: string): { name: string; type: D
     else if (ua.includes("appletv")) tvBrand = "Apple TV";
     else if (ua.includes("crkey")) tvBrand = "Chromecast";
     else if (isFireTv) tvBrand = "Fire TV Stick";
-    return { name: tvBrand, type: "tv", userAgent: (uaString || "").slice(0, 150) };
+    return { name: tvBrand, type: "tv", userAgent: rawUa.slice(0, 150) };
   }
 
   // App nativo Android (Capacitor)
   const isCapacitor = typeof Capacitor !== "undefined" && typeof Capacitor.isNativePlatform === "function" && Capacitor.isNativePlatform();
   if (isCapacitor || ua.includes("capacitor") || ua.includes("wv") || ua.includes("; wv")) {
-    return { name: "App Android (Nativo)", type: "mobile", userAgent: (uaString || "").slice(0, 150) };
+    return { name: "App Android (Nativo)", type: "mobile", userAgent: rawUa.slice(0, 150) };
   }
 
   // Tablets
   if (ua.includes("ipad") || (ua.includes("android") && !ua.includes("mobile"))) {
     const tabletName = ua.includes("ipad") ? "iPad (Apple)" : "Tablet Android";
-    return { name: tabletName, type: "tablet", userAgent: (uaString || "").slice(0, 150) };
+    return { name: tabletName, type: "tablet", userAgent: rawUa.slice(0, 150) };
   }
 
   // Smartphones Mobile Web
   if (ua.includes("iphone")) {
-    return { name: "iPhone (Safari / Web)", type: "mobile", userAgent: (uaString || "").slice(0, 150) };
+    return { name: "iPhone (Safari / Web)", type: "mobile", userAgent: rawUa.slice(0, 150) };
   }
   if (ua.includes("android") && ua.includes("mobile")) {
     let browser = "Chrome";
@@ -85,7 +85,7 @@ export function detectDeviceMetadata(uaString?: string): { name: string; type: D
     else if (ua.includes("firefox")) browser = "Firefox";
     else if (ua.includes("opera") || ua.includes("opr")) browser = "Opera";
     else if (ua.includes("edg")) browser = "Edge";
-    return { name: `Celular Android (${browser})`, type: "mobile", userAgent: (uaString || "").slice(0, 150) };
+    return { name: `Celular Android (${browser})`, type: "mobile", userAgent: rawUa.slice(0, 150) };
   }
 
   // Desktop (Windows, Mac, Linux)
@@ -101,7 +101,7 @@ export function detectDeviceMetadata(uaString?: string): { name: string; type: D
   else if (ua.includes("safari/") && !ua.includes("chrome/")) browser = "Safari";
   else if (ua.includes("opera") || ua.includes("opr/")) browser = "Opera";
 
-  return { name: `${browser} (${os})`, type: "desktop", userAgent: (uaString || "").slice(0, 150) };
+  return { name: `${browser} (${os})`, type: "desktop", userAgent: rawUa.slice(0, 150) };
 }
 
 /**

@@ -1,5 +1,6 @@
 export interface HqProgressEntry {
   seriesId: string;
+  kind?: "comics" | "manga";
   seriesName: string;
   coverUrl?: string;
   chapterId: string;
@@ -41,6 +42,7 @@ function normalizeEntry(raw: unknown): HqProgressEntry | null {
   );
   return {
     seriesId,
+    kind: value.kind === "comics" || value.kind === "manga" ? value.kind : undefined,
     seriesName: String(value.seriesName || "Quadrinho"),
     coverUrl: typeof value.coverUrl === "string" && value.coverUrl ? value.coverUrl : undefined,
     chapterId,
@@ -84,6 +86,10 @@ export function upsertHqProgress(
   // Abrir sem capa não apaga a capa boa já salva da mesma série.
   if (!normalized.coverUrl && store[normalized.seriesId]?.coverUrl) {
     normalized.coverUrl = store[normalized.seriesId].coverUrl;
+  }
+  // Idem kind: gravação nova sem kind não apaga a seção já conhecida.
+  if (!normalized.kind && store[normalized.seriesId]?.kind) {
+    normalized.kind = store[normalized.seriesId].kind;
   }
   store[normalized.seriesId] = normalized;
   try {

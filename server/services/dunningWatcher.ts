@@ -1,15 +1,22 @@
 import { getAdminDb, getAdminMessaging, getAdminFieldValue } from "../firebaseAdmin";
 import { buildPushPayload, isDeadFcmTokenError, isMarketingQuietHours, isPrimaryPushInstance } from "./pushPayload";
+import { hasPaidHistory } from "./hqTrial";
+import { parseTrialTimestamp } from "../../src/utils/subscriptionStatus";
 
 /**
  * Watcher de INADIMPLENTES (retenção) — push de "saudação" convidando o
  * usuário com assinatura vencida a voltar e reativar.
  *
  * Critério de inadimplente (espelha deriveStatus de subscriptionStatus.ts):
- *  - Já foi assinante (tem dataExpiracao OU assinatura INATIVA/EXPIRADA), E
- *  - hoje está sem acesso premium (vencida/inativa), E
- *  - não é vitalício (tipoAcesso vitalicio nunca expira).
- *  Nunca assinou (trial/free sem histórico) → fora do público.
+ *  - Já foi assinante PAGANTE (hasPaidHistory de hqTrial: plano/Asaas/
+ *    dataExpiracao/dataPagamento/criadoPorAdmin legível), E
+ *  - hoje está sem acesso premium (vencida/inativa/cancelada), E
+ *  - não é vitalício (tipoAcesso vitalicio nunca expira), E
+ *  - não está em trial vigente (qualquer campo testarAte/testarAteEm/
+ *    testeExpiracao/trialUntil/hqTrialUntil no futuro).
+ *  Cadastro novo (assinatura INATIVA, tipoAcesso mensal, sem
+ *  pagamento) e quem nunca assinou (trial/free sem histórico) →
+ *  fora do público: INATIVA sozinha não prova que um dia pagou.
  *
  * Anti-spam: cooldown de 3 DIAS por usuário (lastDunningPushAt no Firestore),
  * máximo de 200 usuários por ciclo (ordenados pelos que fazem mais tempo que
@@ -40,6 +47,22 @@ export function isDelinquentUser(data: any, now = Date.now()): boolean {
   const tipoAcesso = String(data.tipoAcesso || data.accessType || "").toLowerCase();
   if (tipoAcesso === "vitalicio" || tipoAcesso === "vitalício") return false;
 
+  // Trial vigente não é inadimplência — mesmo ex-assinante dentro da
+  // janela de teste está com acesso, não é hora de cobrar retorno.
+  // Todos os campos, não só o primeiro presente: doc legado pode ter
+  // testarAte vencido/inválido e trialUntil (ou a janela HQ) vigente.
+  const trialFields = [
+    data.testarAte,
+    data.testarAteEm,
+    data.testeExpiracao,
+    data.trialUntil,
+    data.hqTrialUntil,
+  ];
+  if (trialFields.some((value) => {
+    const trialUntil = parseTrialTimestamp(value);
+    return trialUntil !== null && trialUntil > now;
+  })) return false;
+
   // Explicitamente ativo E dentro da validade → em dia.
   const isExplicitlyActive = data.subscription === "ACTIVE" || data.assinatura === "ATIVA";
   const expDateStr = data.dataExpiracao || data.expirationDate;
@@ -52,16 +75,19 @@ export function isDelinquentUser(data: any, now = Date.now()): boolean {
   }
   if (isExplicitlyActive && !isExpired) return false;
 
-  // Precisa ter histórico de assinatura (ex-assinante):
-  const hasExpirationHistory = Boolean(expDateStr);
+  // Precisa ter sido pagante um dia (hasPaidHistory): cadastro novo
+  // nasce INATIVA/mensal sem pagamento e NÃO é inadimplente; trial
+  // curto do admin vencido idem. Ex-assinante e legado do admin
+  // (criadoPorAdmin/dataExpiracao) têm histórico e seguem elegíveis.
+  if (!hasPaidHistory(data)) return false;
+
   const inactiveSubscription =
     data.assinatura === "INATIVA" || data.assinatura === "EXPIRADA" ||
     data.subscription === "INACTIVE" || data.subscription === "EXPIRED";
-  if (!hasExpirationHistory && !inactiveSubscription) return false;
 
-  // Sem data de expiração e com assinatura inativa → inadimplente
-  // (cancelado/revogado). Com data → só conta se já venceu.
-  if (!hasExpirationHistory) return true;
+  // Sem data de expiração: só conta cancelado/revogado com histórico
+  // de pagamento. Com data → só conta se já venceu.
+  if (!expDateStr) return inactiveSubscription;
   return isExpired;
 }
 

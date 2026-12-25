@@ -1,4 +1,4 @@
-import { preparePlaybackStartup, createStartupMediaClock, startupMediaLimit, startupNoMetadataLimit, shouldReloadMixdropFrame, nextStartupKey, provenSourceRetryKey, isPlaybackStartedStatus, type CatalogueHint } from "../services/playbackStartup";
+import { preparePlaybackStartup, createStartupMediaClock, startupMediaLimit, startupNoMetadataLimit, shouldReloadMixdropFrame, nextStartupKey, provenSourceRetryKey, shouldSkipInconclusiveTailToProvenRetry, isPlaybackStartedStatus, type CatalogueHint } from "../services/playbackStartup";
 import { triggerBysePrewarm } from "../services/bysePrewarm";
 import { buildRenewalUrl, buildResumeTelemetry, decideResumeWatchdog, isLongPause, resumeDeadlineMs, resumeProfileFor, shouldRenewWhilePaused, renewalResponseProvesSource, type ResumeOutcome } from "../services/resumeAfterPause";
 import { getApiBaseUrl } from "../utils/apiBaseUrl";
@@ -2747,7 +2747,21 @@ export function VideoPlayerModal({
       if(fallbackAttemptsRef.current.has(selectedServerKey))return;
       fallbackAttemptsRef.current.add(selectedServerKey);
       const health=healthRef.current.identity===plan.identity?healthRef.current.servers:{};
-      const nextKey=nextStartupKey(plan.candidates.filter(key=>servers.some(s=>s.key===key)),fallbackAttemptsRef.current,health,plan.hints,plan.preferred);
+      // Causa comum (4+ distintos falharam, log Harry Potter
+      // 2026-12-25): pula a cauda inconclusiva e retoma a provada já,
+      // em vez de passear Vidara/Lulu/Saimo/Watch por ~60s na mesma
+      // rede/VPS suspeita. Alternativa provada não tentada não é pulada.
+      if(provenRetryRef.current.identity!==plan.identity)provenRetryRef.current={identity:plan.identity,keys:new Set()};
+      const planCandidates=plan.candidates.filter(key=>servers.some(s=>s.key===key));
+      const earlyExhaustedKeys=exhaustedDefinitiveRef.current.identity===plan.identity?exhaustedDefinitiveRef.current.keys:undefined;
+      const earlyProvenKey=provenSourceRetryKey(planCandidates,fallbackAttemptsRef.current,health,provenRetryRef.current.keys,plan.hints,earlyExhaustedKeys);
+      if(earlyProvenKey&&earlyProvenKey!==selectedServerKey&&shouldSkipInconclusiveTailToProvenRetry(planCandidates,fallbackAttemptsRef.current,health,earlyProvenKey,plan.hints)){
+        provenRetryRef.current.keys.add(earlyProvenKey);
+        fallbackAttemptsRef.current.delete(earlyProvenKey);
+        console.warn(`[VideoPlayerModal] ${fallbackAttemptsRef.current.size + 1} servidores falharam nesta abertura; retomando fonte provada (${earlyProvenKey}) sem passear nas reservas inconclusivas.`);
+        void handleServerSwitch(earlyProvenKey,true);return;
+      }
+      const nextKey=nextStartupKey(planCandidates,fallbackAttemptsRef.current,health,plan.hints,plan.preferred);
       const next=servers.find(s=>s.key===nextKey);
       if(next){void handleServerSwitch(next.key,true);return;}
       if(!startupExpandedRef.current){
@@ -3655,7 +3669,7 @@ export function VideoPlayerModal({
     // (startupNoMetadataLimit) — cascata de 10,5s/servidor não se repete.
     const coldByse = selectedServerKey === 'srv_byse' && !plan?.urls[selectedServerKey] && !plan?.hints?.srv_byse?.warm;
     const noMetaLimit = (alternative || soleProven)
-      ? startupNoMetadataLimit(selectedServerKey, plan?.candidates ?? [], fallbackAttemptsRef.current, health, { coldByse, coldSelect, hints: plan?.hints })
+      ? startupNoMetadataLimit(selectedServerKey, plan?.candidates ?? [], fallbackAttemptsRef.current, health, { coldByse, coldSelect, soleProven, hints: plan?.hints })
       : coldByse ? 14500 : 10500;
     // Prazo sem-metadados contado do nascimento do frame (relógio por
     // frame): re-render/recriação do efeito não reinicia a conta.

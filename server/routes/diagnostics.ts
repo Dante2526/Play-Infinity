@@ -210,16 +210,19 @@ const speedtestLimiter = rateLimit({
   // Limite estrito específico para webhook (10 tentativas/minuto)
 
   // API 2: Endpoint para receber novos episódios instantaneamente (Webhook Autenticado e Seguro)
-  router.get("/api/player-diagnostics", async (req, res) => {
+  // Só admin (requireAdminAuth global em server.ts protege /api/admin
+  // antes dos routers): sem chamador no frontend.
+  router.get("/api/admin/player-diagnostics", async (req, res) => {
     const testUrl = (req.query.url as string) || "https://v2.watchplay.shop/tvshow/66732/1/1";
     const validation = await validateSafeUrlAsync(testUrl);
     if (!validation.valid) {
       return res.status(403).json({ success: false, url: testUrl, error: validation.error });
     }
 
+    let headRes: Response | undefined;
     try {
       const startTime = Date.now();
-      const headRes = await fetchWithValidatedRedirects(testUrl, { signal: AbortSignal.timeout(15000),
+      headRes = await fetchWithValidatedRedirects(testUrl, { signal: AbortSignal.timeout(15000),
         validateUrl: async (u) => (await validateSafeUrlAsync(u.href)).valid,
         headers: {
           "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
@@ -254,6 +257,10 @@ const speedtestLimiter = rateLimit({
         url: testUrl,
         error: "Falha ao testar a página.",
       });
+    } finally {
+      // Só os headers interessam: cancela o corpo sempre, senão a
+      // conexão upstream fica presa até o timeout do socket.
+      await headRes?.body?.cancel().catch(() => undefined);
     }
   });
 

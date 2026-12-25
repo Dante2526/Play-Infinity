@@ -838,6 +838,8 @@ adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
           disabledCard("Fonte Kami Sama", hqSettings.effectiveKamiSiteUrl),
           disabledCard("Fonte OrangeManga", hqSettings.effectiveOrangeSiteUrl),
           disabledCard("Fonte OxeAnimes", hqSettings.effectiveOxeSiteUrl),
+          disabledCard("Fonte KitSuneYako", hqSettings.effectiveKitsuneSiteUrl),
+          disabledCard("Fonte MangaFlix", hqSettings.effectiveFlixSiteUrl),
         ];
       }
       const providers = await hqProvidersService.probeHealthProviders(freshProbe);

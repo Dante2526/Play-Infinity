@@ -1023,14 +1023,40 @@ export function createHqLibraryAdminRouter(
         const value = Number(raw);
         return Number.isFinite(value) ? value : null;
       };
-      const originalName =
-        (typeof req.headers["x-file-name"] === "string" &&
-          decodeURIComponent(req.headers["x-file-name"])) ||
-        text("originalName") ||
-        "capitulo.cbz";
-      const maxUpload = library.limitsPublic.maxUploadBytes;
-      const uploadDir = await library.uploadTempDir();
-      const uploadPath = path.join(uploadDir, "upload.bin");
+      // Fase inicial dentro de try/catch: decodeURIComponent de header
+      // malformado (% solto) lançava URIError e uploadTempDir() podia
+      // rejeitar — no Express 4 rejeição fora de try pendura a
+      // requisição sem resposta.
+      let originalName = "capitulo.cbz";
+      let maxUpload = 0;
+      let uploadDir = "";
+      let uploadPath = "";
+      try {
+        const rawHeaderName =
+          typeof req.headers["x-file-name"] === "string"
+            ? req.headers["x-file-name"]
+            : "";
+        let headerName = "";
+        if (rawHeaderName) {
+          try {
+            headerName = decodeURIComponent(rawHeaderName);
+          } catch {
+            headerName = rawHeaderName; // fallback: texto cru do header
+          }
+        }
+        originalName = headerName || text("originalName") || "capitulo.cbz";
+        maxUpload = library.limitsPublic.maxUploadBytes;
+        uploadDir = await library.uploadTempDir();
+        uploadPath = path.join(uploadDir, "upload.bin");
+      } catch (err) {
+        if (err instanceof HqLibraryError) {
+          sendError(res, err.status, err.code, err.message);
+          return;
+        }
+        console.error("[hqLibrary] Erro inesperado ao preparar upload:", (err as any)?.message || err);
+        sendError(res, 500, "HQ_LIBRARY_ERROR", "Erro interno ao preparar o upload.");
+        return;
+      }
       let received = 0;
       let tooLarge = false;
       try {
@@ -1109,13 +1135,22 @@ export function createHqLibraryAdminRouter(
   );
 
   router.delete("/api/admin/hq-library/:id", async (req: Request, res: Response) => {
-    const deleted = await library.deleteChapter(String(req.params.id || ""));
-    if (!deleted) {
-      sendError(res, 404, "HQ_LIBRARY_NOT_FOUND", "Capítulo da biblioteca não encontrado.");
-      return;
+    try {
+      const deleted = await library.deleteChapter(String(req.params.id || ""));
+      if (!deleted) {
+        sendError(res, 404, "HQ_LIBRARY_NOT_FOUND", "Capítulo da biblioteca não encontrado.");
+        return;
+      }
+      res.setHeader("Cache-Control", "no-store");
+      res.json({ success: true, stats: library.stats() });
+    } catch (err) {
+      if (err instanceof HqLibraryError) {
+        sendError(res, err.status, err.code, err.message);
+        return;
+      }
+      console.error("[hqLibrary] Erro inesperado ao excluir capítulo:", (err as any)?.message || err);
+      sendError(res, 500, "HQ_LIBRARY_ERROR", "Erro interno ao excluir o capítulo.");
     }
-    res.setHeader("Cache-Control", "no-store");
-    res.json({ success: true, stats: library.stats() });
   });
 
   return router;

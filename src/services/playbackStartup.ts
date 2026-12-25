@@ -982,7 +982,7 @@ export function startupNoMetadataLimit(
   candidates: string[],
   attempted: ReadonlySet<string>,
   health: ServerHealthMap,
-  opts: { coldByse?: boolean; coldSelect?: boolean; hints?: Record<string, CatalogueHint> } = {},
+  opts: { coldByse?: boolean; coldSelect?: boolean; soleProven?: boolean; hints?: Record<string, CatalogueHint> } = {},
 ) {
   const freshHealth = normalizePlaybackHealth(health);
   const verified = (k: string) => freshHealth[k]?.state === 'available';
@@ -990,6 +990,16 @@ export function startupNoMetadataLimit(
     k => k !== selectedKey && !attempted.has(k) && verified(k),
   );
   if (alternativeVerified) return verified(selectedKey) ? 8000 : 6000;
+  // Única provada/listada restante (incl. retomada provada, log Harry
+  // Potter 2026-12-25): o teto de mídia dela é 20s (startupMediaLimit),
+  // mas o sem-metadados cortava em 10,5s — resume em t=1845 + MSE→nativo
+  // não entrega metadados nesse prazo numa rede lenta, e a cascata ia
+  // passear nas reservas inconclusivas. Sem alternativa provada, quem
+  // julga é o teto de mídia: sem-metadados acompanha (MixDrop solo 18s,
+  // BYSE frio mantém o orçamento frio abaixo).
+  if (opts.soleProven && !(selectedKey === 'srv_byse' && opts.coldByse)) {
+    return selectedKey === 'srv_mixdrop' ? 18000 : 20000;
+  }
   // Atual warm (mídia verificada recente nos hints) com outra listada
   // por tentar: sem metadados em 8s perde a vez — warm não é seleção
   // fria, esperar 10,5s/19s só segurava a capa com alternativa provada
@@ -1077,6 +1087,33 @@ export function provenSourceRetryKey(
     rawHealth[k]?.state !== 'unavailable' &&
     !exhaustedDefinitive?.has(k) &&
     (rawHealth[k]?.state === 'available' || (hints?.[k]?.listed === true && hints[k].warm === true)));
+}
+
+/**
+ * Causa comum: 4+ servidores distintos falharam nesta abertura (log
+ * Harry Potter 2026-12-25: StreamTape/MixDrop/VIP sem metadados, BYSE
+ * 502 — e a cascata ainda passeou Vidara/Lulu/Saimo/Watch por ~60s,
+ * todos falhando, antes de retomar a provada). Com esse placar, a
+ * suspeita é rede/aparelho/VPS, não cada fonte: reserva inconclusiva
+ * (sem prova de mídia) não ganha a vez antes da retomada provada, e
+ * cada tentativa a menos é carga a menos na mesma VPS. Alternativa
+ * provada ainda não tentada (available fresco ou listado quente)
+ * continua na frente — pular só vale pra cauda sem prova.
+ */
+export function shouldSkipInconclusiveTailToProvenRetry(
+  candidates: string[],
+  attempted: ReadonlySet<string>,
+  rawHealth: ServerHealthMap,
+  provenKey: string | undefined,
+  hints?: Record<string, CatalogueHint>,
+): boolean {
+  if (!provenKey || attempted.size < 4) return false;
+  const freshHealth = normalizePlaybackHealth(rawHealth);
+  return !candidates.some(k =>
+    k !== provenKey && !attempted.has(k) &&
+    (freshHealth[k]?.state === 'available' ||
+      (hints?.[k]?.listed === true && hints[k].warm === true &&
+        freshHealth[k]?.state !== 'unavailable')));
 }
 
 export type PlaybackStartedStatus = {

@@ -262,6 +262,28 @@ test('sem metadados: alternativa verificada encurta a cascata (6s/8s), sem ela m
  assert.equal(api.startupNoMetadataLimit('srv_saimo_mp4',cand,new Set(),{},{hints:{srv_saimo_mp4:{listed:true,warm:false,audioPriority:0},srv_vidara:{listed:true,warm:true}}}),10500,'listada fria com outra listada mantém 10,5s');
  assert.equal(api.startupMediaLimit('srv_saimo_mp4',true,true,true),20000,'única provada: teto de mídia 20s');
  assert.equal(api.startupMediaLimit('srv_saimo_mp4',true,true,false),12000,'com alternativa real mantém 12s');
+ // Log Harry Potter 2026-12-25: retomada provada única (StreamTape,
+ // resume t=1845) cortava sem-metadados em 10,5s apesar do teto de
+ // mídia de 20s — soleProven acompanha o teto, sem alternativa provada.
+ assert.equal(api.startupNoMetadataLimit('srv_streamtape',['srv_streamtape','srv_saimo','srv_watchplay'],new Set(['srv_mixdrop','srv_vip','srv_byse']),{srv_streamtape:{state:'available'}},{soleProven:true,hints:{srv_streamtape:{listed:true,warm:true}}}),20000,'única provada: sem-metadados acompanha teto de 20s');
+ assert.equal(api.startupNoMetadataLimit('srv_mixdrop',cand,new Set(),{},{soleProven:true}),18000,'MixDrop solo mantém 18s');
+ assert.equal(api.startupNoMetadataLimit('srv_byse',cand,new Set(),{},{soleProven:true,coldByse:true}),14500,'BYSE frio solo mantém orçamento frio');
+ assert.equal(api.startupNoMetadataLimit('srv_byse',cand,new Set(),{},{soleProven:true,coldByse:false}),20000,'BYSE quente solo acompanha teto de 20s');
+ assert.equal(api.startupNoMetadataLimit('srv_streamtape',cand,new Set(),{srv_streamtape:{state:'available'},srv_vidara:{state:'available'}},{soleProven:true}),8000,'alternativa verificada ainda corta em 8s');
+});
+
+test('causa comum: 4+ falhas pulam cauda inconclusiva pra retomada provada',()=>{
+ // Log Harry Potter 2026-12-25: StreamTape/MixDrop/VIP sem metadados
+ // + BYSE 502, depois Vidara/Lulu/Saimo/Watch (~60s) todos falhando.
+ const cand=['srv_streamtape','srv_mixdrop','srv_vip','srv_byse','srv_vidara','srv_lulu','srv_saimo','srv_watchplay'];
+ const attempted=new Set(['srv_streamtape','srv_mixdrop','srv_vip','srv_byse']);
+ const health={srv_streamtape:{state:'available'}};
+ const hints={srv_streamtape:{listed:true,warm:true}};
+ assert.equal(api.shouldSkipInconclusiveTailToProvenRetry(cand,attempted,health,'srv_streamtape',hints),true,'4 falhas + cauda sem prova: retoma provada já');
+ assert.equal(api.shouldSkipInconclusiveTailToProvenRetry(cand,new Set(['srv_streamtape','srv_mixdrop','srv_vip']),health,'srv_streamtape',hints),false,'3 falhas ainda tentam a cauda');
+ assert.equal(api.shouldSkipInconclusiveTailToProvenRetry(cand,attempted,{...health,srv_vidara:{state:'available',checkedAt:Date.now()}},'srv_streamtape',hints),false,'alternativa available não tentada não é pulada');
+ assert.equal(api.shouldSkipInconclusiveTailToProvenRetry(cand,attempted,health,'srv_streamtape',{...hints,srv_lulu:{listed:true,warm:true}}),false,'listada quente não tentada não é pulada');
+ assert.equal(api.shouldSkipInconclusiveTailToProvenRetry(cand,attempted,health,undefined,hints),false,'sem provada, sem atalho');
 });
 
 test('fonte provada tentada ganha uma retomada antes do erro final',()=>{
@@ -659,7 +681,9 @@ test('explicitPreferred inconclusivo lidera a cauda inconclusiva, provado dublad
  const fs=require('node:fs');
  const modal=fs.readFileSync(require('node:path').join(__dirname,'../src/components/VideoPlayerModal.tsx'),'utf8');
  assert.match(modal,/preferred:userPreferred&&preferred\?preferred:prevPlan\?\.preferred/);
- assert.match(modal,/nextStartupKey\(plan\.candidates[^;]*plan\.hints,plan\.preferred\)/);
+ assert.match(modal,/nextStartupKey\(planCandidates[^;]*plan\.hints,plan\.preferred\)/);
+ assert.match(modal,/shouldSkipInconclusiveTailToProvenRetry\(planCandidates,fallbackAttemptsRef\.current,health,earlyProvenKey,plan\.hints\)/,'causa comum ligada na cascata com plano');
+ assert.match(modal,/startupNoMetadataLimit\(selectedServerKey, plan\?\.candidates \?\? \[\], fallbackAttemptsRef\.current, health, \{ coldByse, coldSelect, soleProven, hints: plan\?\.hints \}\)/,'soleProven ligado no prazo sem-metadados');
  assert.match(modal,/nextStartupKey\(rankPlaybackServers[\s\S]{0,200}?verifiedHints, planPreferred\)/);
 });
 

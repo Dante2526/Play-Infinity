@@ -2,7 +2,7 @@ import { isAllowedEmbedUrl, probeEmbedPlayer } from "../services/embedPlayerProx
 import { readHealthPrefix } from "../services/playbackHealth";
 import { Router } from "express";
 import { isPrivateOrLocalHost, createOpaqueProxyToken } from "../utils/helpers";
-import { readJsonWithCap, readTextWithCap } from "../utils/httpSecurity";
+import { readJsonWithCap, readTextWithCap, fetchWithValidatedRedirects, RedirectBlockedError } from "../utils/httpSecurity";
 import { deepRewriteWatchStreamUrls, deriveWatchPageFromReferer, deriveWatchRequestOrigin, isWatchProxyEntryUrl } from "../services/watchHlsProxy";
 import { applyViewerCors } from "../utils/viewerCors";
 
@@ -410,7 +410,10 @@ router.get("/api/admin/probe-channel", async (req, res) => {
   }
 });
 
-  router.post("/api/parse-m3u-playlist", async (req, res) => {
+  // Só admin (requireAdminAuth global em server.ts protege /api/admin
+  // antes dos routers): sem chamador no frontend, a rota pública era
+  // um fetch arbitrário de lista M3U pra qualquer um.
+  router.post("/api/admin/parse-m3u-playlist", async (req, res) => {
     try {
       let { url, content } = req.body || {};
       if (!url && !content) {
@@ -421,81 +424,110 @@ router.get("/api/admin/probe-channel", async (req, res) => {
 
       if (url) {
         let fetchUrl = String(url).trim();
-        // Converte links do GitHub blob / raw automaticamente para o link direto raw.githubusercontent.com
-        if (fetchUrl.includes("github.com")) {
-          if (fetchUrl.includes("/blob/")) {
-            fetchUrl = fetchUrl.replace("github.com", "raw.githubusercontent.com").replace("/blob/", "/");
-          } else if (fetchUrl.includes("/raw/")) {
-            fetchUrl = fetchUrl.replace("github.com", "raw.githubusercontent.com").replace("/raw/", "/");
-          } else if (!fetchUrl.endsWith(".m3u") && !fetchUrl.endsWith(".m3u8") && !fetchUrl.endsWith(".txt")) {
-            // Se for o link raiz de um repositório como github.com/owner/repo
-            const repoMatch = fetchUrl.match(/github\.com\/([^\/]+)\/([^\/\?#]+)/);
-            if (repoMatch) {
-              const owner = repoMatch[1];
-              const repo = repoMatch[2];
-              // Tenta carregar o arquivo CanaisBR01.m3u8 ou index.m3u8
-              fetchUrl = `https://raw.githubusercontent.com/${owner}/${repo}/master/CanaisBR01.m3u8`;
-            }
-          }
-        }
 
-        let parsedUrl;
+        let initialUrl: URL;
         try {
-          parsedUrl = new URL(fetchUrl);
+          initialUrl = new URL(fetchUrl);
         } catch {
           return res.status(400).json({ success: false, error: "Formato de URL inválido." });
         }
 
-        if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
+        if (initialUrl.protocol !== "http:" && initialUrl.protocol !== "https:") {
           return res.status(403).json({ success: false, error: "Protocolo não permitido." });
         }
+
+        // Credencial embutida (user:pass@host) nunca vai pro fetch:
+        // vazaria pro upstream/log e mascara o host real.
+        if (initialUrl.username || initialUrl.password) {
+          return res.status(403).json({ success: false, error: "URL com credencial embutida não permitida." });
+        }
+
+        // Converte links do GitHub blob/raw/repo para o raw direto —
+        // SÓ hostname exato github.com/www.github.com, parseando a
+        // URL (includes casava evil-github.com e github.com.evil.com).
+        if (initialUrl.hostname === "github.com" || initialUrl.hostname === "www.github.com") {
+          const segments = initialUrl.pathname.split("/").filter(Boolean);
+          const [owner, repo, kind, ...rest] = segments;
+          if (owner && repo && (kind === "blob" || kind === "raw") && rest.length > 0) {
+            const rawUrl = new URL(
+              `https://raw.githubusercontent.com/${owner}/${repo}/${rest.join("/")}`,
+            );
+            rawUrl.search = initialUrl.search;
+            rawUrl.hash = initialUrl.hash;
+            fetchUrl = rawUrl.toString();
+          } else if (
+            owner && repo &&
+            !/\.(m3u|m3u8|txt)$/i.test(initialUrl.pathname)
+          ) {
+            // Link raiz de repositório (github.com/owner/repo): tenta
+            // o arquivo CanaisBR01.m3u8 (fallback master->main abaixo).
+            fetchUrl = `https://raw.githubusercontent.com/${owner}/${repo}/master/CanaisBR01.m3u8`;
+          }
+        }
+
+        const parsedUrl = new URL(fetchUrl);
 
         if (await isPrivateOrLocalHost(parsedUrl.hostname)) {
           return res.status(403).json({ success: false, error: "Acesso a endereços locais/privados bloqueado por segurança (Anti-SSRF)." });
         }
 
-        // SSRF protection: allow M3U playlists, TXT files or trusted repositories
+        // SSRF protection: allow M3U playlists, TXT files or trusted repositories.
+        // Host confiável por igualdade/sufixo de domínio, nunca includes
+        // (evil-github.com / github.com.evil.com não são confiáveis).
         const pathname = parsedUrl.pathname.toLowerCase();
-        const isTrustedHost = parsedUrl.hostname.includes("githubusercontent.com") || 
-                              parsedUrl.hostname.includes("github.com") || 
-                              parsedUrl.hostname.includes("pastebin.com") ||
-                              parsedUrl.hostname.includes("gitlab.com");
+        const trustedHosts = ["github.com", "githubusercontent.com", "pastebin.com", "gitlab.com"];
+        const isTrustedHost = trustedHosts.some(
+          (host) => parsedUrl.hostname === host || parsedUrl.hostname.endsWith(`.${host}`),
+        );
         if (!pathname.endsWith(".m3u") && !pathname.endsWith(".m3u8") && !pathname.endsWith(".txt") && !isTrustedHost) {
           return res.status(403).json({ success: false, error: "URL não aponta para um formato de lista suportado (.m3u, .m3u8, .txt) ou provedor compatível." });
         }
 
-        const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), 10000);
-        let resp = await fetch(fetchUrl, {
-          signal: controller.signal,
+        // Redirect validado salto a salto: protocolo http/https e sem
+        // credencial embutida; host privado é barrado pelo
+        // checkPrivateHost padrão do helper (anti-SSRF no redirect,
+        // que o fetch cru seguia sem revalidar).
+        const validateM3uRedirectUrl = (u: URL) =>
+          (u.protocol === "http:" || u.protocol === "https:") && !u.username && !u.password;
+
+        let resp = await fetchWithValidatedRedirects(fetchUrl, {
+          timeoutMs: 10000,
+          timeoutScope: "headers",
+          validateUrl: validateM3uRedirectUrl,
           headers: {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
             "Accept": "*/*"
           }
         });
-        clearTimeout(timeout);
 
-        // Se falhou com 'master', tenta com 'main' se for GitHub
-        if (!resp.ok && fetchUrl.includes("raw.githubusercontent.com") && fetchUrl.includes("/master/")) {
-          const fallbackUrl = fetchUrl.replace("/master/", "/main/");
+        // Se falhou com 'master', tenta com 'main' se for raw do GitHub
+        const isRawGithubHost =
+          parsedUrl.hostname === "raw.githubusercontent.com" ||
+          parsedUrl.hostname.endsWith(".raw.githubusercontent.com");
+        if (!resp.ok && isRawGithubHost && parsedUrl.pathname.includes("/master/")) {
+          const fallbackUrl = new URL(fetchUrl);
+          fallbackUrl.pathname = fallbackUrl.pathname.replace("/master/", "/main/");
           try {
-            const fbController = new AbortController();
-            const fbTimeout = setTimeout(() => fbController.abort(), 8000);
-            const fbResp = await fetch(fallbackUrl, {
-              signal: fbController.signal,
+            const fbResp = await fetchWithValidatedRedirects(fallbackUrl.toString(), {
+              timeoutMs: 8000,
+              timeoutScope: "headers",
+              validateUrl: validateM3uRedirectUrl,
               headers: { "User-Agent": "Mozilla/5.0", "Accept": "*/*" }
             });
-            clearTimeout(fbTimeout);
             if (fbResp.ok) {
+              await resp.body?.cancel().catch(() => undefined);
               resp = fbResp;
+            } else {
+              await fbResp.body?.cancel().catch(() => undefined);
             }
           } catch {}
         }
 
         if (!resp.ok) {
+          await resp.body?.cancel().catch(() => undefined);
           return res.status(400).json({ success: false, error: `Não foi possível carregar a lista (HTTP ${resp.status}). Verifique se o link está público ou use a opção 'Anexar Arquivo'.` });
         }
-        
+
         // Limite de 5MB em stream: content-length sozinho não segura
         // corpo chunked sem tamanho declarado.
         const cappedM3u = await readTextWithCap(resp, 5 * 1024 * 1024, { timeoutMs: 10000, idleTimeoutMs: 5000 });
@@ -693,6 +725,9 @@ router.get("/api/admin/probe-channel", async (req, res) => {
         sample: parsedChannels.slice(0, 10)
       });
     } catch (err: any) {
+      if (err instanceof RedirectBlockedError) {
+        return res.status(err.statusCode).json({ success: false, error: err.message });
+      }
       console.error("[M3U Parser API Error]:", err.message);
       return res.status(500).json({ success: false, error: "Erro ao processar lista M3U" });
     }

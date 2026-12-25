@@ -56,9 +56,66 @@ test('isDelinquentUser: quem nunca assinou (trial/free) nao recebe cobranca', as
   assert.equal(dunning.isDelinquentUser(null, now), false);
 });
 
-test('isDelinquentUser: assinatura INATIVA sem data de expiracao (cancelado) e inadimplente', async () => {
+test('isDelinquentUser: INATIVA sem historico de pagamento NAO e inadimplente (cadastro novo)', async () => {
   const dunning = await compileService('server/services/dunningWatcher');
-  assert.equal(dunning.isDelinquentUser({ assinatura: 'INATIVA' }, Date.now()), true);
+  const now = Date.now();
+  // Contrato novo (auditoria 2026-12-25): INATIVA sozinha nao prova
+  // que um dia pagou — cadastro novo nasce INATIVA/mensal.
+  assert.equal(dunning.isDelinquentUser({ assinatura: 'INATIVA' }, now), false);
+  assert.equal(dunning.isDelinquentUser({ assinatura: 'INATIVA', tipoAcesso: 'mensal' }, now), false);
+  assert.equal(dunning.isDelinquentUser({ subscription: 'INACTIVE', accessType: 'mensal' }, now), false);
+});
+
+test('isDelinquentUser: trial vigente nao e inadimplente, mesmo com historico pago vencido', async () => {
+  const dunning = await compileService('server/services/dunningWatcher');
+  const now = Date.now();
+  const passado = new Date(now - 5 * 24 * 60 * 60 * 1000).toISOString();
+  const trialFuturo = new Date(now + 30 * 60 * 1000).toISOString();
+  const base = { assinatura: 'INATIVA', plano: 'standard', dataExpiracao: passado };
+  assert.equal(dunning.isDelinquentUser({ ...base, trialUntil: trialFuturo }, now), false);
+  assert.equal(dunning.isDelinquentUser({ ...base, testarAte: trialFuturo }, now), false);
+  assert.equal(dunning.isDelinquentUser({ ...base, testarAteEm: trialFuturo }, now), false);
+  assert.equal(dunning.isDelinquentUser({ ...base, testeExpiracao: trialFuturo }, now), false);
+  // Trial ja vencido nao protege ex-assinante.
+  const trialPassado = new Date(now - 60 * 1000).toISOString();
+  assert.equal(dunning.isDelinquentUser({ ...base, trialUntil: trialPassado }, now), true);
+  // Campos mistos: primeiro vencido/invalido/vazio nao esconde outro vigente.
+  assert.equal(dunning.isDelinquentUser(
+    { ...base, testarAte: trialPassado, trialUntil: trialFuturo }, now), false);
+  assert.equal(dunning.isDelinquentUser(
+    { ...base, testarAte: 'invalido', testeExpiracao: trialFuturo }, now), false);
+  assert.equal(dunning.isDelinquentUser(
+    { ...base, testarAte: '', testarAteEm: trialFuturo }, now), false);
+  // Janela HQ vigente tambem nao e inadimplencia.
+  assert.equal(dunning.isDelinquentUser(
+    { ...base, testarAte: trialPassado, hqTrialUntil: trialFuturo }, now), false);
+});
+
+test('isDelinquentUser: ex-assinante expirado/cancelado com historico continua inadimplente', async () => {
+  const dunning = await compileService('server/services/dunningWatcher');
+  const now = Date.now();
+  const passado = new Date(now - 5 * 24 * 60 * 60 * 1000).toISOString();
+  assert.equal(dunning.isDelinquentUser(
+    { assinatura: 'EXPIRADA', plano: 'plus', dataExpiracao: passado }, now), true);
+  // Cancelado sem data, mas com prova de pagamento anterior.
+  assert.equal(dunning.isDelinquentUser(
+    { assinatura: 'INATIVA', plano: 'standard' }, now), true);
+  assert.equal(dunning.isDelinquentUser(
+    { subscription: 'INACTIVE', asaasPaymentId: 'pay_1' }, now), true);
+  // Historico pago mas validade ainda no futuro: em dia.
+  const futuro = new Date(now + 30 * 24 * 60 * 60 * 1000).toISOString();
+  assert.equal(dunning.isDelinquentUser(
+    { assinatura: 'INATIVA', plano: 'standard', dataExpiracao: futuro }, now), false);
+});
+
+test('isDelinquentUser: legado criado pelo admin vencido continua elegivel', async () => {
+  const dunning = await compileService('server/services/dunningWatcher');
+  const now = Date.now();
+  const passado = new Date(now - 40 * 24 * 60 * 60 * 1000).toISOString();
+  assert.equal(dunning.isDelinquentUser(
+    { criadoPorAdmin: true, tipoAcesso: 'mensal', assinatura: 'INATIVA', dataExpiracao: passado }, now), true);
+  assert.equal(dunning.isDelinquentUser(
+    { criadoPorAdmin: true, dataExpiracao: passado }, now), true);
 });
 
 test('buildDunningMessage: personaliza com primeiro nome', async () => {

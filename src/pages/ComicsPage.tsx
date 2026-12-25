@@ -178,6 +178,8 @@ interface HqTicketResponse {
 
 interface ReaderSession {
   ticket: HqTicketResponse;
+  /** Seção conhecida ao abrir (série/progresso/seção atual): ticket Jon sem kind não vira mangá pelo prefixo. */
+  kind?: HqKind;
   coverUrl?: string;
   uid: string | null;
   profileId: string;
@@ -290,9 +292,10 @@ function dedupeItems(items: HqItem[]): HqItem[] {
   });
 }
 
-/** Mangá pelo contrato (kind/provider) ou pelo prefixo do id string. */
+/** Mangá pelo contrato (kind/provider) ou pelo prefixo do id string. Kind manda: comics da fonte jon continua quadrinho. */
 function isMangaRef(ref: { id?: HqId; provider?: HqProvider; kind?: HqKind } | null | undefined): boolean {
   if (!ref) return false;
+  if (ref.kind === "comics") return false;
   if (ref.kind === "manga" || ref.provider === "mangalivre" || ref.provider === "kamisama" || ref.provider === "orangemanga" || ref.provider === "oxe" || ref.provider === "kitsune" || ref.provider === "mangaflix") return true;
   const id = String(ref.id ?? "");
   return id.startsWith("jon:") || id.startsWith("manga:") || id.startsWith("kami:") || id.startsWith("orange:") || id.startsWith("oxe:") || id.startsWith("kitsune:") || id.startsWith("flix:") || id.startsWith("local:manga:");
@@ -300,6 +303,11 @@ function isMangaRef(ref: { id?: HqId; provider?: HqProvider; kind?: HqKind } | n
 
 function sectionOfId(id: HqId): HqSection {
   return isMangaRef({ id }) ? "manga" : "comics";
+}
+
+/** Kind persistido manda; entrada antiga sem kind cai no prefixo do id. */
+function sectionOfEntry(entry: HqProgressEntry): HqSection {
+  return entry.kind ?? sectionOfId(entry.seriesId);
 }
 
 function chapterLabel(chapter: { name?: string; number?: string | number }): string {
@@ -1651,7 +1659,7 @@ export function ComicsPage({
     }
   }, [isKids]);
 
-  const requestChapter = useCallback(async (chapterId: HqId, coverUrl?: string, fallback?: { seriesId?: HqId; seriesName?: string }) => {
+  const requestChapter = useCallback(async (chapterId: HqId, coverUrl?: string, fallback?: { seriesId?: HqId; seriesName?: string; kind?: HqKind }) => {
     if (isKids || openingChapterId !== null) return;
     const capturedUid = auth.currentUser?.uid ?? null;
     const capturedProfileId = profileId;
@@ -1696,8 +1704,18 @@ export function ComicsPage({
         ? saved.page
         : 0;
       setProgress(stored);
+      // Kind resolvido uma vez: ticket/fallback mandam; provider de
+      // mangá conhecido decide mesmo fora da seção de origem; jon sem
+      // kind é ambíguo pelo prefixo, então vale a seção de origem.
+      const resolvedKind = data.chapter.kind ?? fallback?.kind ??
+        (isMangaRef({ provider: data.chapter.provider }) ? "manga"
+          : data.chapter.provider === "hqnow" ? "comics"
+          : String(seriesId).startsWith("local:manga:") ? "manga"
+          : String(seriesId).startsWith("local:") ? "comics"
+          : section);
       setReader({
-        ticket: { ...data, chapter: { ...data.chapter, seriesId, seriesName, pages, pageCount: pages.length } },
+        kind: resolvedKind,
+        ticket: { ...data, chapter: { ...data.chapter, kind: resolvedKind, seriesId, seriesName, pages, pageCount: pages.length } },
         coverUrl,
         uid: capturedUid,
         profileId: capturedProfileId,
@@ -1737,9 +1755,9 @@ export function ComicsPage({
     } finally {
       setOpeningChapterId(null);
     }
-  }, [isKids, loadTrialStatus, openOffer, openingChapterId, profileId]);
+  }, [isKids, loadTrialStatus, openOffer, openingChapterId, profileId, section]);
 
-  const openChapter = useCallback((chapterId: HqId, coverUrl?: string, fallback?: { seriesId?: HqId; seriesName?: string }) => {
+  const openChapter = useCallback((chapterId: HqId, coverUrl?: string, fallback?: { seriesId?: HqId; seriesName?: string; kind?: HqKind }) => {
     if (isKids) return;
     // Sem gate local: clicar em ler é o gatilho — o servidor libera
     // Plus/teste geral, ativa a janela única do cliente existente ou
@@ -1778,6 +1796,7 @@ export function ComicsPage({
     const { chapter } = reader.ticket;
     const entry: HqProgressEntry = {
       seriesId: String(chapter.seriesId),
+      kind: chapter.kind ?? reader.kind ?? (isMangaRef({ id: chapter.seriesId ?? undefined, provider: chapter.provider, kind: chapter.kind }) ? "manga" : "comics"),
       seriesName: chapter.seriesName || "Leitura",
       coverUrl: reader.coverUrl,
       chapterId: String(chapter.id),
@@ -1796,7 +1815,7 @@ export function ComicsPage({
   }, [profileId, reader, uid]);
 
   const continueReading = useMemo(
-    () => listHqContinueReading(progress).filter((entry) => sectionOfId(entry.seriesId) === section),
+    () => listHqContinueReading(progress).filter((entry) => sectionOfEntry(entry) === section),
     [progress, section],
   );
 
@@ -1810,7 +1829,7 @@ export function ComicsPage({
               window.localStorage,
               uid,
               profileId,
-              (entry) => sectionOfId(entry.seriesId) === section,
+              (entry) => sectionOfEntry(entry) === section,
             ),
       );
     } catch {
@@ -1977,7 +1996,7 @@ export function ComicsPage({
                       key={String(chapter.id)}
                       type="button"
                       disabled={!readable || openingChapter}
-                      onClick={() => openChapter(chapter.id, selectedSeries.coverUrl, { seriesId: selectedSeries.id, seriesName: selectedSeries.name })}
+                      onClick={() => openChapter(chapter.id, selectedSeries.coverUrl, { seriesId: selectedSeries.id, seriesName: selectedSeries.name, kind: chapter.kind ?? selectedSeries.kind })}
                       className="flex min-h-14 w-full min-w-0 max-w-full items-center gap-3 overflow-hidden rounded-2xl border border-white/10 bg-white/5 px-4 py-3 text-left transition enabled:hover:border-orange-500/50 enabled:hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 cursor-pointer"
                       aria-label={`${chapterLabel(chapter)}${readable ? "" : " — indisponível"}`}
                     >
@@ -2121,7 +2140,7 @@ export function ComicsPage({
                           <button
                             type="button"
                             disabled={openingChapter}
-                            onClick={() => openChapter(entry.chapterId, entry.coverUrl, { seriesId: entry.seriesId, seriesName: entry.seriesName })}
+                            onClick={() => openChapter(entry.chapterId, entry.coverUrl, { seriesId: entry.seriesId, seriesName: entry.seriesName, kind: entry.kind })}
                             className="flex min-w-0 flex-1 items-center gap-3 p-3 text-left disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-orange-400 cursor-pointer sm:gap-4"
                             aria-label={`Continuar ${entry.seriesName}, ${entry.chapterName}, página ${entry.page + 1} de ${entry.pageCount}`}
                           >
@@ -2333,7 +2352,7 @@ export function ComicsPage({
           openingChapter={openingChapter}
           onClose={() => setReader(null)}
           onPageChange={saveReaderProgress}
-          onOpenChapter={(chapterId) => openChapter(chapterId, reader.coverUrl, { seriesId: reader.ticket.chapter.seriesId ?? undefined, seriesName: reader.ticket.chapter.seriesName || undefined })}
+          onOpenChapter={(chapterId) => openChapter(chapterId, reader.coverUrl, { seriesId: reader.ticket.chapter.seriesId ?? undefined, seriesName: reader.ticket.chapter.seriesName || undefined, kind: reader.kind })}
         />
       )}
       {gateModal}
