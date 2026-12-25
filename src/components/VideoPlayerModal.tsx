@@ -1556,29 +1556,31 @@ export function VideoPlayerModal({
     const cleanName = title ? title.split(/\s*-\s*(?:T\d|Temporada|\d+ª\s*Temp)/i)[0].trim() : '';
     const params = new URLSearchParams({ id, type: isSeries ? 'tv' : 'movie', s: String(season), e: String(episode), name: cleanName });
     void (async () => {
+      const candidatesDeadline = createDeadlineSignal(CLIENT_LOOKUP_DEADLINE_MS.selectorCandidates);
       try {
-        const r = await fetch(getApiBaseUrl() + '/api/playback-candidates?' + params, { cache: 'no-store' });
+        const r = await fetch(getApiBaseUrl() + '/api/playback-candidates?' + params, { cache: 'no-store', signal: candidatesDeadline.signal });
         const d = await r.json().catch(() => null);
         if (r.ok && d?.identity === identity && healthIdentityRef.current === identity) {
           const merged = { ...(startupHintsRef.current.identity === identity ? startupHintsRef.current.hints : {}), ...(d.servers || {}) };
           startupHintsRef.current = { identity, hints: merged };
           setStartupHints(startupHintsRef.current);
         }
-      } catch {}
+      } catch {} finally { candidatesDeadline.clear(); }
       if (healthIdentityRef.current !== identity) return;
       const hints = startupHintsRef.current.identity === identity ? startupHintsRef.current.hints : {};
       const health = healthRef.current.identity === identity ? healthRef.current.servers : {};
       const keys = selectorEvidenceProbeKeys(serversRef.current.map(srv => srv.key), selectedServerKey, hints, health, Date.now(), { forceUnknown: true });
       await Promise.all(keys.map(async (key) => {
+        const healthDeadline = createDeadlineSignal(CLIENT_LOOKUP_DEADLINE_MS.selectorHealth);
         try {
-          const r = await fetch(getApiBaseUrl() + '/api/playback-health?' + params + '&startup=1&servers=' + encodeURIComponent(key), { cache: 'no-store' });
+          const r = await fetch(getApiBaseUrl() + '/api/playback-health?' + params + '&startup=1&servers=' + encodeURIComponent(key), { cache: 'no-store', signal: healthDeadline.signal });
           const d = await r.json().catch(() => null);
           const value = d?.servers?.[key];
           if (!r.ok || d?.identity !== identity || !value || healthIdentityRef.current !== identity) return;
           const mergedHealth = { ...(healthRef.current.identity === identity ? healthRef.current.servers : {}), [key]: value };
           healthRef.current = { identity, servers: mergedHealth };
           setServerHealth({ identity, servers: mergedHealth });
-        } catch {}
+        } catch {} finally { healthDeadline.clear(); }
       }));
     })();
   }, [effectiveMovieId, tmdbId, resolvedId, title, isSeries, season, episode, selectedServerKey]);
@@ -4351,6 +4353,11 @@ export function VideoPlayerModal({
       return;
     }
     isOfflineMediaRef.current = true;
+    // Erro desmonta o <video> (activeIframeUrl && !error); sem `error`
+    // nas deps a ponte seguia ligada no elemento velho e o retry
+    // remontava um vídeo sem listeners/comandos/status. Com error,
+    // cleanup solta o velho; ao limpar, a ponte religa no novo.
+    if (error) return;
     // Arma a espera do seek de retomada já na montagem da ponte, antes
     // do loadedmetadata/status dispararem PLAY no 0:00.
     if (lastKnownTimeRef.current > 2 && !hasSeekedInitialTimeRef.current) {
@@ -4602,7 +4609,7 @@ export function VideoPlayerModal({
       offlinePlayAfterSeekRef.current = false;
       offlinePendingSeekRef.current = null;
     };
-  }, [isOfflineMediaUrl, activeIframeUrl]);
+  }, [isOfflineMediaUrl, activeIframeUrl, error]);
 
   // Frente C: banner offline + reconexão no servidor ATUAL (depois o
   // preferido salvo), preservando a posição via handleServerSwitch
@@ -4959,8 +4966,15 @@ export function VideoPlayerModal({
       else void handleEpisodeChange(target.episode);
       return;
     }
+    // Tick velho não decrementa conta nova/atualizada: o timer captura
+    // identidade+secondsLeft e só decrementa se o estado ainda é
+    // exatamente esse (status do maybeNearEnd já recalculou a conta, ou
+    // outra conta assumiu — decrementar por cima cortava 1s a mais).
+    const tickIdentity = autoplayCountdown.identity;
+    const tickSeconds = autoplayCountdown.secondsLeft;
     const timer = setTimeout(() => {
-      setAutoplayCountdown((prev) => prev ? { ...prev, secondsLeft: prev.secondsLeft - 1 } : prev);
+      setAutoplayCountdown((prev) => prev && prev.identity === tickIdentity && prev.secondsLeft === tickSeconds
+        ? { ...prev, secondsLeft: prev.secondsLeft - 1 } : prev);
     }, 1000);
     return () => clearTimeout(timer);
     // handleEpisode/SeasonChange são estáveis o bastante p/ este efeito;
@@ -5807,7 +5821,16 @@ export function VideoPlayerModal({
                       setIsLoading(true);
                       // Erro de download local: tentar de novo é remontar
                       // o arquivo baixado, nunca cair p/ servidor online.
-                      if (isOfflineMediaUrl) { handleExtract(urlInput); return; }
+                      // O <video> novo nasce no 0:00 — sem rearmar o seek
+                      // de retomada ele tocava do início (hasSeeked já
+                      // estava true da sessão que errou).
+                      if (isOfflineMediaUrl) {
+                        hasSeekedInitialTimeRef.current = false;
+                        playbackConfirmedRef.current = false;
+                        setIframeVisible(false);
+                        handleExtract(urlInput);
+                        return;
+                      }
                       const retryHealth = serverHealth.identity === healthIdentity ? serverHealth.servers : {};
                       const retryHints = startupHints.identity === healthIdentity ? startupHints.hints : {};
                       let preferredRetry: string | null = null;

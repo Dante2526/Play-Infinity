@@ -327,13 +327,30 @@ const apiOrigin = getApiBaseUrl;
 // consulta pura de catálogo (não depende do lease), então o clique não
 // paga lease -> candidates em série. O modal consome a mesma promise
 // (em voo ou resolvida há <30s); refresh explícito ignora o prefetch.
-let candidatesPrefetch: { identity: string; at: number; promise: Promise<Record<string, CatalogueHint> | null> } | null = null;
+// A chave inclui nome (discovery do servidor depende dele) e o flag
+// preferred=byse (único preferred com efeito no servidor: dispara
+// discovery do trio). Prefetch sem byse NÃO serve p/ abertura que pede
+// byse; prefetch com byse serve p/ qualquer abertura (superconjunto).
+const candidatesPrefetchKey = (identity: string, name?: string, preferred?: string) =>
+  `${identity}|${(name || '').trim().toLowerCase()}|${preferred === 'srv_byse' ? 'byse' : ''}`;
+let candidatesPrefetch: { key: string; identity: string; at: number; ctrl: AbortController; promise: Promise<Record<string, CatalogueHint> | null> } | null = null;
+function discardCandidatesPrefetch() {
+  // Abort do órfão: prefetch substituído/descartado não segue gastando
+  // rede nem discovery no servidor depois que ninguém vai consumi-lo.
+  candidatesPrefetch?.ctrl.abort();
+  candidatesPrefetch = null;
+}
 export function prefetchPlaybackCandidates(input: { id: string; type: 'movie' | 'tv'; season: number; episode: number; name?: string; preferred?: string }, fetcher: typeof fetch = fetch) {
   const identity = `${input.type}:${input.id}:${input.type === 'tv' ? `${input.season}:${input.episode}` : ''}`;
-  if (candidatesPrefetch?.identity === identity && Date.now() - candidatesPrefetch.at < 30000) return;
+  const key = candidatesPrefetchKey(identity, input.name, input.preferred);
+  if (candidatesPrefetch && Date.now() - candidatesPrefetch.at < 30000 &&
+      (candidatesPrefetch.key === key ||
+       // Já há prefetch com byse do mesmo título/nome: superconjunto.
+       candidatesPrefetch.key === candidatesPrefetchKey(identity, input.name, 'srv_byse'))) return;
+  discardCandidatesPrefetch();
   const params = new URLSearchParams({ id: input.id, type: input.type, s: String(input.season), e: String(input.episode), name: input.name || '', refresh: '0', ...(input.preferred ? { preferred: input.preferred } : {}) });
+  const ctrl = new AbortController();
   const promise = (async (): Promise<Record<string, CatalogueHint> | null> => {
-    const ctrl = new AbortController();
     const t = setTimeout(() => ctrl.abort(), 5000);
     try {
       const r = await fetcher(apiOrigin() + '/api/playback-candidates?' + params, { signal: ctrl.signal });
@@ -342,7 +359,7 @@ export function prefetchPlaybackCandidates(input: { id: string; type: 'movie' | 
     } catch { return null; }
     finally { clearTimeout(t); }
   })();
-  candidatesPrefetch = { identity, at: Date.now(), promise };
+  candidatesPrefetch = { key, identity, at: Date.now(), ctrl, promise };
   // Falha não fica cacheada: próximo clique tenta de novo.
   void promise.then(v => { if (!v && candidatesPrefetch?.promise === promise) candidatesPrefetch = null; });
 }
@@ -354,6 +371,7 @@ export async function preparePlaybackStartup(
   fetcher: typeof fetch = fetch
 ) {
   const identity = `${input.type}:${input.id}:${input.type === 'tv' ? `${input.season}:${input.episode}` : ''}`;
+  const effectivePreferred = input.userPreferred && input.preferenceStrength !== 'continuity' ? input.preferred : undefined;
   const params = new URLSearchParams({
     id: input.id,
     type: input.type,
@@ -361,19 +379,40 @@ export async function preparePlaybackStartup(
     e: String(input.episode),
     name: input.name || '',
     refresh: input.refresh ? '1' : '0',
-    ...(input.userPreferred && input.preferenceStrength !== 'continuity' && input.preferred
-      ? { preferred: input.preferred }
-      : {})
+    ...(effectivePreferred ? { preferred: effectivePreferred } : {})
   });
 
   if (signal.aborted) throw new DOMException('Cancelled', 'AbortError');
   let hints: Record<string, CatalogueHint> = {};
-  if (input.refresh && candidatesPrefetch?.identity === identity) candidatesPrefetch = null;
-  const prefetched = !input.refresh && candidatesPrefetch?.identity === identity && Date.now() - candidatesPrefetch.at < 30000
+  const fetchCandidates = async (timeoutMs = 5000): Promise<Record<string, CatalogueHint> | null> => {
+    const meta = new AbortController();
+    const stop = () => meta.abort();
+    signal.addEventListener('abort', stop, { once: true });
+    const mt = setTimeout(stop, Math.max(0, timeoutMs));
+    try {
+      const r = await fetcher(apiOrigin() + '/api/playback-candidates?' + params, { signal: meta.signal });
+      const d = await r.json();
+      return r.ok && d.identity === identity ? (d.servers || {}) : null;
+    } catch { return null; }
+    finally {
+      clearTimeout(mt);
+      signal.removeEventListener('abort', stop);
+    }
+  };
+  const wantedKey = candidatesPrefetchKey(identity, input.name, effectivePreferred);
+  const byseKey = candidatesPrefetchKey(identity, input.name, 'srv_byse');
+  const prefetched = !input.refresh && candidatesPrefetch && Date.now() - candidatesPrefetch.at < 30000 &&
+    (candidatesPrefetch.key === wantedKey || candidatesPrefetch.key === byseKey)
     ? candidatesPrefetch.promise : null;
+  // Prefetch incompatível (outro título/nome, sem byse quando a
+  // abertura pede byse), expirado ou invalidado por refresh: descarta
+  // COM abort — sem isso o órfão seguia gastando rede/discovery no
+  // servidor depois que esta abertura já decidiu não consumi-lo.
+  if (candidatesPrefetch && !prefetched) discardCandidatesPrefetch();
   if (prefetched) {
     let timer: ReturnType<typeof setTimeout> | undefined;
     let onAbort: (() => void) | undefined;
+    const waitStartedAt = Date.now();
     const got = await Promise.race([prefetched, new Promise<null>(resolve => {
       timer = setTimeout(() => resolve(null), 5000);
       onAbort = () => resolve(null);
@@ -382,26 +421,29 @@ export async function preparePlaybackStartup(
       if (timer) clearTimeout(timer);
       if (onAbort) signal.removeEventListener('abort', onAbort);
     });
+    // Descarte+abort ANTES do throw de cancelamento: abertura
+    // cancelada não deixa prefetch órfão gastando rede/discovery.
+    if (candidatesPrefetch?.promise === prefetched) discardCandidatesPrefetch();
     if (signal.aborted) throw new DOMException('Cancelled', 'AbortError');
-    // Falha/timeout do prefetch degrada p/ hints vazios numa tentativa
-    // só (igual ao fluxo original) — sem segunda requisição em série.
-    if (got) hints = got;
-    if (candidatesPrefetch?.promise === prefetched) candidatesPrefetch = null;
+    if (got) {
+      hints = got;
+    } else {
+      // Falha transitória do prefetch não degrada p/ hints vazios:
+      // uma requisição fresca decide — mas dentro do MESMO orçamento
+      // de 5s da espera. Prefetch que já consumiu o teto (race
+      // estourou) não ganha outros 5s em série (timeout dobrado
+      // segurava a abertura por até 10s); falha rápida refaz com o
+      // tempo que sobrou. Piso de 500ms: remaining positivo mas
+      // ínfimo (prefetch falhou a 4,99s) lançava um fetch condenado
+      // a abortar antes do JSON — gasto de rede/discovery no
+      // servidor sem chance de hints. Abaixo do piso, segue sem
+      // hints como no estouro do teto.
+      const remainingMs = 5000 - (Date.now() - waitStartedAt);
+      hints = remainingMs >= 500 ? (await fetchCandidates(remainingMs)) || {} : {};
+      if (signal.aborted) throw new DOMException('Cancelled', 'AbortError');
+    }
   } else {
-  const meta = new AbortController();
-  const stop = () => meta.abort();
-  signal.addEventListener('abort', stop, { once: true });
-  const mt = setTimeout(stop, 5000);
-
-  try {
-    const r = await fetcher(apiOrigin() + '/api/playback-candidates?' + params, { signal: meta.signal });
-    const d = await r.json();
-    if (r.ok && d.identity === identity) hints = d.servers || {};
-  } catch {}
-  finally {
-    clearTimeout(mt);
-    signal.removeEventListener('abort', stop);
-  }
+    hints = (await fetchCandidates()) || {};
   }
 
   if (signal.aborted) throw new DOMException('Cancelled', 'AbortError');

@@ -44,6 +44,8 @@ before(async () => {
         export const validateSafeUrl = () => ({ valid: false });
         export const signProxyUrl = () => 'sig';
         export const verifyProxySignature = () => false;
+        export const redactUrlForLog = () => '(redigido)';
+        export const redactUrlsInText = (t) => String(t ?? '');
       ` }));
     } }],
   });

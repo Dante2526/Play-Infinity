@@ -307,7 +307,19 @@ const router = Router();
           const first = await pick(await getMixdropSources(id, season, episode, context!.name));
           return first || pick(await getMixdropSources(id, season, episode, context!.name, true));
         })();
+        // Timeout de 18s vencendo a corrida: o work órfão pode rejeitar
+        // depois (discovery busy) sem ninguém aguardando — catch
+        // explícito evita unhandled rejection derrubando/logando o
+        // worker. A corrida abaixo segue recebendo a rejeição se ela
+        // chegar antes do timeout (catch é ramo separado).
+        void work.catch(() => {});
         try { selected = await Promise.race([work, new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 18000); })]); }
+        catch (err: any) {
+          // Discovery busy não é ausência nem fonte morta: 502
+          // transitório desta abertura, próxima tenta de verdade.
+          if (err?.busy !== true && err?.code !== 'DISCOVERY_BUSY') throw err;
+          selected = null;
+        }
         finally { clearTimeout(timer); }
         if (!selected) {
           if (req.query.format === 'json') return res.status(502).json({ success: false, error: 'Nenhuma fonte MixDrop verificada para este conteúdo.' });

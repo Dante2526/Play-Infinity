@@ -194,7 +194,7 @@ test('modal: seek offline pré-metadata enfileira e pousa vencendo o resumeTarge
   assert.match(modal, /if \(queued\.skipIntro\) finalSec = Math\.min\(finalSec, Math\.max\(0, dur - 5\)\);/);
   // PLAY/TOGGLE seguram com fila; cleanup da ponte limpa a fila.
   assert.match(modal, /case "PLAY":\s*\n\s*if \(offlineResumeSeekPendingRef\.current \|\| offlinePendingSeekRef\.current\)/);
-  assert.match(modal, /offlinePendingSeekRef\.current = null;\s*\n\s*\};\s*\n\s*\}, \[isOfflineMediaUrl, activeIframeUrl\]\);/);
+  assert.match(modal, /offlinePendingSeekRef\.current = null;\s*\n\s*\};\s*\n\s*\}, \[isOfflineMediaUrl, activeIframeUrl, error\]\);/);
 });
 
 test('modal: intent registra seek offline; retomada interna marcada não sobrescreve', () => {

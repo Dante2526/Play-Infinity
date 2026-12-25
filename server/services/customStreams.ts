@@ -132,7 +132,7 @@ export function createCustomStreamStore(options: {
     if (!enabled) return;
     try {
       const stat = fs.statSync(file);
-      if (!force && stat.mtimeMs <= lastMtimeMs && stat.size === lastSize) return;
+      if (!force && stat.mtimeMs === lastMtimeMs && stat.size === lastSize) return; // !==: mtime menor (restore/skew) mesmo tamanho é versão nova
       const disk = readDisk();
       if (!disk) return;
       lastMtimeMs = stat.mtimeMs;

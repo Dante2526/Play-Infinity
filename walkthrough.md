@@ -1,3 +1,27 @@
+## 25/12/2026 — Saimo leg fallback: guard do sawTransient no markSourceFailed (v1.5.126 local, sem push)
+- Bug: `markSourceFailed` marcava `sawTransientFailure` (flag do gate dub→leg) também pra cópia LEG — 1ª leg com 5xx/timeout/erro de corpo envenenava o gate e a 2ª cópia leg nem era tentada (os outros caminhos de skip já tinham guard `!legFallbackSet.has(...)`, o markSourceFailed não).
+- Correção: `noteTransientFailure(url)` único — transitório de dub segue em `sawTransientFailure` (gate), transitório de leg vai pra `sawLegTransientFailure`, que não bloqueia a próxima leg mas conta pro 502 final (leg temporariamente fora não vira 404 "não existe"). Os 5 skips irmãos (deadline/budget/DNS privado/erro/breaker) usam o mesmo helper. Negativo/breaker/pin da cópia leg seguem como antes.
+- Testes +3 comportamentais em tests/saimo-mp4-content-length.test.cjs (leg1 500 → leg2 serve com header leg; todas leg transitórias = 502; dub transitório não desce) + regex irmão atualizado; pré-fix os novos falham (leg2 nunca buscada). Suíte inteira 3155 testes, 3133 pass, 0 fail, 22 skip; tsc --noEmit limpo. Sem push/deploy; sem prova em aparelho.
+
+## 25/12/2026 — Revisão Google round 3 sobre v1.5.126 (local, sem push)
+- Saimo IPv6: público/mapeado público não é morte definitiva (URL normaliza ::ffff:8.8.8.8 p/ ::ffff:808:808, regex pontuado nunca casava; expansão de grupos + faixas privadas/reservadas). Anti-SSRF (helpers, async+síncrono) classifica IP literal antes da regra "sem ponto" — IPv6 público aceito, privado segue barrado.
+- Breaker Saimo por protocolo+porta (https quebrado não abre freio do http do mesmo host) e morte definitiva usa recordDefinitive (não pune host; ftp:// não abria breaker do http saudável).
+- Prefetch: piso de 500ms no remaining do refetch (remaining ínfimo não lança fetch condenado a abortar).
+- Live: sendLiveProxyError com headersSent destrói a resposta (não lança ERR_HTTP_HEADERS_SENT nem anexa texto ao segmento do passthrough).
+- Vizer mtime+size: fresh-map sync/persist e movie-ids (irmão, com path) comparam os dois; mesmo mtime tamanho diferente é versão nova.
+- Testes +4 em tests/reproducao-v15125-auditoria.test.cjs (21 no arquivo); suíte inteira 3152 testes, 3130 pass, 0 fail, 22 skip; tsc --noEmit limpo. Sem prova em aparelho.
+
+## 25/12/2026 — Auditoria dual de reprodução sobre v1.5.125 (local v1.5.126, sem push)
+- Prefetch candidates: chave com name + preferred=byse (superconjunto), abort de órfão substituído/descartado, falha transitória/timeout refaz fetch fresco na abertura em vez de hints vazios.
+- Offline: ponte local religa no <video> remontado após erro (deps com error) e retry rearma seek de retomada.
+- Watchdog: pausa pendente/confirmada vence recuperação de seek; stall (sync/buffering) congela durante seek otimista. Countdown: tick velho não decrementa conta atualizada/nova; componente reseta ao trocar total.
+- Seletor: refresh com deadline (candidates 5s, health 16s). Discovery busy vira erro transitório explícito (não []/ausência) em mixdrop/streamtape/byse/candidates.
+- Cache compartilhado: tombstone sai com idade >=TTL, import respeita teto, mtime/size só assentam após parse (sharedFileCache, Byse, serverBlocks). Persist síncrono mantido (sem redesenho).
+- Live: todo erro do proxy no-store/text-plain; HTML upstream 200 vira 502 no-store, nunca segmento immutable.
+- Saimo desce pra legendado só com todas as cópias dub da fila mortas definitivo (skip breaker/budget/deadline = transitório). Byse transitório não vira cache negativo (só BYSE_NO_SOURCE). Log sem URL assinada (host+extensão; texto de erro redigido).
+- Testes: novo tests/reproducao-v15125-auditoria.test.cjs (8) + fixtures/asserts irmãos; suíte inteira 3139 testes, 3117 pass, 0 fail; tsc --noEmit limpo. Sem prova em aparelho.
+- Revisão Google da v1.5.126 (4 achados, amend local): countdown reset sem mutar ref no render (StrictMode) + key por identidade do alvo no prompt (mesmo total, episódio novo remonta); live erro HTML/!ok/redirect inválido cancela body + aborta fetch do hop (discardLiveUpstreamBody); prefetch descartado aborta antes do throw de cancelamento e refetch usa só o orçamento restante dos 5s (timeout não dobra); serverBlocks stat antes da leitura assentado após parse (mtime pós-parse registrava versão nova com blocks velhos) + sync por !==. Testes +4 no mesmo arquivo; suíte 3143 testes, 3121 pass, 0 fail, 22 skip; tsc limpo.
+
 ## 15/12/2026 — Firestore 400 no histórico: escrita incremental + teto de bytes (local, sem push)
 - **Causa:** `pushHistoryToCloud` regravava o mapa `historicoReproducao` inteiro a cada sync (item ~700B JSON, pointer+episódio duplicados; teto de contagem 50+300 ≈ 240KiB/perfil, somando perfis + episodiosAssistidos no mesmo doc encosta no limite de 1 MiB → 400 failed-precondition) e retry infinito do mesmo payload a cada 60s.
 - **Correção (`src/services/playbackHistory.ts`):** diff por chave com `FieldPath`/`deleteField` na transação (só o que mudou entra no commit), payload enxuto sem duplicatas deriváveis, whitelist de campos na leitura, teto de bytes por perfil (`MAX_HISTORY_CLOUD_BYTES=150_000`) na poda com tombstone, erro permanente sem retry até mutação nova. Rules não mudaram (campo já permitido; negação de regra seria permission-denied, não failed-precondition).

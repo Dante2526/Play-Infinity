@@ -89,10 +89,21 @@ async function selectIdentitySource(
     // com o catálogo fresco).
     return pick(await getStreamtapeSources(identity.id, identity.season, identity.episode, identity.name, true));
   })();
+  // Timeout de 18s vencendo a corrida: o work órfão pode rejeitar
+  // depois (discovery busy) sem ninguém aguardando — catch explícito
+  // evita unhandled rejection. A corrida abaixo segue recebendo a
+  // rejeição se ela chegar antes do timeout (catch é ramo separado).
+  void work.catch(() => {});
   try {
     return await Promise.race([work, new Promise<StreamtapeSelectOutcome>(resolve => {
       timer = setTimeout(() => resolve({ selected: null, transient: true }), 18000);
     })]);
+  } catch (err) {
+    // Discovery busy não é ausência: transitório, re-sondável já.
+    if ((err as any)?.busy === true || (err as any)?.code === 'DISCOVERY_BUSY') {
+      return { selected: null, transient: true };
+    }
+    throw err;
   } finally { clearTimeout(timer); }
 }
 const safeScriptJson = (value: unknown) => JSON.stringify(value).replace(/</g, '\\u003c');

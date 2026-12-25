@@ -3,7 +3,7 @@ import axios from "axios";
 import os from "os";
 import * as cheerio from "cheerio";
 import rateLimit from "express-rate-limit";
-import { validateSafeUrlAsync, isSuperflixDetected } from "../utils/helpers";
+import { validateSafeUrlAsync, isSuperflixDetected, redactUrlForLog } from "../utils/helpers";
 import { isServerBlacklisted } from "../../src/data/serverBlacklist";
 import { animeDirectStreamCache, vixsrcStreamCache } from "../utils/caches";
 import { readJsonWithCap, readTextWithCap, fetchWithValidatedRedirects } from "../utils/httpSecurity";
@@ -41,7 +41,7 @@ const speedtestLimiter = rateLimit({
     }
 
     try {
-      console.log(`[Extrator] Buscando player de: ${targetUrl}`);
+      console.log(`[Extrator] Buscando player de: ${redactUrlForLog(targetUrl)}`);
       const extractDeadlineAt = Date.now() + EXTRACT_PLAYER_DEADLINE_MS;
 
       const response = await fetchWithValidatedRedirects(targetUrl, { signal: AbortSignal.timeout(lookupStageTimeoutMs(extractDeadlineAt, 15000)),

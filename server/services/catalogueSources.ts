@@ -70,6 +70,16 @@ function acquireCatalogueLookupSlot(): Promise<boolean> {
     catalogueLookupWaiters.push(waiter);
   });
 }
+/** Busy de discovery: transitório explícito, nunca [] (ausência). */
+export function catalogueDiscoveryBusyError(): Error & { busy: boolean; code: string; status: number } {
+  return Object.assign(new Error('Catalogue discovery busy'), {
+    busy: true, code: 'DISCOVERY_BUSY', status: 429,
+  });
+}
+export function isCatalogueDiscoveryBusy(err: unknown): boolean {
+  return Boolean(err && typeof err === 'object' &&
+    ((err as any).busy === true || (err as any).code === 'DISCOVERY_BUSY'));
+}
 function releaseCatalogueLookupSlot() {
   const next = catalogueLookupWaiters.shift();
   if (next) next();
@@ -112,7 +122,10 @@ async function getCatalogueMediaSources(provider: 'streamtape' | 'mixdrop', id: 
     if (!hasNew) return cached.sources;
   }
   if (catalogueMediaSourcePending.has(key)) return catalogueMediaSourcePending.get(key)!;
-  if (!(await acquireCatalogueLookupSlot())) return [];
+  // Fila cheia/timeout de slot: busy transitório. Retornar [] fazia
+  // byse/mixdrop/streamtape tratarem como ausência definitiva
+  // (404/negativo) sob carga — quem chama decide como transitório.
+  if (!(await acquireCatalogueLookupSlot())) throw catalogueDiscoveryBusyError();
   // Enquanto esperava o slot, outro viewer pode ter iniciado o mesmo lookup.
   if (catalogueMediaSourcePending.has(key)) {
     releaseCatalogueLookupSlot();

@@ -52,6 +52,18 @@ const ADMIN_TOKEN_HEADER = "x-admin-token";
 
 /** Lê o arquivo de blocks do disco e popula o cache em memória */
 function loadBlocks(): void {
+  let parsedOk = false;
+  // Stat ANTES da leitura, assentado só depois do parse: stat depois
+  // do parse registrava o mtime/size da versão NOVA gravada no meio
+  // da leitura com os blocks da versão VELHA em memória — o sync
+  // seguinte via mtime igual e a versão nova nunca era relida.
+  // Com o stat pré-leitura, qualquer troca durante a leitura difere
+  // no próximo sync e relê (mesmo padrão do sharedFileCache).
+  let diskStat: { mtimeMs: number; size: number } | null = null;
+  try {
+    const stat = fs.statSync(BLOCKS_FILE);
+    diskStat = { mtimeMs: stat.mtimeMs, size: stat.size };
+  } catch { /* ausente: seed abaixo captura o stat do arquivo criado */ }
   try {
     if (!fs.existsSync(BLOCKS_FILE)) {
       // Cria dir se não existe
@@ -83,6 +95,10 @@ function loadBlocks(): void {
       ];
       fs.writeFileSync(BLOCKS_FILE, JSON.stringify(seed, null, 2), "utf-8");
       _blocks = seed;
+      try {
+        const stat = fs.statSync(BLOCKS_FILE);
+        diskStat = { mtimeMs: stat.mtimeMs, size: stat.size };
+      } catch { diskStat = null; }
     } else {
       const raw = fs.readFileSync(BLOCKS_FILE, "utf-8");
       const parsed = JSON.parse(raw || "[]");
@@ -91,17 +107,20 @@ function loadBlocks(): void {
         blockedBy: sanitizeBlockedBy(b?.blockedBy),
       }));
     }
+    parsedOk = true;
   } catch (err) {
+    // Parse falhou (escrita concorrente parcial): mantém os blocks em
+    // memória e NÃO assenta mtime/size — zerar aqui ressuscitava
+    // servidor bloqueado e a versão boa nunca era relida.
     console.warn("[server-blocks] Falha ao carregar:", err);
-    _blocks = [];
+    if (!_loaded) _blocks = [];
   }
   rebuildBlocksIndex();
   _loaded = true;
-  try {
-    const stat = fs.statSync(BLOCKS_FILE);
-    _blocksDiskMtimeMs = stat.mtimeMs;
-    _blocksDiskSize = stat.size;
-  } catch { /* próximo sync relê */ }
+  // Só parse ok assenta o stat PRÉ-leitura (nunca um stat novo aqui).
+  if (!parsedOk || !diskStat) return;
+  _blocksDiskMtimeMs = diskStat.mtimeMs;
+  _blocksDiskSize = diskStat.size;
 }
 
 function rebuildBlocksIndex(): void {
@@ -130,7 +149,10 @@ function ensureLoaded(force = false): void {
   }
   try {
     const stat = fs.statSync(BLOCKS_FILE);
-    if (stat.mtimeMs > _blocksDiskMtimeMs || stat.size !== _blocksDiskSize) {
+    // !== (não >): arquivo restaurado/trocado com mtime menor e mesmo
+    // tamanho também é versão nova; o stat assentado é exato, então
+    // igualdade só acontece sem troca.
+    if (stat.mtimeMs !== _blocksDiskMtimeMs || stat.size !== _blocksDiskSize) {
       loadBlocks();
     }
   } catch { /* arquivo ausente: mantém memória */ }

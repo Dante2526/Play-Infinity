@@ -34,8 +34,32 @@ export const NextEpisodeCountdown = React.memo(function NextEpisodeCountdown({
   const [remainingMs, setRemainingMs] = useState(total * 1000);
   const [cancelled, setCancelled] = useState(false);
   const doneRef = useRef(false);
+  // Total novo não herda restante/cancelado da conta velha. Ajuste de
+  // estado durante o render comparando com o ESTADO anterior (padrão
+  // React), nunca mutando ref no render: no StrictMode o render é
+  // duplo/descartável e a mutação do ref sobrevivia sem o reset de
+  // estado. Identidade nova com o MESMO total (outro episódio, mesmos
+  // 10s) quem separa é a `key` de quem monta (NextEpisodePrompt).
+  const [prevTotal, setPrevTotal] = useState(total);
+  if (prevTotal !== total) {
+    setPrevTotal(total);
+    setRemainingMs(total * 1000);
+    setCancelled(false);
+  }
+  // doneRef zera no efeito (pós-commit), só quando o total de fato
+  // mudou desde o último efeito — o remount de efeitos do StrictMode
+  // não rearma uma conta já completada.
+  const effectTotalRef = useRef(total);
+  useEffect(() => {
+    if (effectTotalRef.current !== total) {
+      effectTotalRef.current = total;
+      doneRef.current = false;
+    }
+  }, [total]);
   const callbacksRef = useRef({ onComplete, onPlayNow });
-  callbacksRef.current = { onComplete, onPlayNow };
+  useEffect(() => {
+    callbacksRef.current = { onComplete, onPlayNow };
+  }, [onComplete, onPlayNow]);
 
   const finish = (playNow: boolean) => {
     if (doneRef.current) return;

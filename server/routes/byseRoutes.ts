@@ -83,10 +83,10 @@ export function createByseRouter(deps = { resolve: resolveByseStream, sources: g
   };
   // Dedupe + cache negativo da seleção: dezenas de byse-resolve 502 do
   // MESMO título (prewarm de vários clientes/hover/efeitos) repetiam
-  // discovery+resolução inteiras — o negativo do pool dura só 5s.
-  // Requisições idênticas simultâneas compartilham UMA seleção; falha
-  // fica negativa por 30s (sem fonte: 60s) p/ todo mundo, e o próximo
-  // pedido depois da janela tenta de verdade. Renovação (refresh=1) e
+  // discovery+resolução inteiras.
+  // Requisições idênticas simultâneas compartilham UMA seleção; só
+  // ausência definitiva fica negativa (60s) — transitório re-tenta já.
+  // Renovação (refresh=1) e
   // prepared NUNCA leem o negativo: são a recuperação explícita de quem
   // já está assistindo. Sucesso não é cacheado aqui (pool já cacheia).
   const selectInflight = new Map<string, Promise<any>>();
@@ -111,12 +111,17 @@ export function createByseRouter(deps = { resolve: resolveByseStream, sources: g
     const promise = select(query).then(
       (value) => { selectNegative.delete(key); return value; },
       (error) => {
-        if (selectNegative.size >= 500) selectNegative.delete(selectNegative.keys().next().value!);
-        selectNegative.set(key, {
-          until: Date.now() + ((error as any)?.code === 'BYSE_NO_SOURCE' ? 60_000 : 30_000),
-          message: error instanceof Error ? error.message : String(error),
-          code: (error as any)?.code,
-        });
+        // Só ausência definitiva (sem fonte/bloqueado) fica negativa.
+        // Transitório (busy/timeout/5xx/rede) não cacheia: próximo
+        // pedido re-seleciona de verdade.
+        if ((error as any)?.code === 'BYSE_NO_SOURCE') {
+          if (selectNegative.size >= 500) selectNegative.delete(selectNegative.keys().next().value!);
+          selectNegative.set(key, {
+            until: Date.now() + 60_000,
+            message: error instanceof Error ? error.message : String(error),
+            code: (error as any)?.code,
+          });
+        }
         throw error;
       },
     ).finally(() => {

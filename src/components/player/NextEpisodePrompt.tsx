@@ -152,6 +152,13 @@ export const NextEpisodePrompt = React.memo(function NextEpisodePrompt({
         {countdownSeconds && countdownSeconds > 0 ? (
           <div className="px-3.5 pb-3">
             <NextEpisodeCountdown
+              // Identidade do alvo na key: episódio/filme novo com o
+              // mesmo total (ex.: 10s de novo) remonta a conta do zero
+              // — sem key, cancelled/done/restante da conta velha
+              // vazavam pra nova (reset por total não enxerga isso).
+              key={isMovieContinuation
+                ? `movie:${nextMovieInfo?.id ?? nextMovieInfo?.title ?? ""}`
+                : `ep:${nextEpisode?.seasonNumber ?? ""}:${nextEpisode?.episode_number ?? ""}`}
               durationSeconds={countdownSeconds}
               paused={countdownPaused}
               onComplete={onCountdownComplete ?? handlePlayNext}

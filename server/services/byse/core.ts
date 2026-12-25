@@ -1083,10 +1083,11 @@ export function isByseTokenInvalidStatus(status: number | undefined | null): boo
   return status === 401 || status === 403 || status === 404 || status === 410;
 }
 
-/** TTL do cache negativo BYSE: so 429/5xx, sempre <=60s. */
-export function byseNegativeCacheTtlMs(status: number | undefined | null, requestedMs = 30000): number {
-  const transient = status === 429 || (typeof status === "number" && status >= 500 && status <= 599);
-  return transient ? Math.max(0, Math.min(60000, requestedMs)) : 0;
+/** Transitório (429/5xx/rede) NÃO vira cache negativo: a próxima
+ *  abertura re-resolve de verdade em vez de repetir o soluço por 30s.
+ *  Definitivo (401/403/404/410) é tombstone, não negativo. */
+export function byseNegativeCacheTtlMs(_status?: number | undefined | null, _requestedMs = 30000): number {
+  return 0;
 }
 
 /** Status HTTP embutido nas mensagens de erro do resolvedor, se houver. */
@@ -1160,16 +1161,15 @@ function syncFromSharedByseCache(force = false): void {
 
 
 
-    if (!force && stat.mtimeMs <= sharedCacheMtimeMs && stat.size === sharedCacheSize) return;
+    if (!force && stat.mtimeMs === sharedCacheMtimeMs && stat.size === sharedCacheSize) return; // !==: mtime menor (restore/skew) mesmo tamanho é versão nova
 
 
 
+    // mtime/size só assentam depois do parse (arquivo parcial de outro
+    // worker não pode marcar a versão como vista e nunca ser relida).
+    const raw = JSON.parse(fs.readFileSync(BYSE_SHARED_CACHE_FILE, "utf8"));
     sharedCacheMtimeMs = stat.mtimeMs;
     sharedCacheSize = stat.size;
-
-
-
-    const raw = JSON.parse(fs.readFileSync(BYSE_SHARED_CACHE_FILE, "utf8"));
 
 
 
@@ -1183,10 +1183,19 @@ function syncFromSharedByseCache(force = false): void {
       for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
         if (!k.startsWith("__del__:")) continue;
         const at = typeof v === "number" ? v : 0;
-        if (!at || now - at > BYSE_TOMBSTONE_TTL_MS) continue;
+        if (!at || now - at >= BYSE_TOMBSTONE_TTL_MS) continue;
         const fileId = k.slice("__del__:".length);
-        if ((byseTombstones.get(fileId) || 0) < at) byseTombstones.set(fileId, at);
         const local = byseResolveCache.get(fileId);
+        if ((byseTombstones.get(fileId) || 0) < at) {
+          // Import respeita o teto de tombstones sem apagar token
+          // local mais novo que a invalidação (noteByseTombstone
+          // apagaria incondicional).
+          if (byseTombstones.has(fileId)) byseTombstones.delete(fileId);
+          while (byseTombstones.size >= 5000) {
+            byseTombstones.delete(byseTombstones.keys().next().value!);
+          }
+          byseTombstones.set(fileId, at);
+        }
         if (local && (local.resolvedAt || 0) <= at) byseResolveCache.delete(fileId);
       }
       for (const [k, v] of Object.entries(raw as Record<string, ByseResolved>)) {
@@ -1252,7 +1261,7 @@ function persistSharedByseCache(): void {
       serializable[k] = v;
     }
     for (const [fileId, at] of byseTombstones) {
-      if (now - at > BYSE_TOMBSTONE_TTL_MS) { byseTombstones.delete(fileId); continue; }
+      if (now - at >= BYSE_TOMBSTONE_TTL_MS) { byseTombstones.delete(fileId); continue; }
       const live = serializable[fileId] as ByseResolved | undefined;
       if (!live || (live.resolvedAt || 0) <= at) serializable["__del__:" + fileId] = at;
     }
@@ -1743,7 +1752,7 @@ function startByseResolution(cleanId: string, refresh: boolean, preserveCacheOnF
     .catch((err) => {
       const status = byseFailureStatus(err);
       // Token/arquivo morto provado: nada dele fica em cache (memoria nem
-      // arquivo compartilhado). Transitorio 429/5xx: negativo curto.
+      // arquivo compartilhado). Transitório não vira negativo.
       if (!preserveCacheOnFailure && isByseTokenInvalidStatus(status)) {
         noteByseTombstone(cleanId);
         persistSharedByseCache();

@@ -13,6 +13,47 @@ import { applyViewerCors } from "../utils/viewerCors";
 // via caches importados (singletons em ../utils/caches).
 const router = Router();
 
+/** Erro do proxy live nunca é cacheável: send() cru virava text/html
+ *  sem Cache-Control e navegador/CDN guardavam o erro p/ a URL do
+ *  manifesto/segmento. Todo erro sai no-store + text/plain. */
+export function sendLiveProxyError(res: any, status: number, message: string) {
+  if (res.headersSent) {
+    // Passthrough já entregando mídia: status/send aqui lança
+    // ERR_HTTP_HEADERS_SENT ou anexa o texto de erro ao segmento
+    // (corrompe o TS). Headers enviados = só resta destruir a
+    // resposta (mesmo contrato do MixDrop/subtitles).
+    try { res.destroy?.(); } catch {}
+    return res;
+  }
+  res.setHeader("Cache-Control", "no-store");
+  res.setHeader("Content-Type", "text/plain; charset=utf-8");
+  res.removeHeader?.("Content-Length");
+  res.removeHeader?.("Content-Range");
+  return res.status(status).send(message);
+}
+
+/** Erro decidido com o corpo upstream ainda não consumido (HTML de
+ *  erro, status !ok, redirect inválido...): cancela o body E aborta o
+ *  fetch do hop. Sem isso o socket ficava aberto baixando pra ninguém
+ *  (o timeout do fetch só cobre os headers) até o upstream fechar.
+ *  Cancel é fire-and-forget: body travado por reader rejeita na hora
+ *  e quem garante a derrubada é o abort. */
+export function discardLiveUpstreamBody(
+  upstreamRes: { body?: { cancel?: () => Promise<unknown> } | null } | null | undefined,
+  controller?: { abort: () => void } | null,
+): void {
+  try { void upstreamRes?.body?.cancel?.()?.catch(() => {}); } catch {}
+  try { controller?.abort(); } catch {}
+}
+
+/** Página HTML de erro/login do upstream (200) não é mídia nem manifesto. */
+export function isLiveHtmlErrorBody(contentType: string, text: string | null): boolean {
+  if (/text\/html/i.test(contentType || "")) return true;
+  if (!text) return false;
+  const head = text.trimStart().slice(0, 512).toLowerCase();
+  return head.startsWith("<!doctype html") || head.startsWith("<html") || head.includes("<head");
+}
+
 /** Duração alvo do segmento sintético de TS contínuo (ver abaixo). */
 export const CONTINUOUS_TS_SEGMENT_SECONDS = 6;
 /** Teto de bytes do segmento sintético (~11 Mbps × 6s): burst de
@@ -122,6 +163,10 @@ export function continuousTsSegmentChunks(
     return res.status(204).end();
   });
   router.get("/api/live-stream-proxy", async (req, res) => {
+    // Fora do try: o catch final precisa descartar (cancel+abort) o
+    // corpo upstream se a falha acontecer com ele ainda aberto.
+    let upstreamRes: Response | undefined;
+    let activeFetchController: AbortController | null = null;
     try {
       // 1. Controle de CORS estrito (impede que sites de terceiros usem
       // nosso proxy para economizar banda). Inclui o receiver do
@@ -129,38 +174,38 @@ export function continuousTsSegmentChunks(
       // tomava 403 aqui e a TV nunca tocava. Origem opaca ("null",
       // sandbox) e sem Origin seguem com "*"; token/allowlist autorizam.
       if (!applyViewerCors(req, res)) {
-        return res.status(403).send("Acesso negado: Origem não autorizada.");
+        return sendLiveProxyError(res, 403, "Acesso negado: Origem não autorizada.");
       }
 
       // tok= opaco cifrado (emitido por nós: Xtream/external/saimo/
       // playlist reescrita) decifra pra URL upstream sem expô-la.
       // url=+sig= legado continua aceito (URLs montadas no cliente).
       const tokUrl = readOpaqueProxyToken(req.query.tok);
-      if (req.query.tok && !tokUrl) return res.status(403).send("Token inválido ou expirado.");
+      if (req.query.tok && !tokUrl) return sendLiveProxyError(res, 403, "Token inválido ou expirado.");
       const rawUrl = tokUrl || (req.query.url as string);
-      if (!rawUrl) return res.status(400).send("URL ausente");
+      if (!rawUrl) return sendLiveProxyError(res, 400, "URL ausente");
 
       let parsed: URL;
       try {
         parsed = new URL(rawUrl.trim());
       } catch {
-        return res.status(400).send("Formato de URL inválido");
+        return sendLiveProxyError(res, 400, "Formato de URL inválido");
       }
 
       if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-        return res.status(403).send("Protocolo inválido.");
+        return sendLiveProxyError(res, 403, "Protocolo inválido.");
       }
 
       // 2. Proteção Anti-SSRF (Resolução DNS ativa de IPv4/IPv6) e Allowlist de domínios homologados
       if (await isPrivateOrLocalHost(parsed.hostname)) {
-        return res.status(403).send("Acesso a IP privado, local ou metadados de nuvem bloqueado (Anti-SSRF).");
+        return sendLiveProxyError(res, 403, "Acesso a IP privado, local ou metadados de nuvem bloqueado (Anti-SSRF).");
       }
 
       const signature = req.query.sig as string;
       const isSignatureValid = Boolean(tokUrl) || Boolean(signature && verifyProxySignature(rawUrl, signature));
 
       if (!isSignatureValid && !isAllowedLiveStreamingDomain(parsed.hostname)) {
-        return res.status(403).send("Domínio não autorizado para proxy de streaming.");
+        return sendLiveProxyError(res, 403, "Domínio não autorizado para proxy de streaming.");
       }
 
       // Verifica cache em memória apenas para manifestos/playlists (.m3u8), sem acumular vídeos pesados na RAM
@@ -260,7 +305,6 @@ export function continuousTsSegmentChunks(
         headers["Accept-Encoding"] = "identity";
       }
 
-      let upstreamRes: Response | undefined;
       let redirects = 0;
       const MAX_REDIRECTS = 5;
       // Refresh de variante e tentativa UNICA por request: sem esta
@@ -269,21 +313,28 @@ export function continuousTsSegmentChunks(
       // continue abaixo repetir pra sempre, sem incrementar redirects.
       let variantRefreshAttempted = false;
       let upstreamText: string | null = null;
-      // Controller do hop que entregou o corpo final: o idle-timeout do
-      // pipe precisa abortar o fetch subjacente no stall, não só
-      // destruir o stream local (a CDN seguia mandando pra ninguém).
-      let activeFetchController: AbortController | null = null;
+      // activeFetchController (declarado fora do try): controller do
+      // hop que entregou o corpo final — o idle-timeout do pipe precisa
+      // abortar o fetch subjacente no stall, não só destruir o stream
+      // local (a CDN seguia mandando pra ninguém).
 
       while (redirects < MAX_REDIRECTS) {
-        if (clientController.signal.aborted) return;
+        if (clientController.signal.aborted) {
+          discardLiveUpstreamBody(upstreamRes, activeFetchController);
+          return;
+        }
         // currentUrl muda por redirect/refresh/cache: host privado
         // nunca é buscado, venha de onde vier.
         try {
           const cur = new URL(currentUrl);
           if ((cur.protocol !== "http:" && cur.protocol !== "https:") || await isPrivateOrLocalHost(cur.hostname)) {
-            return res.status(403).send("Host não permitido.");
+            discardLiveUpstreamBody(upstreamRes, activeFetchController);
+            return sendLiveProxyError(res, 403, "Host não permitido.");
           }
-        } catch { return res.status(400).send("URL inválida"); }
+        } catch {
+          discardLiveUpstreamBody(upstreamRes, activeFetchController);
+          return sendLiveProxyError(res, 400, "URL inválida");
+        }
         const fetchController = new AbortController();
         activeFetchController = fetchController;
         if (clientController.signal.aborted) fetchController.abort();
@@ -336,8 +387,10 @@ export function continuousTsSegmentChunks(
                signal: AbortSignal.any([clientController.signal, AbortSignal.timeout(8000)]),
                validateUrl: (u) => isSignatureValid || isAllowedLiveStreamingDomain(u.hostname),
              });
+             if (!mRes.ok) discardLiveUpstreamBody(mRes, null);
              if (mRes.ok) {
                const { text: mTxt, exceeded: mExceeded } = await readTextWithCap(mRes, 2 * 1024 * 1024, { timeoutMs: 8000, idleTimeoutMs: 5000 });
+               if (mExceeded) discardLiveUpstreamBody(mRes, null);
                if (!mExceeded && mTxt.includes("#EXTM3U")) {
                  // vidx é o índice na playlist FILTRADA que o player recebeu
                  // (variantes <480p removidas); contar no master cru
@@ -358,7 +411,7 @@ export function continuousTsSegmentChunks(
                     console.log(`[Proxy] Token renovado para a variante ${vidx} (host ${new URL(newVariant).hostname}).`);
                     // Salva no cache para os próximos requests
                     liveVariantRefreshCache.set(`${masterUrl}|${vidx}`, newVariant);
-                    try { await upstreamRes.body?.cancel(); } catch {}
+                    discardLiveUpstreamBody(upstreamRes, activeFetchController);
                     currentUrl = newVariant;
                     upstreamText = null; // limpa para o novo fetch
                     // Variante nova = cadeia nova: sem resetar, os
@@ -382,27 +435,32 @@ export function continuousTsSegmentChunks(
           try {
             nextUrl = new URL(location, currentUrl);
           } catch {
-            return res.status(502).send("Location de redirecionamento inválido");
+            discardLiveUpstreamBody(upstreamRes, activeFetchController);
+            return sendLiveProxyError(res, 502, "Location de redirecionamento inválido");
           }
 
           if (nextUrl.protocol !== "http:" && nextUrl.protocol !== "https:") {
-            return res.status(403).send("Protocolo inválido no redirect.");
+            discardLiveUpstreamBody(upstreamRes, activeFetchController);
+            return sendLiveProxyError(res, 403, "Protocolo inválido no redirect.");
           }
 
           if (await isPrivateOrLocalHost(nextUrl.hostname)) {
-            return res.status(403).send("Redirecionamento para IP privado bloqueado (Anti-SSRF).");
+            discardLiveUpstreamBody(upstreamRes, activeFetchController);
+            return sendLiveProxyError(res, 403, "Redirecionamento para IP privado bloqueado (Anti-SSRF).");
           }
 
           if (!isSignatureValid && !isAllowedLiveStreamingDomain(nextUrl.hostname)) {
-            return res.status(403).send("Redirecionamento para domínio não autorizado.");
+            discardLiveUpstreamBody(upstreamRes, activeFetchController);
+            return sendLiveProxyError(res, 403, "Redirecionamento para domínio não autorizado.");
           }
 
           if (nextUrl.pathname.toLowerCase().endsWith("/error.txt")) {
             forceTokenRefresh().catch(() => {});
-            return res.status(502).send("Canal temporariamente indisponível (error.txt)");
+            discardLiveUpstreamBody(upstreamRes, activeFetchController);
+            return sendLiveProxyError(res, 502, "Canal temporariamente indisponível (error.txt)");
           }
 
-          try { await upstreamRes.body?.cancel(); } catch {}
+          discardLiveUpstreamBody(upstreamRes, activeFetchController);
           currentUrl = nextUrl.toString();
           redirects++;
         } else {
@@ -411,12 +469,14 @@ export function continuousTsSegmentChunks(
       }
 
       if (redirects >= MAX_REDIRECTS || !upstreamRes) {
-        return res.status(502).send("Muitos redirecionamentos ou falha de proxy");
+        discardLiveUpstreamBody(upstreamRes, activeFetchController);
+        return sendLiveProxyError(res, 502, "Muitos redirecionamentos ou falha de proxy");
       }
 
       if (currentUrl.toLowerCase().includes("/error.txt")) {
         forceTokenRefresh().catch(() => {});
-        return res.status(502).send("Canal temporariamente indisponível (error.txt)");
+        discardLiveUpstreamBody(upstreamRes, activeFetchController);
+        return sendLiveProxyError(res, 502, "Canal temporariamente indisponível (error.txt)");
       }
 
       if (!upstreamRes.ok) {
@@ -425,7 +485,7 @@ export function continuousTsSegmentChunks(
           // a resposta que o player entende; texto genérico quebrava
           // o retry (mesmo contrato do anime hls-proxy).
           const cr = upstreamRes.headers.get("content-range") || "";
-          try { await upstreamRes.body?.cancel(); } catch {}
+          discardLiveUpstreamBody(upstreamRes, activeFetchController);
           if (/^bytes \*\/\d+$/.test(cr.trim())) res.setHeader("Content-Range", cr.trim());
           res.setHeader("Accept-Ranges", "bytes");
           return res.status(416).end();
@@ -440,7 +500,8 @@ export function continuousTsSegmentChunks(
           liveChunkCache.delete(cacheKey);
           if (masterUrl && vidx) liveVariantRefreshCache.delete(`${masterUrl}|${vidx}`);
         }
-        return res.status(upstreamRes.status).send(`Upstream status: ${upstreamRes.status}`);
+        discardLiveUpstreamBody(upstreamRes, activeFetchController);
+        return sendLiveProxyError(res, upstreamRes.status, `Upstream status: ${upstreamRes.status}`);
       }
 
       const finalUrl = upstreamRes.url || currentUrl;
@@ -472,7 +533,8 @@ export function continuousTsSegmentChunks(
         if (isM3U8) {
           const { text: cappedText, exceeded } = await readTextWithCap(upstreamRes, 2 * 1024 * 1024, { timeoutMs: 12000, idleTimeoutMs: 8000 });
           if (exceeded) {
-            return res.status(502).send("Manifesto excedeu limite máximo");
+            discardLiveUpstreamBody(upstreamRes, activeFetchController);
+            return sendLiveProxyError(res, 502, "Manifesto excedeu limite máximo");
           }
           upstreamText = cappedText;
         } else if (upstreamRes.body && typeof (upstreamRes.body as any).getReader === "function") {
@@ -523,7 +585,8 @@ export function continuousTsSegmentChunks(
               total += buf.byteLength;
               if (total > 2 * 1024 * 1024) {
                 try { await reader.cancel(); } catch {}
-                return res.status(502).send("Resposta upstream excedeu limite máximo");
+                try { activeFetchController?.abort(); } catch {}
+                return sendLiveProxyError(res, 502, "Resposta upstream excedeu limite máximo");
               }
               chunks.push(buf);
             }
@@ -542,38 +605,51 @@ export function continuousTsSegmentChunks(
             try { activeFetchController?.abort(); } catch {}
             if (clientController.signal.aborted || res.destroyed) return;
             res.setHeader("Cache-Control", "no-store");
-            return res.status(502).send("Upstream stream unavailable");
+            return sendLiveProxyError(res, 502, "Upstream stream unavailable");
           }
         } else {
           try {
             const { text: peekText, exceeded } = await readTextWithCap(upstreamRes, 2 * 1024 * 1024, { timeoutMs: 12000, idleTimeoutMs: 8000 });
             if (exceeded) {
-              return res.status(502).send("Resposta upstream excedeu limite máximo");
+              discardLiveUpstreamBody(upstreamRes, activeFetchController);
+              return sendLiveProxyError(res, 502, "Resposta upstream excedeu limite máximo");
             }
             if (peekText.includes("#EXTM3U")) {
               isM3U8 = true;
             }
             upstreamText = peekText;
           } catch (_) {
-            try { activeFetchController?.abort(); } catch {}
+            discardLiveUpstreamBody(upstreamRes, activeFetchController);
             if (clientController.signal.aborted || res.destroyed) return;
             res.setHeader("Cache-Control", "no-store");
-            return res.status(502).send("Upstream stream unavailable");
+            return sendLiveProxyError(res, 502, "Upstream stream unavailable");
           }
         }
       }
 
+      // HTML de erro/login (200) não desce pro ramo de segmento com
+      // Cache-Control immutable: é 502 no-store honesto.
+      if (!isM3U8 && isLiveHtmlErrorBody(contentType, upstreamText)) {
+        // Body pode nem ter sido farejado (segmento explícito ou
+        // content-length > teto de sniff): cancela + aborta, senão o
+        // socket da página de erro fica aberto baixando pra ninguém.
+        try { sniffedPassthroughStream?.destroy(); } catch {}
+        discardLiveUpstreamBody(upstreamRes, activeFetchController);
+        return sendLiveProxyError(res, 502, "Upstream stream unavailable");
+      }
       if (isM3U8) {
         let text = upstreamText;
         if (text === null) {
           const capped = await readTextWithCap(upstreamRes, 2 * 1024 * 1024, { timeoutMs: 12000, idleTimeoutMs: 8000 });
           if (capped.exceeded) {
-            return res.status(502).send("Manifesto excedeu limite máximo");
+            discardLiveUpstreamBody(upstreamRes, activeFetchController);
+            return sendLiveProxyError(res, 502, "Manifesto excedeu limite máximo");
           }
           text = capped.text;
         }
         if (!text.includes("#EXTM3U")) {
-          return res.status(502).send("Manifesto inválido recebido da fonte original");
+          discardLiveUpstreamBody(upstreamRes, activeFetchController);
+          return sendLiveProxyError(res, 502, "Manifesto inválido recebido da fonte original");
         }
         res.setHeader("Content-Type", "application/vnd.apple.mpegurl; charset=utf-8");
         res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
@@ -665,10 +741,9 @@ export function continuousTsSegmentChunks(
             sniffedPassthroughStream.destroy();
           } catch (_) {}
           sniffedPassthroughStream = null;
+          try { activeFetchController?.abort(); } catch {}
         } else if (upstreamText === null) {
-          try {
-            upstreamRes.body?.cancel().catch(() => {});
-          } catch (_) {}
+          discardLiveUpstreamBody(upstreamRes, activeFetchController);
         }
 
         res.setHeader("Content-Type", "application/vnd.apple.mpegurl; charset=utf-8");
@@ -732,8 +807,8 @@ export function continuousTsSegmentChunks(
           requestedRange: upstreamRange ?? null,
         });
         if (!segmentFraming.ok) {
-          try { await upstreamRes.body?.cancel(); } catch {}
-          return res.status(502).send("Segmento com enquadramento inválido");
+          discardLiveUpstreamBody(upstreamRes, activeFetchController);
+          return sendLiveProxyError(res, 502, "Segmento com enquadramento inválido");
         }
         res.status(segmentFraming.status);
         res.setHeader("Accept-Ranges", "bytes");
@@ -778,6 +853,9 @@ export function continuousTsSegmentChunks(
         return res.end();
       }
     } catch (err: any) {
+      // Falha com corpo upstream ainda aberto (fetch ok, erro depois):
+      // cancela + aborta em vez de deixar o socket baixando pra ninguém.
+      discardLiveUpstreamBody(upstreamRes, activeFetchController);
       // Abort por troca de canal/cliente fechou não é falha upstream:
       // sem 502 (resposta já fechada) e sem poluir o log.
       if (res.writableEnded || res.destroyed) return;
@@ -789,7 +867,7 @@ export function continuousTsSegmentChunks(
         res.removeHeader("Content-Length");
         res.removeHeader("Content-Range");
       }
-      return res.status(502).send("Upstream stream unavailable");
+      return sendLiveProxyError(res, 502, "Upstream stream unavailable");
     }
   });
 

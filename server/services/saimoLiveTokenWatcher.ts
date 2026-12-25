@@ -10,7 +10,7 @@
  */
 import fs from "fs";
 import path from "path";
-import { isPrivateOrLocalHost } from "../utils/helpers";
+import { isPrivateOrLocalHost, redactUrlForLog } from "../utils/helpers";
 import { readTextWithCap } from "../utils/httpSecurity";
 
 const SAIMO_CATALOG_URL = "https://canais-saimo.pages.dev/catalogo.txt";
@@ -253,8 +253,8 @@ async function fetchAndRefreshCatalog(): Promise<boolean> {
           if (newSrc.url.includes("s25-cloudfront-net.lat") || oldSrc.url.includes("s25-cloudfront-net.lat")) {
             changes++;
             console.log(`[saimo-live-watcher] 🔄 Token rotacionado no canal "${newVal.name}" (Fonte ${s + 1}):`);
-            console.log(`   De:   ${oldSrc.url}`);
-            console.log(`   Para: ${newSrc.url}`);
+            console.log(`   De:   ${redactUrlForLog(oldSrc.url)}`);
+            console.log(`   Para: ${redactUrlForLog(newSrc.url)}`);
           }
         }
       }

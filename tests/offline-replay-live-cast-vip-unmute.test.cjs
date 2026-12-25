@@ -28,7 +28,7 @@ test('5: erro local_video_error não passa por transição/retry/fallback online
 
 test('5 irmãos: retry manual remonta arquivo, resume watchdog e bloqueio não agem no offline', () => {
   const src = read('src/components/VideoPlayerModal.tsx');
-  assert.match(src, /if \(isOfflineMediaUrl\) \{ handleExtract\(urlInput\); return; \}/);
+  assert.match(src, /(?<!\!)\bif \(isOfflineMediaUrl\) \{[\s\S]{0,600}handleExtract\(urlInput\);\s*return;\s*\}/);
   const arm = src.slice(src.indexOf('const armResumeWatchdog'));
   assert.match(arm.slice(0, 400), /if \(isOfflineMediaRef\.current\) return;/);
   const blocked = src.slice(src.indexOf('blockedServerKeys.size === 0'));

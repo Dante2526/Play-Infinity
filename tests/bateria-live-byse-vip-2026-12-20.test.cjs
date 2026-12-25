@@ -125,7 +125,7 @@ test('10b: buffering-stall não conta background oculto', () => {
   // Relógio congela pelo delta real do tick (timer estrangulado 1x/min
   // em background não envelhece o episódio somando só 1000 fixos).
   assert.match(skin, /const tickDeltaMs = stall\.lastTickAt \? now - stall\.lastTickAt : 1000;/);
-  assert.match(skin, /if \(documentHidden \|\| \(typeof navigator !== "undefined" && navigator\.onLine === false\)\) \{\s*\n\s*stall\.startedAt \+= tickDeltaMs;/);
+  assert.match(skin, /if \(documentHidden \|\| \(typeof navigator !== "undefined" && navigator\.onLine === false\) \|\|\s*\n\s*optimisticSeekRef\.current\) \{[\s\S]{0,300}stall\.startedAt \+= tickDeltaMs;/);
   assert.match(skin, /documentHidden,\s*\n\s*\}\);/);
   // Irmão sync-stale já tinha o guarda (não regredir).
   assert.match(skin, /documentHidden: typeof document !== "undefined" && document\.visibilityState === "hidden",/);

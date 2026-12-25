@@ -11,7 +11,7 @@ import path from "path";
 import * as cheerio from "cheerio";
 import { normalizeSupportedSubtitleLang, validateSubtitleParams } from "../utils/subtitleValidation";
 import { fetchWithValidatedRedirects, readBytesWithCap, readTextWithCap } from "../utils/httpSecurity";
-import { isPrivateOrLocalHost } from "../utils/helpers";
+import { isPrivateOrLocalHost, redactUrlForLog } from "../utils/helpers";
 import { setBoundedMapEntry } from "../utils/boundedCache";
 import {
   buildSubtitleAlternativeLabel,
@@ -614,7 +614,7 @@ subtitlesRouter.get("/api/subtitles", subtitleLookupLimiter, async (req, res) =>
               if (seenTimingSig.has(sig)) continue;
               seenTimingSig.add(sig);
               collectedTracks.push(track);
-              console.log(`[Subtitles] Legenda válida (${countVttCues(track.vtt)} cues): ${item.href}`);
+              console.log(`[Subtitles] Legenda válida (${countVttCues(track.vtt)} cues): ${redactUrlForLog(item.href)}`);
             }
           }
           if (collectedTracks.some((t) => !t.forced)) break;

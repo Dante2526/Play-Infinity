@@ -2,7 +2,7 @@ import { Router } from "express";
 import { Readable } from "node:stream";
 import { ARTPLAYER_VOLUME_FIX_SNIPPET } from "../utils/playerAudioBoost";
 import { ABR_ESTIMATE_EXPRESSION } from "../utils/playerAbr";
-import { validateSafeUrl, isSuperflixDetected, isPrivateOrLocalHost } from "../utils/helpers";
+import { validateSafeUrl, isSuperflixDetected, isPrivateOrLocalHost, redactUrlForLog } from "../utils/helpers";
 import { isServerBlacklisted } from "../../src/data/serverBlacklist";
 import { watchPlayerWorkingPrefixCache, WATCH_PLAYER_WORKING_PREFIX_TTL_MS as PREFIX_CACHE_TTL } from "../utils/caches";
 import { verifyWatchPlayerHtmlStreamVerdict } from "./encontreiLookup";
@@ -295,7 +295,7 @@ const router = Router();
       }
 
       if (isUnavailable) {
-        console.warn(`[WatchPlayer Stream Status ${upstreamRes?.status ?? "sem resposta"}]: Episódio não encontrado ou tela de login no WatchPlayer (${effectiveTargetUrl}). Acionando fallback.`);
+        console.warn(`[WatchPlayer Stream Status ${upstreamRes?.status ?? "sem resposta"}]: Episódio não encontrado ou tela de login no WatchPlayer (${redactUrlForLog(effectiveTargetUrl)}). Acionando fallback.`);
         res.setHeader("Content-Type", "text/html; charset=utf-8");
         return res.status(404).send(`
           <!DOCTYPE html>
@@ -326,7 +326,7 @@ const router = Router();
       // repetido DEPOIS da tela de escolha (A1): a página inicial pode
       // não ter marcador e a opção escolhida ser a legendada.
       const sendLegendadoUnavailable = () => {
-        console.warn(`[WatchPlayer Stream]: Versão Legendada/Inglês detectada (${effectiveTargetUrl}). Acionando fallback para buscar versão PT-BR.`);
+        console.warn(`[WatchPlayer Stream]: Versão Legendada/Inglês detectada (${redactUrlForLog(effectiveTargetUrl)}). Acionando fallback para buscar versão PT-BR.`);
         res.setHeader("Content-Type", "text/html; charset=utf-8");
         return res.status(404).send(`
           <!DOCTYPE html>
@@ -382,7 +382,7 @@ const router = Router();
             res.setHeader("Content-Type", "text/html; charset=utf-8");
             return res.status(404).send(buildSilentChoiceUnavailable());
           }
-          console.log(`[WatchPlayer Stream] Auto-resolvendo tela de opções para o player direto: ${choiceUrl}`);
+          console.log(`[WatchPlayer Stream] Auto-resolvendo tela de opções para o player direto: ${redactUrlForLog(choiceUrl)}`);
           effectiveTargetUrl = choiceUrl;
           try {
             const choicePage = await fetchPage(effectiveTargetUrl, remainingMs());
@@ -398,7 +398,7 @@ const router = Router();
           }
 
           if (isUnavailable) {
-            console.warn(`[WatchPlayer Stream]: Opção de player inválida ou inacessível (${effectiveTargetUrl}). Acionando fallback.`);
+            console.warn(`[WatchPlayer Stream]: Opção de player inválida ou inacessível (${redactUrlForLog(effectiveTargetUrl)}). Acionando fallback.`);
             res.setHeader("Content-Type", "text/html; charset=utf-8");
             return res.status(404).send(`
               <!DOCTYPE html>
@@ -433,7 +433,7 @@ const router = Router();
       const isFallbackMode = isSuperflixDetected(html, effectiveTargetUrl) || (upstreamRes?.url ? isSuperflixDetected("", upstreamRes.url) : false);
 
       if (isFallbackMode) {
-        console.warn(`[Superflix Banido]: WatchPlayer tentou redirecionar para Superflix (${effectiveTargetUrl}). Bloqueando e acionando fallback.`);
+        console.warn(`[Superflix Banido]: WatchPlayer tentou redirecionar para Superflix (${redactUrlForLog(effectiveTargetUrl)}). Bloqueando e acionando fallback.`);
         res.setHeader("Content-Type", "text/html; charset=utf-8");
         return res.status(404).send(`
           <!DOCTYPE html>
@@ -468,7 +468,7 @@ const router = Router();
         // proxy + re-assinatura podem tocar, presença não some.
         const verdict = remainingMs() < 300 ? "live" : await verifyWatchPlayerHtmlStreamVerdict(html, Math.min(2000, remainingMs()));
         if (verdict === "dead") {
-          console.warn(`[WatchPlayer Proxy] Stream embutido morto (404/inválido) para ${targetUrl}. Emitindo WATCHPLAY_UNAVAILABLE rápido.`);
+          console.warn(`[WatchPlayer Proxy] Stream embutido morto (404/inválido) para ${redactUrlForLog(targetUrl)}. Emitindo WATCHPLAY_UNAVAILABLE rápido.`);
           res.setHeader("Content-Type", "text/html; charset=utf-8");
           res.setHeader("Cache-Control", "no-store");
           return res.status(200).send(`

@@ -353,3 +353,57 @@ test('pipe: excedente cortado no CL; truncado destrói e avisa onIncomplete', as
   assert.equal(resBad.destroyed, true);
   assert.deepEqual(incomplete, [500, 1000]);
 });
+
+// ---------------------------------------------------------------------------
+// Fallback dub->leg: falha transitória de cópia LEG não bloqueia a
+// próxima cópia leg (markSourceFailed sem guard envenenava
+// sawTransientFailure, que é o flag do gate dub->leg).
+// ---------------------------------------------------------------------------
+
+function movieDubLeg(tag) {
+  const dub = `https://dub-${tag}.example.com/movie.mp4`;
+  const leg1 = `https://leg1-${tag}.example.com/movie.mp4`;
+  const leg2 = `https://leg2-${tag}.example.com/movie.mp4`;
+  storeMovie = {
+    title: 'Filme Teste', year: '2024',
+    servers: { saimo_dub: [dub], saimo_leg: [leg1, leg2] },
+  };
+  return { dub, leg1, leg2 };
+}
+
+test('leg: 1ª cópia leg transitória (500) não bloqueia a 2ª cópia leg', async () => {
+  const { dub, leg1, leg2 } = movieDubLeg('legtransient');
+  installFetch((url) => {
+    if (url === dub) return new Response('gone', { status: 404 });
+    if (url === leg1) return new Response('erro', { status: 500 });
+    return mp4Response({ headers: { 'content-length': '1000' } });
+  });
+  const res = mockRes();
+  await api.handleSaimoStream(mockReq(query('legtransient')), res);
+  assert.deepEqual(fetchCalls.map(c => c.url), [dub, leg1, leg2],
+    'dub morto provado desce; leg transitória tenta a próxima leg');
+  assert.equal(res._status, 200);
+  assert.equal(res._headers['x-playinfinity-saimo-audio'], 'leg');
+  assert.equal(res.bytes(), 1000);
+});
+
+test('leg: todas as cópias leg transitórias = 502, não 404', async () => {
+  const { dub, leg1, leg2 } = movieDubLeg('legalltransient');
+  installFetch((url) => (url === dub
+    ? new Response('gone', { status: 404 })
+    : new Response('erro', { status: url === leg1 ? 500 : 503 })));
+  const res = mockRes();
+  await api.handleSaimoStream(mockReq(query('legalltransient')), res);
+  assert.deepEqual(fetchCalls.map(c => c.url), [dub, leg1, leg2]);
+  assert.equal(res._status, 502, 'leg temporariamente fora não é "não existe"');
+});
+
+test('leg: dub transitório segue sem descer pra legendado', async () => {
+  const { dub } = movieDubLeg('dubtransient');
+  installFetch(() => new Response('erro', { status: 500 }));
+  const res = mockRes();
+  await api.handleSaimoStream(mockReq(query('dubtransient')), res);
+  assert.deepEqual(fetchCalls.map(c => c.url), [dub],
+    'transitório do dub nunca desce pra leg (decisão do dono)');
+  assert.equal(res._status, 502);
+});

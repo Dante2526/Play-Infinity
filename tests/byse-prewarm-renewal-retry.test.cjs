@@ -312,5 +312,5 @@ test('fiação: server.ts usa prewarm novo + sync de boot, sem coletar byseFileI
   assert.match(core, /MAX_CONCURRENT = 3/, 'prewarm mantém máx. 3 concorrentes');
   assert.match(core, /30 \* 60 \* 1000/, 'prewarm mantém pulo de cache >30min');
   assert.match(core, /byseResolveInflight\.size >= 6/, 'limite de 6 inflight preservado');
-  assert.match(core, /Math\.min\(60000, requestedMs\)/, 'cache negativo continua <=60s');
+  assert.match(core, /byseNegativeCacheTtlMs[\s\S]{0,200}return 0;/, 'transitório não vira cache negativo');
 });

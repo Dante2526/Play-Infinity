@@ -7,7 +7,7 @@ import { SCRUB_CAPTURE_SCRIPT } from "../services/scrubCaptureScript";
 import { buildPlayerAudioNormalizerScript } from "../utils/playerAudioBoost";
 import { ABR_ESTIMATE_EXPRESSION } from "../utils/playerAbr";
 import { isServerBlacklisted } from "../../src/data/serverBlacklist";
-import { isPrivateOrLocalHost, signProxyUrl, verifyProxySignature } from "../utils/helpers";
+import { isPrivateOrLocalHost, signProxyUrl, verifyProxySignature, redactUrlForLog, redactUrlsInText } from "../utils/helpers";
 import { RedirectBlockedError, fetchWithValidatedRedirects, readBytesWithCap, readTextWithCap, setOwnWrapperHtmlHeaders } from "../utils/httpSecurity";
 import { createSharedFileCache } from "../services/sharedFileCache";
 import { createProviderCircuitBreaker } from "../services/providerCircuitBreaker";
@@ -122,7 +122,15 @@ const saimoFailedUrls = {
 };
 // Freio por host upstream (além do negativo por URL): host caído repetido
 // é pulado por 60s quando há alternativa; pin mid-range nunca é pulado.
+// Chave inclui protocolo+porta: https quebrado (TLS/cert) não pode abrir
+// o freio da cópia http do mesmo host (e vice-versa) — são serviços
+// distintos na prática.
 const saimoHostBreaker = createProviderCircuitBreaker({ failureThreshold: 3, cooldownMs: 60000 });
+export function saimoBreakerKey(streamUrl: string): string {
+  const parsed = new URL(streamUrl);
+  const port = parsed.port || (parsed.protocol === "https:" ? "443" : "80");
+  return `${parsed.protocol}//${parsed.hostname.toLowerCase()}:${port}`;
+}
 
 export function saimoMp4PinKey(parts: {
   type: string; id: number; season?: number; episode?: number;
@@ -253,8 +261,115 @@ export function saimoLegFallbackAllowed(input: {
   sawDefinitiveFailure: boolean;
   sawTransientFailure: boolean;
   midRange?: boolean;
+  /** Cópias dub na fila e quantas morreram definitivo (404/410).
+   *  Informados, TODAS precisam ter morrido: uma definitiva + outra
+   *  pulada (breaker/budget/deadline) não prova o dublado morto. */
+  dubCandidatesTotal?: number;
+  dubDefinitiveFailures?: number;
 }): boolean {
-  return input.sawDefinitiveFailure && !input.sawTransientFailure && !input.midRange;
+  if (!input.sawDefinitiveFailure || input.sawTransientFailure || input.midRange) return false;
+  if (input.dubCandidatesTotal !== undefined) {
+    return input.dubCandidatesTotal > 0 &&
+      (input.dubDefinitiveFailures ?? 0) >= input.dubCandidatesTotal;
+  }
+  return true;
+}
+
+/**
+ * Candidato PERMANENTEMENTE inutilizável: URL malformada, protocolo
+ * não-http(s) ou host privado/local TEXTUAL (IP literal privado,
+ * localhost, intranet). Isso nunca vai funcionar numa próxima
+ * tentativa — tratar como transitório bloqueava a descida dub→leg pra
+ * sempre (cópia dub malformada no catálogo = legendado nunca entra,
+ * mesmo com o resto do dub morto provado). Conta como morte definitiva
+ * DAQUELA cópia. Já domínio público que RESOLVE pra IP privado ou
+ * falha de DNS (isPrivateOrLocalHost) pode mudar — segue transitório.
+ */
+/** Expande IPv6 (já normalizado pela URL) em 8 grupos; null se inválido. */
+function expandIpv6Groups(host: string): number[] | null {
+  let text = host;
+  // Cauda pontuada (::ffff:1.2.3.4) vira dois grupos hex.
+  const dotted = text.match(/(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
+  if (dotted) {
+    const [a, b, c, d] = dotted.slice(1).map(Number);
+    if ([a, b, c, d].some((n) => n > 255)) return null;
+    text = text.slice(0, dotted.index) +
+      `${((a << 8) | b).toString(16)}:${((c << 8) | d).toString(16)}`;
+  }
+  const halves = text.split("::");
+  if (halves.length > 2) return null;
+  const parseSide = (side: string): number[] | null => {
+    if (!side) return [];
+    const parts = side.split(":");
+    const groups: number[] = [];
+    for (const part of parts) {
+      if (!/^[0-9a-f]{1,4}$/.test(part)) return null;
+      groups.push(parseInt(part, 16));
+    }
+    return groups;
+  };
+  const head = parseSide(halves[0]);
+  const tail = halves.length === 2 ? parseSide(halves[1]) : [];
+  if (!head || !tail) return null;
+  if (halves.length === 1) return head.length === 8 ? head : null;
+  const missing = 8 - head.length - tail.length;
+  if (missing < 1) return null;
+  return [...head, ...Array(missing).fill(0), ...tail];
+}
+
+export function saimoCandidatePermanentlyUnusable(streamUrl: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(streamUrl);
+  } catch {
+    return true;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return true;
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+  if (!host) return true;
+  if (host === "localhost" || host.endsWith(".localhost")) return true;
+  if (!host.includes(".") && !host.includes(":")) return true; // intranet sem TLD
+  if (/\.(local|internal|lan|corp|home|onion|test|example|invalid)$/.test(host)) return true;
+  if (host.includes("metadata.google") || host.includes("metadata.aws") || host.includes("metadata.azure")) return true;
+  // IPv6 literal (URL já normalizou pra hex: ::ffff:8.8.8.8 vira
+  // ::ffff:808:808 — regex pontuado nunca casava). Expande os grupos e
+  // classifica pelas faixas: privado/reservado é morte definitiva;
+  // IPv6 PÚBLICO (incl. mapeado público) não está morto — quem decide
+  // é o anti-SSRF (isPrivateOrLocalHost), que aceita literal público.
+  if (host.includes(":")) {
+    const groups = expandIpv6Groups(host);
+    if (!groups) return true; // não expandiu: não é IPv6 válido
+    // IPv4-mapeado ::ffff:a.b.c.d → classifica pelo IPv4 embutido.
+    if (groups.slice(0, 5).every((g) => g === 0) && groups[5] === 0xffff) {
+      const v4 = `${groups[6] >> 8}.${groups[6] & 0xff}.${groups[7] >> 8}.${groups[7] & 0xff}`;
+      return saimoCandidatePermanentlyUnusable(`http://${v4}/`);
+    }
+    const [g0, g1] = groups;
+    if (groups.every((g) => g === 0)) return true; // :: inespecífico
+    if (groups.slice(0, 7).every((g) => g === 0) && groups[7] === 1) return true; // ::1
+    if ((g0 & 0xfe00) === 0xfc00) return true; // fc00::/7 ULA
+    if ((g0 & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+    if ((g0 & 0xff00) === 0xff00) return true; // ff00::/8 multicast
+    if (g0 === 0x0064 && g1 === 0xff9b) return true; // 64:ff9b::/96 NAT64
+    if (g0 === 0x0100) return true; // 100::/64 discard-only
+    if (g0 === 0x2001 && g1 === 0x0db8) return true; // documentação
+    if (g0 === 0x2002) return true; // 6to4
+    return false; // IPv6 público: candidato vivo
+  }
+  // IPv4 literal (URL normaliza hex/octal/inteiro pra dotted).
+  const v4 = host.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
+  if (!v4) return false; // domínio público: quem decide é o DNS
+  const [a, b, c] = [Number(v4[1]), Number(v4[2]), Number(v4[3])];
+  return a === 0 || a === 10 || a === 127 || a >= 224 ||
+    (a === 100 && b >= 64 && b <= 127) ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) ||
+    (a === 192 && b === 0 && (c === 0 || c === 2)) ||
+    (a === 192 && b === 88 && c === 99) ||
+    (a === 198 && (b === 18 || b === 19)) ||
+    (a === 198 && b === 51 && c === 100) ||
+    (a === 203 && b === 0 && c === 113);
 }
 
 const SAIMO_PT_AUDIO_LANGS = ["pt-br", "pt", "por", "pob"];
@@ -1404,13 +1519,38 @@ export async function handleSaimoStream(req: Request, res: Response, opts?: { mp
   if (pinnedUrl && !finalCandidates.includes(pinnedUrl)) {
     finalCandidates[finalCandidates.length - 1] = pinnedUrl;
   }
+  // sawTransientFailure é SÓ do dub: é o que o gate dub→leg lê. Falha
+  // transitória de cópia leg vai pra sawLegTransientFailure — ela não
+  // pode envenenar o gate e bloquear a PRÓXIMA cópia leg (antes o
+  // markSourceFailed sem guard fazia isso: 1ª leg 5xx/timeout e a 2ª
+  // leg nem era tentada), mas segue contando pro 502 final (leg
+  // temporariamente fora não é "não existe"/404).
   let sawTransientFailure = false;
+  let sawLegTransientFailure = false;
   let sawDefinitiveFailure = false;
+  const dubDefinitiveDead = new Set<string>();
+  const dubCandidatesTotal = audio !== "leg" && legFallbackSet.size
+    ? finalCandidates.filter((url) => !legFallbackSet.has(url)).length
+    : 0;
+  const noteTransientFailure = (url: string) => {
+    if (legFallbackSet.has(url)) sawLegTransientFailure = true;
+    else sawTransientFailure = true;
+  };
   const markSourceFailed = (url: string, definitive = false) => {
-    if (definitive) sawDefinitiveFailure = true; else sawTransientFailure = true;
+    if (definitive) {
+      sawDefinitiveFailure = true;
+      if (!legFallbackSet.has(url)) dubDefinitiveDead.add(url);
+    } else noteTransientFailure(url);
     if (isScrub) return; // stall do scrub não penaliza a cópia principal
     saimoFailedUrls.set(url, Date.now() + SAIMO_NEGATIVE_TTL_MS);
-    try { saimoHostBreaker.recordTransientFailure(new URL(url).hostname); } catch {}
+    // Definitiva (404/malformada/protocolo) não conta pro freio —
+    // contrato do breaker: só transitória pune o host. Antes toda
+    // morte definitiva (inclusive ftp:// do mesmo host) abria o
+    // breaker da cópia http(s) saudável.
+    try {
+      if (definitive) saimoHostBreaker.recordDefinitive(saimoBreakerKey(url));
+      else saimoHostBreaker.recordTransientFailure(saimoBreakerKey(url));
+    } catch {}
     // Fora de mid-range, fonte pinada que falhou perde o pin e a próxima
     // que funcionar vira o novo pin. Em mid-range o pin fica (ver acima).
     if (!midRangePinned && saimoMp4Pins.get(pinKey)?.url === url) saimoMp4Pins.delete(pinKey);
@@ -1418,7 +1558,7 @@ export async function handleSaimoStream(req: Request, res: Response, opts?: { mp
   const markSourceOk = (url: string, isMp4: boolean) => {
     if (isScrub) return;
     saimoFailedUrls.delete(url);
-    try { saimoHostBreaker.recordSuccess(new URL(url).hostname); } catch {}
+    try { saimoHostBreaker.recordSuccess(saimoBreakerKey(url)); } catch {}
     if (isMp4 && clientKey) {
       // Só grava o pin compartilhado quando muda ou está perto de vencer:
       // markSourceOk roda a cada Range e não pode virar escrita em disco
@@ -1450,11 +1590,17 @@ export async function handleSaimoStream(req: Request, res: Response, opts?: { mp
           sawDefinitiveFailure,
           sawTransientFailure,
           midRange: rangeStart !== null && rangeStart > 0,
+          dubCandidatesTotal,
+          dubDefinitiveFailures: dubDefinitiveDead.size,
         })) {
       break;
     }
     const selectionRemaining = selectionDeadlineAt - Date.now();
-    if (selectionRemaining <= 0) break;
+    if (selectionRemaining <= 0) {
+      // Deadline com dub não tentado não prova dub morto.
+      noteTransientFailure(streamUrl);
+      break;
+    }
     // Orçamento deste candidato com reserva pra outra família: sem isso,
     // 3 HLS pendurados (4s cada) comiam o deadline e o MP4 bom nem era
     // tentado. Budget 0 = só resta a reserva: pula pra outra família.
@@ -1467,19 +1613,36 @@ export async function handleSaimoStream(req: Request, res: Response, opts?: { mp
       remainingMs: selectionRemaining,
       hasOtherFamilyRemaining,
     });
-    if (candidateBudgetMs <= 0) continue;
+    if (candidateBudgetMs <= 0) {
+      noteTransientFailure(streamUrl);
+      continue;
+    }
     const candidateDeadlineAt = Date.now() + candidateBudgetMs;
 
+    // Malformada/IP privado literal: morte definitiva DESTA cópia —
+    // não bloqueia a descida pra legendado quando o resto do dub
+    // também morreu provado. Domínio que resolve privado/falha DNS
+    // é transitório (pode mudar) e segue bloqueando a descida.
+    if (saimoCandidatePermanentlyUnusable(streamUrl)) {
+      markSourceFailed(streamUrl, true);
+      continue;
+    }
     let parsedHost = "";
     try {
       parsedHost = new URL(streamUrl).hostname;
-      if (await isPrivateOrLocalHost(parsedHost)) continue;
+      if (await isPrivateOrLocalHost(parsedHost)) {
+        noteTransientFailure(streamUrl);
+        continue;
+      }
     } catch {
+      noteTransientFailure(streamUrl);
       continue;
     }
     // Host com breaker aberto é pulado se há alternativa (pin nunca).
+    // Pular dub por breaker é transitório: não desce pra legendado.
     if (streamUrl !== pinnedUrl && finalCandidates.length > 1 &&
-        saimoHostBreaker.isOpen(parsedHost)) {
+        saimoHostBreaker.isOpen(saimoBreakerKey(streamUrl))) {
+      noteTransientFailure(streamUrl);
       continue;
     }
 
@@ -1878,7 +2041,7 @@ export async function handleSaimoStream(req: Request, res: Response, opts?: { mp
       clientAborted.signal.removeEventListener("abort", onAbort);
       if (clientAborted.signal.aborted) return;
       markSourceFailed(streamUrl);
-      console.warn(`[saimo-stream] Falha ao conectar em ${streamUrl}:`, e?.message || e);
+      console.warn(`[saimo-stream] Falha ao conectar em ${redactUrlForLog(streamUrl)}:`, redactUrlsInText(e?.message || e));
     }
   }
 
@@ -1886,7 +2049,7 @@ export async function handleSaimoStream(req: Request, res: Response, opts?: { mp
     // Deadline/transitório não é "não existe": 502 (retry/fallback),
     // 404 definitivo só quando toda fonte respondeu 404/410.
     const deadlineHit = Date.now() >= selectionDeadlineAt;
-    if (deadlineHit || sawTransientFailure || !sawDefinitiveFailure) {
+    if (deadlineHit || sawTransientFailure || sawLegTransientFailure || !sawDefinitiveFailure) {
       res.status(502).send("Saimo sources temporarily unavailable");
     } else {
       res.status(404).send("Stream not found in Saimo servers");

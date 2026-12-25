@@ -1713,6 +1713,9 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   // indisponível — seek travado não é prova de servidor morto.
   const performSeekRecovery = useCallback((state: OptimisticSeekState) => {
     if (watchPartyGuestRef.current) return; // transporte do anfitriao
+    // Pausa (confirmada ou pendente) vence a recuperação: re-SEEK+PLAY
+    // por cima da pausa do usuário era o watchdog desfazendo o pause.
+    if (isPausedRef.current || pendingPauseRef.current) return;
     const now = Date.now();
     seekOriginTimeRef.current = state.originSec;
     lastSeekTargetRef.current = state.targetSec;
@@ -1749,7 +1752,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
         stop();
         return;
       }
-      if (isPausedRef.current) {
+      if (isPausedRef.current || pendingPauseRef.current) {
         cancelOptimisticSeek();
         stop();
         return;
@@ -2623,6 +2626,13 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     const tick = () => {
       if (resumeCover || seekCover || watchPartyGuestRef.current ||
           activeServerKeyRef.current === "srv_download") return;
+      // Seek otimista em voo (ainda sem cobertura visível) tem watchdog
+      // próprio: o relógio do stale congela em vez de probe/nudge/
+      // fallback competirem com o pouso do seek.
+      if (optimisticSeekRef.current) {
+        syncStaleRecoveryRef.current = { startedAt: Date.now(), actionsTaken: 0 };
+        return;
+      }
       const recovery = syncStaleRecoveryRef.current;
       // Reset por volta de aba oculta zera o relógio com stale ainda
       // ligado: rearma a contagem em vez de cair direto no fallback.
@@ -2711,7 +2721,11 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
       // frente caía direto no nudge/fallback — troca de servidor
       // indevida sobre fonte que nem teve chance de retomar).
       const documentHidden = typeof document !== "undefined" && document.visibilityState === "hidden";
-      if (documentHidden || (typeof navigator !== "undefined" && navigator.onLine === false)) {
+      if (documentHidden || (typeof navigator !== "undefined" && navigator.onLine === false) ||
+          optimisticSeekRef.current) {
+        // Seek em voo congela o relógio igual offline/oculto: posição
+        // congelada durante o pouso não é stall punível (nudge/fallback
+        // no meio do seek trocava de servidor à toa).
         stall.startedAt += tickDeltaMs;
         return;
       }

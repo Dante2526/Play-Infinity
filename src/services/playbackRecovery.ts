@@ -254,6 +254,12 @@ export const CLIENT_LOOKUP_DEADLINE_MS = {
   subtitles: SUBTITLE_SERVER_DEADLINE_MS + 6_000,
   /** /api/encontrei-lookup: fileId aguardado na troca p/ MixDrop. */
   catalogue: 8_000,
+  /** Refresh do seletor: candidates (mesmo teto da abertura). */
+  selectorCandidates: 5_000,
+  /** Refresh do seletor: probe de health (orçamento do servidor até
+   *  14s p/ Vidara/Lulu + margem) — sem deadline o fetch pendurado
+   *  bloqueava os probes e o throttle de 30s impedia nova tentativa. */
+  selectorHealth: 16_000,
 } as const;
 
 /**

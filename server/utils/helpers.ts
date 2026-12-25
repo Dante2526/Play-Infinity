@@ -12,6 +12,24 @@ import { ALLOWED_STREAMING_DOMAINS, ALLOWED_LIVE_STREAMING_DOMAINS } from "../..
 // src/data/streamingAllowlist.ts (fonte única, ADR-0002) e são reexportadas
 // abaixo para compatibilidade com os importadores históricos de helpers.
 
+/** URL p/ log sem segredo: só host + extensão do arquivo. Query e
+ *  path carregam token assinado (CDN/Saimo/Watch) e nunca vão pro log. */
+export function redactUrlForLog(raw: unknown): string {
+  try {
+    const u = new URL(String(raw || ""));
+    const ext = u.pathname.match(/\.[a-z0-9]{2,5}$/i)?.[0] || "";
+    return `${u.hostname}${ext ? `/…${ext}` : ""}`;
+  } catch {
+    return "(url inválida)";
+  }
+}
+
+/** Redige qualquer URL http(s) dentro de texto livre (mensagem de erro
+ *  de fetch costuma embutir a URL assinada inteira). */
+export function redactUrlsInText(raw: unknown): string {
+  return String(raw ?? "").replace(/https?:\/\/[^\s"'<>]+/gi, (m) => redactUrlForLog(m));
+}
+
 function sanitizeString(val: any, maxLength = 100): string {
   if (typeof val !== "string") return "";
   return val
@@ -295,6 +313,11 @@ async function isPrivateOrLocalHost(hostname: string): Promise<boolean> {
   // 1. Verificações rápidas textuais de loopback e intranet
   const bareHost = host.replace(/\.+$/, "");
   if (bareHost === "localhost" || bareHost.endsWith(".localhost") || bareHost === "127.0.0.1" || bareHost === "::1" || bareHost === "0.0.0.0") return true;
+  // IP literal válido classifica ANTES da regra "sem ponto": IPv6
+  // público (incl. ::ffff:8.8.8.8 normalizado p/ ::ffff:808:808) não
+  // tem ponto e era barrado como intranet; privado segue barrado
+  // pela classificação de faixas.
+  if (net.isIP(bareHost)) return isPrivateOrLocalIpAddress(bareHost);
   if (!bareHost.includes(".")) return true; // Nomes curtos de intranet sem TLD
   if (/\.(local|internal|lan|corp|home|onion|test|example|invalid)$/i.test(bareHost)) return true;
   if (/^169\.254\./.test(bareHost) || bareHost.includes("metadata.google") || bareHost.includes("metadata.aws") || bareHost.includes("metadata.azure")) return true;
@@ -349,6 +372,11 @@ function isPrivateOrLocalIp(hostname: string): boolean {
 
   const bareHost = host.replace(/\.+$/, "");
   if (bareHost === "localhost" || bareHost.endsWith(".localhost") || bareHost === "127.0.0.1" || bareHost === "::1" || bareHost === "0.0.0.0") return true;
+  // IP literal válido classifica ANTES da regra "sem ponto": IPv6
+  // público (incl. ::ffff:8.8.8.8 normalizado p/ ::ffff:808:808) não
+  // tem ponto e era barrado como intranet; privado segue barrado
+  // pela classificação de faixas.
+  if (net.isIP(bareHost)) return isPrivateOrLocalIpAddress(bareHost);
   if (!bareHost.includes(".")) return true;
   if (/\.(local|internal|lan|corp|home|onion|test|example|invalid)$/i.test(bareHost)) return true;
   if (/^169\.254\./.test(bareHost) || bareHost.includes("metadata.google") || bareHost.includes("metadata.aws") || bareHost.includes("metadata.azure")) return true;

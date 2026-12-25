@@ -38,6 +38,8 @@ const ENC_NEG_TTL_MS = 60 * 1000; // estreia: negativo curto
 export const _tmdbToVizerMovieIdMap = new Map<number, number>();
 let _vizerMovieIdsLoaded = false;
 let _vizerMovieIdsMtime = 0;
+let _vizerMovieIdsSize = -1;
+let _vizerMovieIdsPath = "";
 
 /** Carrega o arquivo de mapeamento TMDB → vizer_movie_id (uma vez, em memória) */
 export function loadVizerMovieIds() {
@@ -50,7 +52,11 @@ export function loadVizerMovieIds() {
       try {
         const stat = fs.statSync(p);
         const mtime = stat.mtimeMs;
-        if (_vizerMovieIdsLoaded && mtime <= _vizerMovieIdsMtime) return;
+        // mtime+size+path: troca com mesmo mtime (rewrite no mesmo ms
+        // ou restore preservando mtime) e tamanho diferente é versão
+        // nova; mtime menor também (≠, não ≤).
+        if (_vizerMovieIdsLoaded && p === _vizerMovieIdsPath &&
+            mtime === _vizerMovieIdsMtime && stat.size === _vizerMovieIdsSize) return;
         const raw = fs.readFileSync(p, "utf-8");
         const map: Record<string, number> = JSON.parse(raw);
         _tmdbToVizerMovieIdMap.clear();
@@ -63,6 +69,8 @@ export function loadVizerMovieIds() {
         }
         _vizerMovieIdsLoaded = true;
         _vizerMovieIdsMtime = mtime;
+        _vizerMovieIdsSize = stat.size;
+        _vizerMovieIdsPath = p;
         console.log(`[vizer-movie-ids] ${_tmdbToVizerMovieIdMap.size} mapeamentos TMDB→vizer_movie_id carregados`);
         return;
       } catch (err) {
@@ -258,6 +266,7 @@ const _vizerEpisodesListCache = new Map<string, { data: any; expiresAt: number }
 const VIZER_EPISODES_LIST_TTL_MS = 5 * 60 * 1000;
 const VIZER_FRESH_MAP_FILE = path.join(process.cwd(), "data", "vizer-fresh-map.json");
 let _vizerFreshMapMtimeMs = 0;
+let _vizerFreshMapSize = -1;
 const _vizerIsTestEnv = process.env.NODE_ENV === "test" || process.argv.some(a => a.includes("test"));
 
 export function syncSharedVizerFreshMap(): void {
@@ -265,9 +274,14 @@ export function syncSharedVizerFreshMap(): void {
   try {
     if (!fs.existsSync(VIZER_FRESH_MAP_FILE)) return;
     const stat = fs.statSync(VIZER_FRESH_MAP_FILE);
-    if (stat.mtimeMs <= _vizerFreshMapMtimeMs) return;
-    _vizerFreshMapMtimeMs = stat.mtimeMs;
+    // mtime+size: mesmo mtime com tamanho diferente (rewrite no
+    // mesmo ms/restore) é versão nova; mtime menor também (≠).
+    if (stat.mtimeMs === _vizerFreshMapMtimeMs && stat.size === _vizerFreshMapSize) return;
     const raw = JSON.parse(fs.readFileSync(VIZER_FRESH_MAP_FILE, "utf8"));
+    // mtime+size só assentam depois do parse: arquivo parcial não
+    // marca a versão como vista pra nunca mais ser relida.
+    _vizerFreshMapMtimeMs = stat.mtimeMs;
+    _vizerFreshMapSize = stat.size;
     if (raw?.series && typeof raw.series === "object") {
       for (const [k, v] of Object.entries(raw.series)) {
         const tmdb = Number(k), sid = Number(v);
@@ -306,7 +320,9 @@ function persistSharedVizerFreshMap(kind: "series" | "movies", tmdb: number, tar
     const tmp = `${VIZER_FRESH_MAP_FILE}.${process.pid}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(data));
     fs.renameSync(tmp, VIZER_FRESH_MAP_FILE);
-    _vizerFreshMapMtimeMs = fs.statSync(VIZER_FRESH_MAP_FILE).mtimeMs;
+    const persistedStat = fs.statSync(VIZER_FRESH_MAP_FILE);
+    _vizerFreshMapMtimeMs = persistedStat.mtimeMs;
+    _vizerFreshMapSize = persistedStat.size;
   } catch { /* ignora erro de IO */ }
 }
 

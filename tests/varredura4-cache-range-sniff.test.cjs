@@ -44,7 +44,9 @@ test('todos os proxies HLS de mídia usam o helper (nenhum public cru)', () => {
 test('live sniff: erro cancela reader, aborta e 502 no-store; catch global limpa cache/framing', () => {
   const src = read('server/routes/liveStreamProxy.ts');
   assert.match(src, /await reader\.cancel\(\)/);
-  assert.equal((src.match(/res\.setHeader\("Cache-Control", "no-store"\);\s*\n\s*return res\.status\(502\)/g) || []).length, 2);
+  // Erros do sniff e demais saem pelo helper no-store (v1.5.125).
+  assert.ok((src.match(/return sendLiveProxyError\(res, 502,/g) || []).length >= 2);
+  assert.match(src, /res\.setHeader\("Cache-Control", "no-store"\);/);
   assert.match(src, /res\.removeHeader\("Content-Length"\)/);
   assert.match(src, /res\.removeHeader\("Content-Range"\)/);
   assert.doesNotMatch(src, /\} catch \(_\) \{\}\n        \} else \{/);

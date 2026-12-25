@@ -92,16 +92,19 @@ router.get('/api/playback-candidates',async(req,res)=>{
     }
     if(!entry&&discovery.size<500&&activeDiscovery<4){
       activeDiscovery++;
-      const created:{expires:number,promise:Promise<any[]>,inflight:boolean,sources?:any[]}={expires:Date.now()+30000,inflight:true,promise:Promise.resolve([])};
+      const created:{expires:number,promise:Promise<any[]>,inflight:boolean,sources?:any[],busy?:boolean}={expires:Date.now()+30000,inflight:true,promise:Promise.resolve([])};
       created.promise=getByseSources(id,type==='tv'?s:undefined,type==='tv'?e:undefined,name,forceRefresh)
-        .catch(()=>[]).then(sources=>{created.sources=sources;return sources;})
+        .catch((err:any)=>{if(err?.busy===true||err?.code==='DISCOVERY_BUSY')created.busy=true;return[];}).then(sources=>{created.sources=sources;return sources;})
         // Positivo vale 10min. Vazio vale só 60s e NUNCA é ausência
         // definitiva: getByseSources só devolve fontes BYSE — vazio pode
         // ser timeout, título novo fora do índice/fresh listing ou
         // MixDrop/StreamTape presentes sem BYSE. listed=false do trio
         // escondia o MixDrop de estreia (Harry Potter S1E1, 2026-12-25)
         // até uma checagem direta destrancar via presence.
-        .finally(()=>{activeDiscovery--;created.inflight=false;created.expires=Date.now()+(created.sources?.length?600000:60000);
+        .finally(()=>{activeDiscovery--;created.inflight=false;
+          // Busy não assenta: expira já p/ próxima abertura re-descobrir
+          // (vazio assentado por 60s era ausência disfarçada sob carga).
+          created.expires=created.busy?0:Date.now()+(created.sources?.length?600000:60000);
           // Só positiva assentada compartilha; negativa (inconclusiva sem
           // prova definitiva) não grava nem apaga positiva de outro worker.
           if(created.sources?.length)recordDiscoveryPositive(key,created.sources,created.expires);});

@@ -84,6 +84,8 @@ before(async () => {
           export const validateSafeUrlAsync = async () => ({ valid: false });
           export const signProxyUrl = () => 'sig';
           export const verifyProxySignature = () => false;
+        export const redactUrlForLog = () => '(redigido)';
+        export const redactUrlsInText = (t) => String(t ?? '');
           export const isSuperflixDetected = () => false;
         ` }));
         build.onLoad({ filter: /.*/, namespace: 'fixture-auth' }, () => ({ contents: `

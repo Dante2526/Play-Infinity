@@ -104,7 +104,7 @@ export function createSharedFileCache<T>(options: SharedFileCacheOptions<T>): Sh
     const t = now();
     for (const [key, entry] of entries) {
       if (entry.del !== undefined) {
-        if (t - entry.del > tombstoneTtlMs) entries.delete(key);
+        if (t - entry.del >= tombstoneTtlMs) entries.delete(key);
       } else if (entry.exp <= t) {
         entries.delete(key);
       }
@@ -126,7 +126,7 @@ export function createSharedFileCache<T>(options: SharedFileCacheOptions<T>): Sh
       // Entrada corrompida/adulterada no disco nunca vira evidência.
       if (!Number.isFinite(incoming.at) || !Number.isFinite(incoming.exp)) continue;
       if (incoming.del !== undefined) {
-        if (!Number.isFinite(incoming.del) || t - incoming.del > tombstoneTtlMs) continue;
+        if (!Number.isFinite(incoming.del) || t - incoming.del >= tombstoneTtlMs) continue;
       } else {
         if (incoming.exp <= t) continue;
         if (options.validate && !options.validate(incoming.v)) continue;
@@ -136,6 +136,9 @@ export function createSharedFileCache<T>(options: SharedFileCacheOptions<T>): Sh
       // Empate de ms: tombstone vence (delete no mesmo ms do set propaga).
       if (!existing || incoming.at > existing.at || (incoming.at === existing.at && incoming.del !== undefined)) entries.set(key, incoming);
     }
+    // Import não fura o teto: arquivo grande/adulterado não deixa a
+    // memória acima de maxEntries até o próximo persist.
+    prune();
   }
 
   function sync(force = false): void {
@@ -145,10 +148,17 @@ export function createSharedFileCache<T>(options: SharedFileCacheOptions<T>): Sh
     lastSyncAt = t;
     try {
       const stat = fs.statSync(file);
-      if (!force && stat.mtimeMs <= lastMtimeMs && stat.size === lastSize) return;
+      // !== (não <=): arquivo substituído com mtime MENOR (restore,
+      // skew de relógio entre workers) e mesmo tamanho é versão nova —
+      // <= pulava pra sempre e o worker nunca via a escrita alheia.
+      if (!force && stat.mtimeMs === lastMtimeMs && stat.size === lastSize) return;
+      // mtime/size só assentam DEPOIS do parse: arquivo parcial em
+      // escrita concorrente marcava a versão como vista e ela nunca
+      // era relida (sync seguinte pulava pelo mtime igual).
+      const parsed = JSON.parse(fs.readFileSync(file, "utf8"));
+      merge(parsed);
       lastMtimeMs = stat.mtimeMs;
       lastSize = stat.size;
-      merge(JSON.parse(fs.readFileSync(file, "utf8")));
     } catch {
       /* arquivo ausente ou leitura concorrente: mantém memória */
     }
@@ -204,7 +214,7 @@ export function createSharedFileCache<T>(options: SharedFileCacheOptions<T>): Sh
       const existed = existing !== undefined && existing.del === undefined;
       // Dedup de escrita: tombstone fresco já propagado não regrava o
       // arquivo a cada probe indisponível repetido.
-      if (existing?.del !== undefined && now() - existing.del <= tombstoneTtlMs) return false;
+      if (existing?.del !== undefined && now() - existing.del < tombstoneTtlMs) return false;
       const t = now();
       entries.set(key, { at: t, exp: t, del: t });
       persist();
