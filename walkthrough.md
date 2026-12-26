@@ -1,3 +1,8 @@
+## 26/12/2026 — Blindagem automática anti-lentidão na VPS Oracle + `max_memory_restart: 380M` (`v1.5.140`)
+- **VPS Oracle (aplicado ao vivo):** `fwupd.service` e `fwupd-refresh.timer` mascarados (`masked`), `systemd-journald` limitado a `SystemMaxUse=100M` / `14day` (`/var/log/journal` reduzido `345M → 73M`) e rotação automática de logs do PM2 configurada em `/etc/logrotate.d/play-infinity-pm2` (`daily`, `maxsize 20M`, `rotate 4`, `copytruncate`, custo 0 MB de RAM). RAM disponível em `302 MB`, swap em `277 MB`.
+- **Repositório (`ecosystem.config.cjs`):** `max_memory_restart` ajustado de `"1G"` para `"380M"` (2 workers em VPS de `956 MB`, uso normal ~`172 MB`/worker — recicla o worker com vazamento em zero-downtime antes de gerar swap thrashing).
+- **Verificação:** `tests/deploy.test.cjs`, `tests/perf-hunt-2026-12-15.test.cjs`, `tests/node-upgrade.test.cjs`, `tests/auditoria-seguranca-criticos.test.cjs` + `npx tsc --noEmit`.
+
 ## 26/12/2026 — Header desktop `max-w-7xl`, foco do Controle Remoto em Continue Assistindo e remoção do robô Ampere (`v1.5.139`)
 - **Header desktop (`src/App.tsx`):** pílula ampliada para `w-[96%] max-w-7xl gap-2 xl:gap-4 px-3.5 xl:px-5 2xl:px-6`, abas com `px-2 xl:px-3 2xl:px-4 text-xs xl:text-sm` e ações à direita com `gap-1.5 xl:gap-2 2xl:gap-2.5` (avatar não vaza mais na direita, logo com folga, faíscas do `NavFireBurst` intactas).
 - **Foco do Controle Remoto em Continue Assistindo (`src/components/ContinueWatchingRow.tsx`):** removido `tabIndex={0}` indevido do container `<div ref={rowRef}>` do carrossel — agora o controle remoto/Smart TV foca cada card individual (`data-tv-focusable="true" data-cw-card="true"`) em vez de contornar a fileira inteira.
