@@ -9,7 +9,7 @@ beforeEach(async()=>{
  const m=new Module(path.join(root,'tests/virtual-byse.cjs'),module);m.filename=path.join(root,'tests/virtual-byse.cjs');m.paths=module.paths;m._compile(out.outputFiles[0].text,m.filename);api=m.exports;
 });
 afterEach(()=>{global.fetch=nativeFetch});
-function chain({tamper=false,foreign=false,alternatives=false}={}){
+function chain({tamper=false,foreign=false,alternatives=false,sourceUrl=null}={}){
  const calls=[];calls.reqs=[];let nonce='simulation-nonce';
  global.fetch=async(raw,opts)=>{
   const url=new URL(raw);calls.push(url.pathname);calls.reqs.push({url:url.href,method:opts?.method||'GET',headers:opts?.headers||{}});
@@ -31,7 +31,7 @@ function chain({tamper=false,foreign=false,alternatives=false}={}){
   assert.equal(opts.headers['X-Captcha-Token'],'clearance');
   const parts=Array.from({length:32},()=>crypto.randomBytes(16));const key=Buffer.concat([parts[0],parts[29]]);const iv=crypto.randomBytes(12);
   const cipher=crypto.createCipheriv('aes-256-gcm',key,iv);
-  const ct=Buffer.concat([cipher.update(JSON.stringify({sources:alternatives?[{h:720,url:'https://r66nv9ed.com/master.m3u8'},{h:1080,url:'https://r66nv9ed.com/bad.m3u8'}]:[{url:foreign?'https://unrelated.invalid/master.m3u8':'https://r66nv9ed.com/master.m3u8'}]})),cipher.final()]);
+  const ct=Buffer.concat([cipher.update(JSON.stringify({sources:alternatives?[{h:720,url:'https://r66nv9ed.com/master.m3u8'},{h:1080,url:'https://r66nv9ed.com/bad.m3u8'}]:[{url:sourceUrl||(foreign?'https://unrelated.invalid/master.m3u8':'https://r66nv9ed.com/master.m3u8')}]})),cipher.final()]);
   const payload=Buffer.concat([ct,cipher.getAuthTag()]);if(tamper)payload[0]^=1;
   return Response.json({playback:{version:1,key_parts:parts.map(b=>b.toString('base64url')),iv:iv.toString('base64url'),payload:payload.toString('base64url')}});
  };return calls;
@@ -179,4 +179,28 @@ test('Accept sem application/json em toda a cadeia (regra real do anti-bot)',asy
   assert.equal(r.headers.Accept,'*/*',`${stage} Accept`);
   assert.doesNotMatch(String(r.headers.Accept),/application\/json/,`${stage} Accept json`);
  }
+});
+
+test('edge rotativo fora da allowlist resolve apos prova #EXTM3U e entra na dinamica',async()=>{
+ // Regressao 2026-12-26: playback apontava pra edge.<rotativo>.com e a
+ // allowlist fixa rejeitava a fonte no fim da cadeia inteira.
+ chain({sourceUrl:'https://edge.vjvfkrvw.com/master.m3u8'});
+ const result=await api.resolveByseStream('edgeVideo');
+ assert.equal(result.m3u8,'https://edge.vjvfkrvw.com/master.m3u8');
+ assert.equal(api.allowedByseMediaUrl('https://edge.vjvfkrvw.com/seg.ts'),true);
+ assert.equal(api.allowedByseMediaUrl('https://cdn.edge.vjvfkrvw.com/seg.ts'),true);
+ // Vizinho nao provado continua fora; formas inseguras nem sondam.
+ assert.equal(api.allowedByseMediaUrl('https://edge.outro-rotativo.com/seg.ts'),false);
+ for(const bad of ['http://edge.vjvfkrvw.com/m.m3u8','https://127.0.0.1/m.m3u8','https://edge.local/m.m3u8','https://user:pass@edge.vjvfkrvw.com/m.m3u8','https://edge.vjvfkrvw.com:8443/m.m3u8','https://play-infinity.stream/m.m3u8'])
+  assert.equal(api.isSafeByseMediaCandidate(bad),false,`forma insegura: ${bad}`);
+});
+
+test('falha sem fonte nao pausa o host embed no breaker',async()=>{
+ // Foreign (allowlist) + edge 503: erro sem fonte nao e falha do host;
+ // resolucao boa logo em seguida tem que fechar, sem pausa de 15min.
+ chain({sourceUrl:'https://edge.q2f77zys.com/bad.m3u8'});
+ await assert.rejects(api.resolveByseStream('noSourceVideo'),/Nenhuma fonte HLS/);
+ chain();
+ const result=await api.resolveByseStream('noSourceVideo');
+ assert.equal(result.m3u8,'https://r66nv9ed.com/master.m3u8');
 });

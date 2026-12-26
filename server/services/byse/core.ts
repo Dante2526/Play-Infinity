@@ -1206,7 +1206,11 @@ function syncFromSharedByseCache(force = false): void {
       }
       for (const [k, v] of Object.entries(raw as Record<string, ByseResolved>)) {
         if (k.startsWith("__del__:")) continue;
-        if (v && typeof v.m3u8 === "string" && typeof v.expiresAt === "number" && v.expiresAt > now && allowedByseMediaUrl(v.m3u8)) {
+        if (v && typeof v.m3u8 === "string" && typeof v.expiresAt === "number" && v.expiresAt > now
+          && (allowedByseMediaUrl(v.m3u8) || isSafeByseMediaCandidate(v.m3u8))) {
+          // Token gravado pelo outro worker ja provou o edge la: lembra
+          // o host sem descartar o token quente nem refazer PoW.
+          try { rememberProvenByseMediaHost(new URL(v.m3u8).hostname); } catch {}
           const tombstoneAt = byseTombstones.get(k) || 0;
           if (tombstoneAt && (v.resolvedAt || 0) <= tombstoneAt) continue;
           const existing = byseResolveCache.get(k);
@@ -1569,14 +1573,14 @@ async function resolveByseStreamUncached(fileId: string): Promise<ByseResolved> 
       let transient = false;
       for (const source of sources) {
         let candidate = String(source?.url || '');
-        if (!allowedByseMediaUrl(candidate)) {
+        if (!allowedByseMediaUrl(candidate) && !isSafeByseMediaCandidate(candidate)) {
           try { rejectedHosts.push(new URL(candidate).hostname); } catch {}
           continue;
         }
         try {
           const signal = AbortSignal.timeout(byseStageTimeoutMs(ctx, 5000));
           for (let hop = 0; hop < 4; hop++) {
-            if (!allowedByseMediaUrl(candidate)) throw new Error('host');
+            if (!allowedByseMediaUrl(candidate) && !isSafeByseMediaCandidate(candidate)) throw new Error('host');
             const response = await fetch(candidate, { signal, redirect: 'manual', headers: { 'User-Agent': BYSE_USER_AGENT } });
             if ([301,302,303,307,308].includes(response.status)) {
               const location = response.headers.get('location');
@@ -1602,7 +1606,12 @@ async function resolveByseStreamUncached(fileId: string): Promise<ByseResolved> 
                 if (text.includes('#EXTM3U')) break;
               }
             } finally { await reader.cancel().catch(()=>{}); }
-            if (text.trimStart().startsWith('#EXTM3U')) return { m3u8: candidate, transient };
+            if (text.trimStart().startsWith('#EXTM3U')) {
+              // Provado servindo manifesto: edge rotativo entra na
+              // allowlist dinamica (proxy/rewrite/segmentos juntos).
+              try { rememberProvenByseMediaHost(new URL(candidate).hostname); } catch {}
+              return { m3u8: candidate, transient };
+            }
             break;
           }
         } catch (err) {
@@ -1630,7 +1639,10 @@ async function resolveByseStreamUncached(fileId: string): Promise<ByseResolved> 
         validation.transient
           ? 'Nenhuma fonte HLS BYSE disponível (503)'
           : 'Nenhuma fonte HLS BYSE disponível',
-      ) as Error & { transient?: boolean; status?: number };
+      ) as Error & { transient?: boolean; status?: number; noSource?: boolean };
+      // Sem fonte (allowlist/CDN/arquivo) nao e falha do host embed:
+      // nao pausa o host bom no breaker.
+      unavailable.noSource = true;
       if (validation.transient) { unavailable.transient = true; unavailable.status = 503; }
       throw unavailable;
     }
@@ -1638,9 +1650,12 @@ async function resolveByseStreamUncached(fileId: string): Promise<ByseResolved> 
     recordByseHostSuccess(N1);
     return { fileId, m3u8: String(m3u8), resolvedAt: Date.now(), expiresAt: Date.now() + BYSE_CACHE_TTL };
   } catch (err) {
-    // Só a falha final conta pro circuit breaker do host: um 429/5xx que o
-    // retry recuperou não pode bloquear o host por 15min.
-    recordByseHostFailure(N1);
+    // Só a falha final DE HOST conta pro circuit breaker: um 429/5xx que o
+    // retry recuperou não pode bloquear o host por 15min, e erro sem
+    // fonte (allowlist/CDN/arquivo) ou PoW local nao e falha do host.
+    const noSource = !!(err as { noSource?: boolean } | null)?.noSource;
+    const powLocal = /pow|proof.of.work/i.test(err instanceof Error ? err.message : String(err || ""));
+    if (!noSource && !powLocal) recordByseHostFailure(N1);
     throw err;
   }
 }
@@ -1940,6 +1955,48 @@ export function isAllowedByseEmbedUrl(url: URL): boolean {
   return true;
 }
 
+// Edge de CDN rotativo (2026-12-26): o playback descriptografado passou a
+// apontar pra edge.<dominio-rotativo>.com, um por titulo, fora da allowlist
+// fixa — a cadeia inteira passava e a fonte era rejeitada no fim. Fonte
+// vinda do payload apos attest+captcha com forma segura pode ser SONDADA;
+// so entra na allowlist dinamica depois de servir #EXTM3U de verdade.
+const provenByseMediaHosts = new Map<string, number>();
+const BYSE_PROVEN_MEDIA_HOST_TTL_MS = 3 * 60 * 60 * 1000;
+const BYSE_PROVEN_MEDIA_HOST_CAP = 64;
+
+function rememberProvenByseMediaHost(hostname: string): void {
+  const h = String(hostname || "").toLowerCase();
+  if (!h) return;
+  if (provenByseMediaHosts.has(h)) provenByseMediaHosts.delete(h);
+  while (provenByseMediaHosts.size >= BYSE_PROVEN_MEDIA_HOST_CAP) {
+    provenByseMediaHosts.delete(provenByseMediaHosts.keys().next().value!);
+  }
+  provenByseMediaHosts.set(h, Date.now() + BYSE_PROVEN_MEDIA_HOST_TTL_MS);
+}
+
+function isProvenByseMediaHost(hostname: string): boolean {
+  const now = Date.now();
+  for (const [host, expiresAt] of provenByseMediaHosts) {
+    if (expiresAt <= now) { provenByseMediaHosts.delete(host); continue; }
+    if (hostname === host || hostname.endsWith("." + host)) return true;
+  }
+  return false;
+}
+
+/** Forma segura pra sondar fonte do payload: https publico, sem
+ *  credencial/porta/IP/sufixo privado, TLD alfabetico. Nao prova nada
+ *  sozinha — a prova e servir #EXTM3U. */
+export function isSafeByseMediaCandidate(value: string): boolean {
+  try {
+    const url = new URL(value);
+    if (url.protocol !== "https:" || url.username || url.password || (url.port && url.port !== "443")) return false;
+    const h = url.hostname.toLowerCase();
+    if (!h || h.includes(":") || BYSE_IPV4_RE.test(h) || BYSE_FORBIDDEN_HOST_RE.test(h)) return false;
+    if (!BYSE_EMBED_HOST_RE.test(h)) return false;
+    return /\.[a-z]{2,}$/.test(h);
+  } catch { return false; }
+}
+
 export function allowedByseMediaUrl(value: string): boolean {
   try {
     const url = new URL(value);
@@ -1949,6 +2006,7 @@ export function allowedByseMediaUrl(value: string): boolean {
     for (const embedHost of discoveredByseEmbedHosts) {
       if (h === embedHost || h.endsWith("." + embedHost)) return true;
     }
+    if (isProvenByseMediaHost(h)) return true;
     return (
       /(^|\.)((r66nv9ed|owphbf24)\.com)$/.test(h) ||
       /(^|\.)sprintcdn\.[a-z0-9-]+$/.test(h) ||
