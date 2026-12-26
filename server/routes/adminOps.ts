@@ -1175,50 +1175,6 @@ adminOpsRouter.get("/vps-telemetry", async (_req: Request, res: Response) => {
 });
 
 /**
- * GET /api/admin/vps-bot-logs
- * Retorna os logs do robô de criação da VPS (ampere-creator) via SSH
- * (cache de 10s + single-flight dedupe)
- */
-const VPS_BOT_LOGS_CACHE_TTL_MS = 10_000;
-let _vpsBotLogsCache: { at: number; payload: { success: true; logs: string } } | null = null;
-let _vpsBotLogsInflight: Promise<{ success: true; logs: string }> | null = null;
-
-adminOpsRouter.get("/vps-bot-logs", async (_req: Request, res: Response) => {
-  const now = Date.now();
-  if (_vpsBotLogsCache && now - _vpsBotLogsCache.at < VPS_BOT_LOGS_CACHE_TTL_MS) {
-    return res.json(_vpsBotLogsCache.payload);
-  }
-  let inflight = _vpsBotLogsInflight;
-  if (!inflight) {
-    inflight = (async () => {
-      const command = "tail -n 30 /home/ubuntu/.pm2/logs/ampere-creator-out.log";
-      const result = await executeSystemOrSshCommand(command, 15000);
-      if (result.code !== 0 && !result.stdout) {
-        throw new Error(result.stderr || `Comando retornou código ${result.code}`);
-      }
-      const payload = {
-        success: true as const,
-        logs: result.stdout || "Log vazio ou não encontrado."
-      };
-      _vpsBotLogsCache = { at: Date.now(), payload };
-      return payload;
-    })().finally(() => {
-      if (_vpsBotLogsInflight === inflight) _vpsBotLogsInflight = null;
-    });
-    _vpsBotLogsInflight = inflight;
-  }
-  try {
-    const payload = await inflight;
-    return res.json(payload);
-  } catch (err: any) {
-    return res.status(500).json({
-      success: false,
-      error: err?.message || "Falha ao obter logs do robô na VPS"
-    });
-  }
-});
-
-/**
  * POST /api/admin/vps-action
  * Executa comandos seguros de manutenção e deploy na VPS Oracle
  */

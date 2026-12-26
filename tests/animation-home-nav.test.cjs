@@ -60,6 +60,11 @@ test('ContinueWatching: indicador de scroll sem transition atrasada e scroll com
   assert.match(cw, /scrollRafRef/);
   assert.match(cw, /requestAnimationFrame/);
   assert.match(cw, /cancelAnimationFrame\(scrollRafRef\.current\)/);
+  // Container do carrossel não pode ter tabIndex={0}, senão o controle remoto
+  // foca a fileira inteira em vez do card individual.
+  const cwContainer = cw.slice(cw.indexOf('ref={rowRef}'), cw.indexOf('{items.map'));
+  assert.doesNotMatch(cwContainer, /tabIndex=\{0\}/);
+  assert.match(cw, /tabIndex=\{0\}\s+role="button"\s+data-tv-focusable="true"\s+data-cw-card="true"/);
 });
 
 test('hero: crossfade com capa anterior, preload dos vizinhos e sem tela preta entre destaques', () => {

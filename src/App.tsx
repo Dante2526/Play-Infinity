@@ -2443,99 +2443,99 @@ export default function App() {
       <AppUpdateBanner />
       {/* HEADER DESKTOP */}
       {viewState.type !== 'admin' && viewState.type !== 'privacy' && !hqReaderOpen && (
-        <header className="hidden lg:flex fixed top-4 lg:top-6 left-1/2 -translate-x-1/2 w-[95%] max-w-6xl items-center justify-between px-3 lg:px-6 py-2.5 lg:py-3 bg-[#0a0a0a]/60 backdrop-blur-2xl border border-white/10 rounded-full z-50 shadow-[0_10px_40px_-10px_rgba(0,0,0,0.8)]">
+        <header className="hidden lg:flex fixed top-4 lg:top-6 left-1/2 -translate-x-1/2 w-[96%] max-w-7xl items-center justify-between gap-2 xl:gap-4 px-3.5 xl:px-5 2xl:px-6 py-2 lg:py-2.5 bg-[#0a0a0a]/60 backdrop-blur-2xl border border-white/10 rounded-full z-50 shadow-[0_10px_40px_-10px_rgba(0,0,0,0.8)]">
         <div 
           tabIndex={-1}
           data-no-tv-focus="true"
-          className="font-black text-lg lg:text-2xl tracking-tighter flex items-center shrink-0 ml-1 lg:ml-2 cursor-pointer select-none outline-none"
+          className="font-black text-lg lg:text-xl xl:text-2xl tracking-tighter flex items-center shrink-0 ml-1 cursor-pointer select-none outline-none"
           onClick={() => navigateTo({ type: 'home' })}
         >
           <span className="text-white">Play</span><span className="text-orange-500 ml-1">Infinity</span>
         </div>
 
-        <nav className="flex items-center gap-0.5 lg:gap-1 bg-black/40 p-1 lg:p-1.5 rounded-full border border-white/5">
+        <nav className="flex items-center gap-0.5 xl:gap-1 bg-black/40 p-1 rounded-full border border-white/5 shrink-0">
           <DesktopNavButton
             onClick={() => navigateTo({ type: 'home' })}
             isActive={viewState.type === 'home' || viewState.type === 'provider'}
-            className={`px-2.5 lg:px-3 xl:px-5 py-1.5 lg:py-2 rounded-full text-xs lg:text-sm font-medium transition-[background-color,color,box-shadow] motion-reduce:transition-none cursor-pointer ${viewState.type === 'home' || viewState.type === 'provider' ? 'bg-orange-600/20 text-orange-500 shadow-[inset_0_1px_rgba(255,255,255,0.1)]' : 'hover:bg-white/10 text-neutral-300 hover:text-white'}`}
+            className={`px-2 xl:px-3 2xl:px-4 py-1.5 xl:py-2 rounded-full text-xs xl:text-sm font-medium transition-[background-color,color,box-shadow] motion-reduce:transition-none cursor-pointer ${viewState.type === 'home' || viewState.type === 'provider' ? 'bg-orange-600/20 text-orange-500 shadow-[inset_0_1px_rgba(255,255,255,0.1)]' : 'hover:bg-white/10 text-neutral-300 hover:text-white'}`}
           >
             Início
           </DesktopNavButton>
           <DesktopNavButton
             onClick={() => navigateTo({ type: 'movies' })}
             isActive={viewState.type === 'movies'}
-            className={`px-2.5 lg:px-3 xl:px-5 py-1.5 lg:py-2 rounded-full text-xs lg:text-sm font-medium transition-[background-color,color,box-shadow] motion-reduce:transition-none cursor-pointer ${viewState.type === 'movies' ? 'bg-orange-600/20 text-orange-500 shadow-[inset_0_1px_rgba(255,255,255,0.1)]' : 'hover:bg-white/10 text-neutral-300 hover:text-white'}`}
+            className={`px-2 xl:px-3 2xl:px-4 py-1.5 xl:py-2 rounded-full text-xs xl:text-sm font-medium transition-[background-color,color,box-shadow] motion-reduce:transition-none cursor-pointer ${viewState.type === 'movies' ? 'bg-orange-600/20 text-orange-500 shadow-[inset_0_1px_rgba(255,255,255,0.1)]' : 'hover:bg-white/10 text-neutral-300 hover:text-white'}`}
           >
             Filmes
           </DesktopNavButton>
           <DesktopNavButton
             onClick={() => navigateTo({ type: 'series' })}
             isActive={viewState.type === 'series'}
-            className={`px-2.5 lg:px-3 xl:px-5 py-1.5 lg:py-2 rounded-full text-xs lg:text-sm font-medium transition-[background-color,color,box-shadow] motion-reduce:transition-none cursor-pointer ${viewState.type === 'series' ? 'bg-orange-600/20 text-orange-500 shadow-[inset_0_1px_rgba(255,255,255,0.1)]' : 'hover:bg-white/10 text-neutral-300 hover:text-white'}`}
+            className={`px-2 xl:px-3 2xl:px-4 py-1.5 xl:py-2 rounded-full text-xs xl:text-sm font-medium transition-[background-color,color,box-shadow] motion-reduce:transition-none cursor-pointer ${viewState.type === 'series' ? 'bg-orange-600/20 text-orange-500 shadow-[inset_0_1px_rgba(255,255,255,0.1)]' : 'hover:bg-white/10 text-neutral-300 hover:text-white'}`}
           >
             Séries
           </DesktopNavButton>
           <DesktopNavButton
             onClick={() => navigateTo({ type: 'live-tv' })}
             isActive={viewState.type === 'live-tv'}
-            contentClassName="gap-1.5 lg:gap-2"
-            className={`px-2.5 lg:px-3 xl:px-5 py-1.5 lg:py-2 rounded-full text-xs lg:text-sm font-medium transition-[background-color,color,box-shadow] motion-reduce:transition-none flex items-center cursor-pointer ${viewState.type === 'live-tv' ? 'bg-orange-600/20 text-orange-500 shadow-[inset_0_1px_rgba(255,255,255,0.1)]' : 'hover:bg-white/10 text-neutral-300 hover:text-white'}`}
+            contentClassName="gap-1.5"
+            className={`px-2 xl:px-3 2xl:px-4 py-1.5 xl:py-2 rounded-full text-xs xl:text-sm font-medium transition-[background-color,color,box-shadow] motion-reduce:transition-none flex items-center cursor-pointer ${viewState.type === 'live-tv' ? 'bg-orange-600/20 text-orange-500 shadow-[inset_0_1px_rgba(255,255,255,0.1)]' : 'hover:bg-white/10 text-neutral-300 hover:text-white'}`}
           >
-            <span className="w-1.5 h-1.5 lg:w-2 lg:h-2 rounded-full bg-red-500 animate-pulse"></span>
+            <span className="w-1.5 h-1.5 xl:w-2 xl:h-2 rounded-full bg-red-500 animate-pulse"></span>
             <span className="whitespace-nowrap">TV Ao Vivo</span>
           </DesktopNavButton>
           {activeProfile.kind !== 'kids' && (
           <DesktopNavButton
             onClick={() => navigateTo({ type: 'comics' })}
             isActive={viewState.type === 'comics'}
-            contentClassName="gap-1 lg:gap-1.5"
-            className={`px-2.5 lg:px-3 xl:px-5 py-1.5 lg:py-2 rounded-full text-xs lg:text-sm font-medium transition-[background-color,color,box-shadow] motion-reduce:transition-none flex items-center cursor-pointer ${viewState.type === 'comics' ? 'bg-purple-600/20 text-purple-300 border border-purple-500/30 shadow-[inset_0_1px_rgba(255,255,255,0.1)]' : 'hover:bg-white/10 text-neutral-300 hover:text-white'}`}
+            contentClassName="gap-1 xl:gap-1.5"
+            className={`px-2 xl:px-3 2xl:px-4 py-1.5 xl:py-2 rounded-full text-xs xl:text-sm font-medium transition-[background-color,color,box-shadow] motion-reduce:transition-none flex items-center cursor-pointer ${viewState.type === 'comics' ? 'bg-purple-600/20 text-purple-300 border border-purple-500/30 shadow-[inset_0_1px_rgba(255,255,255,0.1)]' : 'hover:bg-white/10 text-neutral-300 hover:text-white'}`}
           >
-            <BookOpen className="w-3 h-3 lg:w-3.5 lg:h-3.5 text-purple-300" />
+            <BookOpen className="w-3 h-3 xl:w-3.5 xl:h-3.5 text-purple-300" />
             <span className="whitespace-nowrap">Quadrinhos</span>
           </DesktopNavButton>
           )}
           <DesktopNavButton
             onClick={() => navigateTo({ type: 'downloads' })}
             isActive={viewState.type === 'downloads'}
-            contentClassName="gap-1 lg:gap-1.5"
-            className={`px-2.5 lg:px-3 xl:px-5 py-1.5 lg:py-2 rounded-full text-xs lg:text-sm font-medium transition-[background-color,color,box-shadow] motion-reduce:transition-none flex items-center cursor-pointer ${viewState.type === 'downloads' ? 'bg-blue-600/20 text-blue-400 border border-blue-500/30 shadow-[inset_0_1px_rgba(255,255,255,0.1)]' : 'hover:bg-white/10 text-neutral-300 hover:text-white'}`}
+            contentClassName="gap-1 xl:gap-1.5"
+            className={`px-2 xl:px-3 2xl:px-4 py-1.5 xl:py-2 rounded-full text-xs xl:text-sm font-medium transition-[background-color,color,box-shadow] motion-reduce:transition-none flex items-center cursor-pointer ${viewState.type === 'downloads' ? 'bg-blue-600/20 text-blue-400 border border-blue-500/30 shadow-[inset_0_1px_rgba(255,255,255,0.1)]' : 'hover:bg-white/10 text-neutral-300 hover:text-white'}`}
           >
-            <ArrowDownToLine className="w-3 h-3 lg:w-3.5 lg:h-3.5 text-blue-400" />
+            <ArrowDownToLine className="w-3 h-3 xl:w-3.5 xl:h-3.5 text-blue-400" />
             <span className="whitespace-nowrap">Downloads</span>
           </DesktopNavButton>
           <DesktopNavButton
             onClick={() => navigateTo({ type: 'calendar' })}
             isActive={viewState.type === 'calendar'}
-            contentClassName="gap-1 lg:gap-1.5"
-            className={`px-2.5 lg:px-3 xl:px-5 py-1.5 lg:py-2 rounded-full text-xs lg:text-sm font-medium transition-[background-color,color,box-shadow] motion-reduce:transition-none flex items-center cursor-pointer ${viewState.type === 'calendar' ? 'bg-orange-600/20 text-orange-500 shadow-[inset_0_1px_rgba(255,255,255,0.1)]' : 'hover:bg-white/10 text-neutral-300 hover:text-white'}`}
+            contentClassName="gap-1 xl:gap-1.5"
+            className={`px-2 xl:px-3 2xl:px-4 py-1.5 xl:py-2 rounded-full text-xs xl:text-sm font-medium transition-[background-color,color,box-shadow] motion-reduce:transition-none flex items-center cursor-pointer ${viewState.type === 'calendar' ? 'bg-orange-600/20 text-orange-500 shadow-[inset_0_1px_rgba(255,255,255,0.1)]' : 'hover:bg-white/10 text-neutral-300 hover:text-white'}`}
           >
-            <CalendarDays className="w-3 h-3 lg:w-3.5 lg:h-3.5" />
+            <CalendarDays className="w-3 h-3 xl:w-3.5 xl:h-3.5" />
             <span className="whitespace-nowrap">Calendário</span>
           </DesktopNavButton>
         </nav>
 
-        <div className="flex items-center gap-2 lg:gap-3 shrink-0 mr-1">
+        <div className="flex items-center gap-1.5 xl:gap-2 2xl:gap-2.5 shrink-0">
           <button 
             onClick={() => navigateTo({ type: 'search' })}
-            className={`transition-colors p-2 lg:p-2.5 rounded-full border cursor-pointer ${viewState.type === 'search' ? 'bg-orange-600/20 text-orange-500 border-orange-500/50' : 'text-neutral-300 hover:text-white bg-white/5 hover:bg-white/10 border-white/10'}`}
+            className={`transition-colors p-2 xl:p-2.5 rounded-full border cursor-pointer ${viewState.type === 'search' ? 'bg-orange-600/20 text-orange-500 border-orange-500/50' : 'text-neutral-300 hover:text-white bg-white/5 hover:bg-white/10 border-white/10'}`}
             title="Buscar"
           >
-            <Search className="w-3.5 h-3.5 lg:w-4 lg:h-4" />
+            <Search className="w-3.5 h-3.5 xl:w-4 xl:h-4" />
           </button>
 
           {/* BUSCA POR VOZ (home/header): fala o título → busca disparada */}
           {isVoiceSearchSupported && viewState.type !== 'search' && (
             <button
               onClick={toggleVoiceSearch}
-              className={`relative transition-colors p-2 lg:p-2.5 rounded-full border cursor-pointer ${isVoiceSearchListening ? 'bg-gradient-to-r from-red-600 to-orange-600 text-white border-red-500/60 shadow-[0_0_15px_rgba(239,68,68,0.7)]' : 'text-neutral-300 hover:text-orange-400 bg-white/5 hover:bg-orange-500/10 border-white/10'}`}
+              className={`relative transition-colors p-2 xl:p-2.5 rounded-full border cursor-pointer ${isVoiceSearchListening ? 'bg-gradient-to-r from-red-600 to-orange-600 text-white border-red-500/60 shadow-[0_0_15px_rgba(239,68,68,0.7)]' : 'text-neutral-300 hover:text-orange-400 bg-white/5 hover:bg-orange-500/10 border-white/10'}`}
               title={isVoiceSearchListening ? "Parar de ouvir" : "Buscar por voz"}
               aria-label={isVoiceSearchListening ? "Parar de ouvir" : "Buscar por voz"}
             >
               {isVoiceSearchListening && (
                 <span className="absolute inset-0 rounded-full bg-red-500/40 animate-ping pointer-events-none" />
               )}
-              <Mic className={`w-3.5 h-3.5 lg:w-4 lg:h-4 relative z-10 ${isVoiceSearchListening ? 'animate-pulse' : ''}`} />
+              <Mic className={`w-3.5 h-3.5 xl:w-4 xl:h-4 relative z-10 ${isVoiceSearchListening ? 'animate-pulse' : ''}`} />
             </button>
           )}
           {isVoiceSearchListening && (
@@ -2571,10 +2571,10 @@ export default function App() {
               markAllNotificationsAsRead(notifs.map(n => n.id));
               setUnreadNotificationsCount(0);
             }}
-            className="relative transition-colors p-2 lg:p-2.5 rounded-full border cursor-pointer text-neutral-300 hover:text-white bg-white/5 hover:bg-white/10 border-white/10 hover:border-orange-500/40"
+            className="relative transition-colors p-2 xl:p-2.5 rounded-full border cursor-pointer text-neutral-300 hover:text-white bg-white/5 hover:bg-white/10 border-white/10 hover:border-orange-500/40"
             title="Notificações de Episódios"
           >
-            <Bell key={unreadNotificationsCount} className={`w-3.5 h-3.5 lg:w-4 lg:h-4 ${unreadNotificationsCount > 0 ? 'pi-site-bell-swing' : ''}`} />
+            <Bell key={unreadNotificationsCount} className={`w-3.5 h-3.5 xl:w-4 xl:h-4 ${unreadNotificationsCount > 0 ? 'pi-site-bell-swing' : ''}`} />
             {unreadNotificationsCount > 0 && (
               <span key={`badge-${unreadNotificationsCount}`} className="pi-site-badge-pop absolute -top-1 -right-1 flex h-4 min-w-[16px] px-1 items-center justify-center rounded-full bg-orange-600 text-[10px] font-black text-white shadow-lg">
                 {unreadNotificationsCount > 9 ? '9+' : unreadNotificationsCount}
@@ -2585,18 +2585,18 @@ export default function App() {
           {/* TROCA RÁPIDA DE PERFIL (adulto/criança) */}
           <button
             onClick={() => setProfileSwitcherOpen(true)}
-            className="relative transition-colors p-2 lg:p-2.5 rounded-full border cursor-pointer text-neutral-300 hover:text-white bg-white/5 hover:bg-white/10 border-white/10 hover:border-orange-500/40"
+            className="relative transition-colors p-2 xl:p-2.5 rounded-full border cursor-pointer text-neutral-300 hover:text-white bg-white/5 hover:bg-white/10 border-white/10 hover:border-orange-500/40"
             title={`Perfil: ${activeProfile.name} — trocar`}
             aria-label={`Trocar de perfil (atual: ${activeProfile.name})`}
           >
-            <Users className="w-3.5 h-3.5 lg:w-4 lg:h-4" />
+            <Users className="w-3.5 h-3.5 xl:w-4 xl:h-4" />
           </button>
 
           <button
             tabIndex={0}
             role="button"
             onClick={handleToggleProfile}
-            className={`w-8 h-8 lg:w-10 lg:h-10 rounded-full bg-gradient-to-tr ${profileAvatarGradient(activeProfile.avatar)} border-[2px] flex items-center justify-center font-bold text-xs lg:text-sm cursor-pointer motion-safe:[@media(hover:hover)]:hover:scale-105 transition-[transform,border-color,box-shadow] motion-reduce:transition-none outline-none overflow-hidden ${viewState.type === 'profile' || viewState.type === 'favorites' ? 'border-orange-500 shadow-[0_0_20px_rgba(234,88,12,0.8)]' : 'border-[#0a0a0a] shadow-[0_0_15px_rgba(234,88,12,0.4)]'}`}
+            className={`w-8 h-8 xl:w-9 xl:h-9 2xl:w-10 2xl:h-10 rounded-full bg-gradient-to-tr ${profileAvatarGradient(activeProfile.avatar)} border-[2px] flex items-center justify-center font-bold text-xs xl:text-sm cursor-pointer motion-safe:[@media(hover:hover)]:hover:scale-105 transition-[transform,border-color,box-shadow] motion-reduce:transition-none outline-none overflow-hidden shrink-0 ${viewState.type === 'profile' || viewState.type === 'favorites' ? 'border-orange-500 shadow-[0_0_20px_rgba(234,88,12,0.8)]' : 'border-[#0a0a0a] shadow-[0_0_15px_rgba(234,88,12,0.4)]'}`}
             title={viewState.type === 'profile' || viewState.type === 'favorites' ? 'Fechar Perfil' : 'Meu Perfil'}
           >
             {activeProfile.id === DEFAULT_PROFILE_ID && currentUser?.photoURL ? (

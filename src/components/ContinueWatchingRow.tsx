@@ -789,7 +789,6 @@ function ContinueWatchingRowInner({
         className={`flex gap-4 md:gap-6 overflow-x-auto overflow-y-hidden scrollbar-hide select-none pt-2 pb-4 pl-5 pr-8 sm:pl-6 sm:pr-10 scroll-pl-5 scroll-pr-8 sm:scroll-pl-6 sm:scroll-pr-10 ${
           isDragging ? "cursor-grabbing" : "cursor-grab snap-x snap-proximity"
         }`}
-        tabIndex={0}
         role="region"
         aria-label={`${title} — role para ver mais títulos`}
       >

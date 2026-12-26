@@ -33,6 +33,10 @@ test('desktop: Quadrinhos no lugar do Calendário e Calendário no lugar dos Qua
   ], 'desktop');
   // Quadrinhos segue fora do Kids no desktop.
   assert.match(desktop, /activeProfile\.kind !== 'kids' && \(\s*<DesktopNavButton\s*onClick=\{\(\) => navigateTo\(\{ type: 'comics' \}\)\}/);
+  // 7 abas + 5 ações à direita cabem na pílula desktop sem vazar o avatar pra fora da borda.
+  assert.match(desktop, /max-w-7xl[\s\S]{0,120}gap-2 xl:gap-4/);
+  const desktopNav = desktop.slice(desktop.indexOf('<nav'), desktop.indexOf('</nav>'));
+  assert.doesNotMatch(desktopNav, /xl:px-5/, 'xl:px-5 nos 7 itens estourava o container em 1280px');
 });
 
 test('mobile topo: Agenda no lugar dos Quadrinhos, só fora do Kids (sem duplicar)', () => {

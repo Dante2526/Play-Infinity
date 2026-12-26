@@ -1,3 +1,9 @@
+## 26/12/2026 — Header desktop `max-w-7xl`, foco do Controle Remoto em Continue Assistindo e remoção do robô Ampere (`v1.5.139`)
+- **Header desktop (`src/App.tsx`):** pílula ampliada para `w-[96%] max-w-7xl gap-2 xl:gap-4 px-3.5 xl:px-5 2xl:px-6`, abas com `px-2 xl:px-3 2xl:px-4 text-xs xl:text-sm` e ações à direita com `gap-1.5 xl:gap-2 2xl:gap-2.5` (avatar não vaza mais na direita, logo com folga, faíscas do `NavFireBurst` intactas).
+- **Foco do Controle Remoto em Continue Assistindo (`src/components/ContinueWatchingRow.tsx`):** removido `tabIndex={0}` indevido do container `<div ref={rowRef}>` do carrossel — agora o controle remoto/Smart TV foca cada card individual (`data-tv-focusable="true" data-cw-card="true"`) em vez de contornar a fileira inteira.
+- **Robô Ampere desativado (VPS Oracle + Painel Admin):** parado e removido `ampere-creator` (`auto_create_ampere.py`) do PM2 na VPS Oracle com `pm2 save --force` (`0` processos `ampere` ativos, `video-proxy` e `play-infinity-app` intactos); removida a seção "Robô de Criação VPS (Ampere)" de `src/components/AdminDeployMonitor.tsx` e a rota `/api/admin/vps-bot-logs` de `server/routes/adminOps.ts`.
+- **Verificação:** suíte de testes (`nav-agenda-quadrinhos`, `desktop-nav-fire-pop`, `animation-home-nav`, `continue-watching-remove`, `continue-watching-details-menu`, `admin-animations`, `animation-modals-admin`, `deploy-runs-android-trava`, `frente-b-seguranca-2026-12-21`) + `npx tsc --noEmit` limpo.
+
 ## 26/12/2026 — Prewarm silencioso do BYSE (sem 502/404 vermelhos na Home) + timeout de 14s para `vizer.guru` (`v1.5.138`)
 - **Diagnóstico na VPS Oracle:**
   - `GITHUB_TOKEN` confirmado presente no `.env` (`lim=5000`); o loop antigo havia zerado os 5.000/h e a cota renova em ~8 min.
