@@ -114,10 +114,12 @@ export function useProviderFileIds({ isOpen, tmdbId, mediaType, season, episode,
           const stapeResult = res?.streamtape ?? null;
           const srcLabel = (res?.source || "catálogo local").toUpperCase();
 
-          if (result) {
-            console.log(
-              `%c[MixDrop Rastreio] 🔎 Origem: ${srcLabel} ${lookupMode === "tv" ? `(S${s}E${e})` : ""}`,
-              "background:#0284c7;color:#fff;font-weight:bold;padding:3px 8px;border-radius:4px;"
+          const foundProviders: string[] = [];
+          if (stapeResult) foundProviders.push("StreamTape");
+          if (result) foundProviders.push("MixDrop");
+          if (foundProviders.length > 0) {
+            console.debug(
+              `[Catálogo ${srcLabel}] Fontes indexadas (${foundProviders.join(" + ")}) ${lookupMode === "tv" ? `(S${s}E${e})` : ""}`.trim()
             );
           }
 
@@ -163,13 +165,8 @@ export function useProviderFileIds({ isOpen, tmdbId, mediaType, season, episode,
     if (key in mixdropFileIdsRef.current && (mixdropFileIdsRef.current[key] || isFreshNull(key))) return;
 
     const lookupMixdrop = async () => {
-      const result = await lookupMixdropFileId(season, episode);
+      await lookupMixdropFileId(season, episode);
       if (cancelled) return;
-      console.log(
-        result
-          ? `[MixDrop] fileId HD resolvido ${lookupMode === "tv" ? `(S${season}E${episode})` : ''}`.trim()
-          : `[MixDrop] Sem fileId ${lookupMode === "tv" ? `(S${season}E${episode})` : ''}`.trim()
-      );
     };
 
     lookupMixdrop();

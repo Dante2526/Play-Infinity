@@ -315,6 +315,13 @@ test('retomada provada é UMA total: 4 listados falhando não viram 2ª cascata'
  assert.equal(api.provenSourceRetryKey(cand,attempted,{},new Set(),hints,new Set(['srv_byse'])),'srv_saimo_mp4','exhausted definitivo não rouba a retomada');
  assert.equal(api.provenSourceRetryKey(cand,attempted,{srv_byse:{state:'unavailable'}},new Set(),hints),'srv_saimo_mp4','unavailable confirmado não retoma');
  assert.equal(api.provenSourceRetryKey(cand,attempted,{},new Set(),hints,new Set(cand)),undefined,'todos exhausted definitivos: erro final sem revisita');
+ // Retomada explícita de fonte provada (caso Harry Potter S1E2: 4 falharam e
+ // retomou srv_lulu com srv_byse ainda listado) ganha 20s em vez de cortar em 8s.
+ assert.equal(
+   api.startupNoMetadataLimit('srv_lulu', ['srv_lulu', 'srv_vidara', 'srv_byse'], new Set(['srv_vidara']), { srv_lulu: { state: 'available' }, srv_byse: { state: 'available' } }, { hints: { srv_lulu: { listed: true, warm: true }, srv_byse: { listed: true } }, provenRetry: true }),
+   20000,
+   'retomada provada ganha 20s mesmo com outro candidato listado/available na fila'
+ );
 });
 
 test('StreamTape/MixDrop frios: prazo cobre a seleção server-side de 18s',()=>{
@@ -686,7 +693,7 @@ test('explicitPreferred inconclusivo lidera a cauda inconclusiva, provado dublad
  assert.match(modal,/preferred:userPreferred&&preferred\?preferred:prevPlan\?\.preferred/);
  assert.match(modal,/nextStartupKey\(planCandidates[^;]*plan\.hints,plan\.preferred\)/);
  assert.match(modal,/shouldSkipInconclusiveTailToProvenRetry\(planCandidates,fallbackAttemptsRef\.current,health,earlyProvenKey,plan\.hints\)/,'causa comum ligada na cascata com plano');
- assert.match(modal,/startupNoMetadataLimit\(selectedServerKey, plan\?\.candidates \?\? \[\], fallbackAttemptsRef\.current, health, \{ coldByse, coldSelect, soleProven, hints: plan\?\.hints \}\)/,'soleProven ligado no prazo sem-metadados');
+ assert.match(modal,/startupNoMetadataLimit\(selectedServerKey, plan\?\.candidates \?\? \[\], fallbackAttemptsRef\.current, health, \{ coldByse, coldSelect, soleProven, provenRetry: isProvenRetry, hints: plan\?\.hints \}\)/,'soleProven e provenRetry ligados no prazo sem-metadados');
  assert.match(modal,/nextStartupKey\(rankPlaybackServers[\s\S]{0,200}?verifiedHints, planPreferred\)/);
 });
 

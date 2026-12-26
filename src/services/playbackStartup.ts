@@ -982,8 +982,15 @@ export function startupNoMetadataLimit(
   candidates: string[],
   attempted: ReadonlySet<string>,
   health: ServerHealthMap,
-  opts: { coldByse?: boolean; coldSelect?: boolean; soleProven?: boolean; hints?: Record<string, CatalogueHint> } = {},
+  opts: { coldByse?: boolean; coldSelect?: boolean; soleProven?: boolean; provenRetry?: boolean; hints?: Record<string, CatalogueHint> } = {},
 ) {
+  // Retomada explícita de fonte provada (após outras falharem na mesma
+  // abertura): nunca repete o corte rápido de 6s/8s por causa de outro
+  // candidato listado/available na fila — concede o teto cheio (18s/20s)
+  // para concluir o 1º segmento / chave AES / moov (caso Harry Potter S1E2).
+  if (opts.provenRetry && !(selectedKey === 'srv_byse' && opts.coldByse)) {
+    return selectedKey === 'srv_mixdrop' ? 18000 : 20000;
+  }
   const freshHealth = normalizePlaybackHealth(health);
   const verified = (k: string) => freshHealth[k]?.state === 'available';
   const alternativeVerified = candidates.some(

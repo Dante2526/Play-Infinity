@@ -3465,6 +3465,14 @@ export function VideoPlayerModal({
     }
   };
 
+  // Log claro no F12 do servidor realmente aberto (substitui o rastreio enganoso do MixDrop)
+  useEffect(() => {
+    if (!isOpen || !activeIframeUrl || !selectedServerKey) return;
+    const srv = servers.find(s => s.key === selectedServerKey);
+    console.info(`[VideoPlayerModal] ▶ Abrindo servidor: ${srv?.label || selectedServerKey} (${selectedServerKey})`);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen, selectedServerKey, activeIframeUrl, frameEpoch]);
+
   // Watchdog inteligente de segurança: se o player demorar sem iniciar,
   // comuta automaticamente e silenciosamente para o próximo player disponível sem travar a experiência.
   // Tolerância: startupMediaLimit() por provedor/alternativa (BYSE frio solo
@@ -3503,12 +3511,16 @@ export function VideoPlayerModal({
     // outra listada.
     const coldSelect=(selectedServerKey==="srv_streamtape"||selectedServerKey==="srv_mixdrop")&&!plan?.urls[selectedServerKey]&&health[selectedServerKey]?.state!=="available"&&plan?.hints?.[selectedServerKey]?.warm!==true;
     const alternative=plan?.candidates.some(key=>key!==selectedServerKey&&!fallbackAttemptsRef.current.has(key)&&playbackHealthState(health,key)!=='unavailable')||false;
-    // Única provada/listada: reserva unknown não é alternativa real —
-    // teto maior pra seleção+primeiro frame no aparelho (T7E26).
-    const soleProven=!!plan&&plan.identity===healthIdentityRef.current&&
+    const isProvenRetry=!!plan&&plan.identity===healthIdentityRef.current&&
+      provenRetryRef.current.identity===plan.identity&&
+      provenRetryRef.current.keys.has(selectedServerKey);
+    // Única provada/listada (ou retomada explícita de fonte provada): reserva
+    // unknown ou listado restante não pode cortar a retomada em 8s — teto
+    // maior pra seleção+primeiro frame no aparelho (T7E26 / Harry Potter S1E2).
+    const soleProven=isProvenRetry||(!!plan&&plan.identity===healthIdentityRef.current&&
       (health[selectedServerKey]?.state==='available'||plan.hints?.[selectedServerKey]?.listed===true)&&
       !plan.candidates.some(key=>key!==selectedServerKey&&!fallbackAttemptsRef.current.has(key)&&
-        (health[key]?.state==='available'||plan.hints?.[key]?.listed===true));
+        (health[key]?.state==='available'||plan.hints?.[key]?.listed===true)));
     const limit=startupMediaLimit(selectedServerKey,alternative,!!plan?.urls[selectedServerKey],soleProven,coldSelect);
     const frameClockKey=`${activeIframeUrl || ""}:${frameEpoch}`;
     const timeoutDuration=plan&&plan.identity===healthIdentityRef.current&&!healthPlaybackStartedRef.current&&!playbackConfirmedRef.current
@@ -3669,7 +3681,7 @@ export function VideoPlayerModal({
     // (startupNoMetadataLimit) — cascata de 10,5s/servidor não se repete.
     const coldByse = selectedServerKey === 'srv_byse' && !plan?.urls[selectedServerKey] && !plan?.hints?.srv_byse?.warm;
     const noMetaLimit = (alternative || soleProven)
-      ? startupNoMetadataLimit(selectedServerKey, plan?.candidates ?? [], fallbackAttemptsRef.current, health, { coldByse, coldSelect, soleProven, hints: plan?.hints })
+      ? startupNoMetadataLimit(selectedServerKey, plan?.candidates ?? [], fallbackAttemptsRef.current, health, { coldByse, coldSelect, soleProven, provenRetry: isProvenRetry, hints: plan?.hints })
       : coldByse ? 14500 : 10500;
     // Prazo sem-metadados contado do nascimento do frame (relógio por
     // frame): re-render/recriação do efeito não reinicia a conta.
