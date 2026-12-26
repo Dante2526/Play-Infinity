@@ -339,7 +339,9 @@ streamberryRouter.get("/api/streamberry-hls", async (req: Request, res: Response
       res.status(200);
       res.setHeader("Access-Control-Allow-Origin", "*");
       res.setHeader("Content-Type", cachedKey.ct);
-      res.setHeader("Cache-Control", "public, max-age=300");
+      const cachedKeyHeaders = proxyMediaCacheHeaders({ status: 200, requestedRange: undefined, publicMaxAge: 300 });
+      res.setHeader("Cache-Control", cachedKeyHeaders.cacheControl);
+      if (cachedKeyHeaders.vary) res.setHeader("Vary", cachedKeyHeaders.vary);
       res.setHeader("Content-Length", String(cachedKey.body.byteLength));
       return res.end(cachedKey.body);
     }
