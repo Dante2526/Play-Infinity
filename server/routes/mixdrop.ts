@@ -97,7 +97,18 @@ function noteMixdropResolutionFailure(fileId: string, status: number | null): bo
 
 export function isMixdropEmbedHost(host: string): boolean {
   const h = String(host || "").toLowerCase();
+  // 2026-12-26: mxdrop.top/e/{id} passou a redirecionar 302 pra
+  // mixdroop.net/e/{id}; rejeitar o destino matava toda resolucao
+  // (403 definitivo interno -> 502 no painel). Host exato, sem
+  // abrir subdominio arbitrario.
+  if (h === "mixdroop.net") return !isServerBlacklisted(h);
   return /^(?:[a-z0-9-]+\.)*(?:mixdrop|mxdrop)\.[a-z]{2,}$/.test(h) && !isServerBlacklisted(h);
+}
+
+/** Motivo saneado da falha (sem fileId/URL): sem isto o 502 era mudo. */
+function logMixdropFailure(stage: string, status: number | null): void {
+  if (process.env.NODE_ENV === "test") return;
+  console.warn(`[mixdrop] resolucao falhou etapa=${stage} status=${status ?? "rede"}`);
 }
 
 type MixdropToken = { videoUrl: string; posterUrl: string; title: string };
@@ -133,13 +144,14 @@ async function resolveFreshMixdropToken(fileId: string, host: string = "mxdrop.t
       try { next = new URL(location, embedUrl); } catch { return { token: null, transient: noteMixdropResolutionFailure(fileId, 502) }; }
       if (next.protocol !== "https:" || !isMixdropEmbedHost(next.hostname) ||
           await isPrivateOrLocalHost(next.hostname)) {
+        logMixdropFailure("redirect-host", 403);
         return { token: null, transient: noteMixdropResolutionFailure(fileId, 403) };
       }
       embedUrl = next.toString();
       upstream = null;
     }
     if (!upstream) return { token: null, transient: noteMixdropResolutionFailure(fileId, 502) };
-    if (!upstream.ok) return { token: null, transient: noteMixdropResolutionFailure(fileId, upstream.status) };
+    if (!upstream.ok) { logMixdropFailure("embed", upstream.status); return { token: null, transient: noteMixdropResolutionFailure(fileId, upstream.status) }; }
 
     const { text: html, exceeded: htmlExceeded } = await readTextWithCap(upstream, 2 * 1024 * 1024);
     if (htmlExceeded) return { token: null, transient: noteMixdropResolutionFailure(fileId, 502) };
@@ -147,13 +159,13 @@ async function resolveFreshMixdropToken(fileId: string, host: string = "mxdrop.t
     // Sem packer/wurl o upstream RESPONDEU: registra definitivo pra não
     // vazar a sonda half-open (provedor morto no worker até restart).
     const unpacked = unpackDeanEdwards(html);
-    if (!unpacked) { mixdropBreaker.recordDefinitive("mixdrop"); return mixdropDefinitive; }
+    if (!unpacked) { logMixdropFailure("packer", upstream.status); mixdropBreaker.recordDefinitive("mixdrop"); return mixdropDefinitive; }
     const wurlMatch = unpacked.match(/MDCore\.wurl\s*=\s*['"]([^'"]+)['"]/);
-    if (!wurlMatch || !wurlMatch[1]) { mixdropBreaker.recordDefinitive("mixdrop"); return mixdropDefinitive; }
+    if (!wurlMatch || !wurlMatch[1]) { logMixdropFailure("wurl", upstream.status); mixdropBreaker.recordDefinitive("mixdrop"); return mixdropDefinitive; }
 
     let videoUrl = wurlMatch[1];
     if (videoUrl.startsWith("//")) videoUrl = "https:" + videoUrl;
-    if (!isMixdropMediaUrl(videoUrl)) { mixdropBreaker.recordDefinitive("mixdrop"); return mixdropDefinitive; }
+    if (!isMixdropMediaUrl(videoUrl)) { logMixdropFailure("media-host", upstream.status); mixdropBreaker.recordDefinitive("mixdrop"); return mixdropDefinitive; }
 
     const posterMatch = unpacked.match(/MDCore\.poster\s*=\s*['"]([^'"]+)['"]/);
     const titleMatch = html.match(/<title>MixDrop - Watch ([^<]+)<\/title>/i);

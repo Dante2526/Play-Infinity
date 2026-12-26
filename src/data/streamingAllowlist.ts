@@ -65,6 +65,7 @@ export const ALLOWED_STREAMING_DOMAINS: string[] = [
   "mxdrop.to",
   "mxdrop.top",
   "mxdrop.click",
+  "mixdroop.net",
   "mxcontent.net",
   "streamtape.com",
   "tapecontent.net",

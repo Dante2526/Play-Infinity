@@ -62,6 +62,12 @@ let streamberryLookupMode = 'ok';
 let anidigitalPrimaryAvailable = true;
 let anidigitalPrimaryBroken = false;
 let hqMode = 'ok'; // 'ok' | 'timeout' | 'error'
+// Prova dos servidores individuais: 'ok' | 'mixdrop_unknown_then_unavailable'
+// (E1 inconclusivo upstream_502, E2 sem fonte) | 'mixdrop_flaky_once'
+// (1ª tentativa inconclusiva, 2ª passada prova) | 'mixdrop_unknown'
+// (tudo inconclusivo) | 'byse_e1_fail' (resolve E1 falha, E2 prova).
+let serverProofMode = 'ok';
+let mixdropProofAttempts = 0;
 async function mockFetch(url, options = {}) {
   const href = String(url);
   fetchLog.push(href);
@@ -145,12 +151,27 @@ async function mockFetch(url, options = {}) {
   // mídia verificada pro título de teste (como produção responde Rauls).
   if (href.includes('/api/playback-health')) {
     const server = new URL(href).searchParams.get('servers');
+    if (server === 'srv_mixdrop' && serverProofMode !== 'ok') {
+      const episode = new URL(href).searchParams.get('e');
+      mixdropProofAttempts++;
+      const verdict = serverProofMode === 'mixdrop_unknown'
+        ? { state: 'unknown', reason: 'upstream_502' }
+        : serverProofMode === 'mixdrop_flaky_once' && mixdropProofAttempts <= 2
+          ? { state: 'unknown', reason: 'upstream_502' }
+          : serverProofMode === 'mixdrop_unknown_then_unavailable'
+            ? (episode === '1' ? { state: 'unknown', reason: 'upstream_502' } : { state: 'unavailable', reason: 'resolver_no_media' })
+            : { state: 'available', reason: 'media_verified', audio: 'dub' };
+      return new Response(JSON.stringify({ servers: { [server]: verdict } }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
     if (streamberryLookupBroken && (server === 'srv_lulu' || server === 'srv_vidara')) {
       return new Response(JSON.stringify({ servers: { [server]: { state: 'unknown', reason: 'upstream_502' } } }), { status: 200, headers: { 'content-type': 'application/json' } });
     }
     return new Response(JSON.stringify({ servers: { [server]: { state: 'available', reason: 'media_verified', audio: 'dub' } } }), { status: 200, headers: { 'content-type': 'application/json' } });
   }
   if (href.includes('/api/byse-resolve')) {
+    if (serverProofMode === 'byse_e1_fail' && new URL(href).searchParams.get('e') === '1') {
+      return new Response(JSON.stringify({ success: false, reason: 'byse_resolution_failed' }), { status: 502, headers: { 'content-type': 'application/json' } });
+    }
     return new Response(JSON.stringify({ success: true, proxyUrl: '/api/byse-stream?ticket=fixture' }), { status: 200, headers: { 'content-type': 'application/json' } });
   }
   if (href.includes('/api/byse-stream')) {
@@ -554,5 +575,44 @@ test('HQ Now: timeout é NAO_CONFIRMADO e erro GraphQL/HTTP é OFFLINE com causa
     assert.match(byName['Catálogo HQ Now'].error, /HTTP 503/);
   } finally {
     hqMode = 'ok';
+  }
+});
+
+test('MixDrop: E1 inconclusivo + E2 sem fonte é NAO_CONFIRMADO, nunca SEM_FONTE (inconclusivo vence ausência)', async () => {
+  serverProofMode = 'mixdrop_unknown_then_unavailable';
+  try {
+    const byName = Object.fromEntries((await getResults(true)).map(r => [r.name, r]));
+    assert.equal(byName['MixDrop'].status, 'NAO_CONFIRMADO');
+    assert.match(byName['MixDrop'].note, /Prova inconclusiva em Rauls S1E1 \/ Rauls S1E2/);
+    assert.match(byName['MixDrop'].note, /resolver interno respondeu 502/);
+    assert.ok(!byName['MixDrop'].error);
+  } finally {
+    serverProofMode = 'ok';
+  }
+});
+
+test('MixDrop: soluço transitório único não pinta amarelo — segunda passada prova e fica ONLINE', async () => {
+  serverProofMode = 'mixdrop_flaky_once';
+  mixdropProofAttempts = 0;
+  try {
+    const byName = Object.fromEntries((await getResults(true)).map(r => [r.name, r]));
+    assert.equal(byName['MixDrop'].status, 'ONLINE');
+    assert.match(byName['MixDrop'].note, /Prova de reprodução: Rauls S1E1/);
+    assert.ok(mixdropProofAttempts >= 2, 'deveria ter re-sondado o título inconclusivo');
+  } finally {
+    serverProofMode = 'ok';
+  }
+});
+
+test('Byse: resolve do E1 falhando cai pro reserva Rauls S1E2 e fica ONLINE (403 anti-bot não é amarelo)', async () => {
+  serverProofMode = 'byse_e1_fail';
+  try {
+    const byName = Object.fromEntries((await getResults(true)).map(r => [r.name, r]));
+    assert.equal(byName['Byse'].status, 'ONLINE');
+    assert.equal(byName['Byse'].statusCode, 403);
+    assert.match(byName['Byse'].note, /Prova de reprodução: Rauls S1E2/);
+    assert.match(byName['Byse'].note, /Anti-bot/);
+  } finally {
+    serverProofMode = 'ok';
   }
 });

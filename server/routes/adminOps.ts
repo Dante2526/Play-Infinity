@@ -471,7 +471,9 @@ adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
     { name: "Byse", url: "https://bysebuho.com", type: "html", category: "server", accept403: true,
       antiBotNote: "Anti-bot ativo: HTTP 403 é a resposta esperada deste probe — a reprodução usa PoW/tickets e segue normal.",
       userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-      proof: { serverKey: "srv_byse", titles: [RAULS] } },
+      // Dois títulos como os irmãos: só o E1 fazia uma cópia fria/morta
+      // pintar o card inteiro de amarelo sem tentar o reserva.
+      proof: { serverKey: "srv_byse", titles: [RAULS, RAULS_E2] } },
     { name: "VIP Player", url: "https://myembed.biz", type: "html", category: "server", proof: { serverKey: "srv_vip", titles: [DUNA, BREAKING] } },
     { name: "Watchplayer", url: "https://v2.watchplay.shop", type: "html", category: "server", proof: { serverKey: "srv_watchplay", titles: [DUNA, BREAKING] } },
     { name: "Streamberry (Vidara/Lulu)", url: "https://streamberry.com.br", type: "html", category: "server", proof: { serverKey: "srv_lulu", titles: [RAULS, RAULS_E2] } },
@@ -735,28 +737,33 @@ adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
   // Resultado cacheado como Vidara/Lulu (verde 15min com idade na nota,
   // falha re-sonda em 60s; ?fresh=1 fura) pra auto-refresh de 60s do
   // painel não martelar PoW/extração dos provedores.
-  type ServerProof = { state: "available" | "unavailable" | "unknown"; reason: string; label: string; audio?: string };
+  type ServerProof = { state: "available" | "unavailable" | "unknown"; reason: string; label: string; audio?: string; };
   const proofReasonLabel = (reason: string) =>
     reason === "timeout" ? "probe estourou o prazo"
     : reason === "busy" ? "probe ocupado"
     : reason === "cold_resolution" ? "fonte fria, resolução não aqueceu a tempo"
-    : reason.startsWith("upstream_") ? `upstream respondeu ${reason.slice(9)}`
+    : reason === "byse_resolution_failed" ? "resolução Byse falhou (PoW/ticket não entregou mídia verificada)"
+    : reason === "byse_resolution_timeout" ? "resolução Byse estourou o prazo"
+    : reason === "byse_no_source" ? "sem fonte Byse pro título"
+    : reason === "resolver_no_media" ? "resolver não entregou mídia"
+    : reason === "lookup_conflicts_catalogue" ? "catálogo lista a fonte, mas o resolver não verificou mídia"
+    // upstream_502 aqui é o NOSSO resolver (md-stream/byse-resolve via
+    // playback-health) sem fonte verificada — não o upstream direto;
+    // chamar de "upstream respondeu" pintava a causa errada no card.
+    : reason.startsWith("upstream_") ? `resolver interno respondeu ${reason.slice(9)} (sem fonte verificada neste probe)`
     : reason === "network" ? "falha de rede no probe"
     : reason;
   const runServerProof = async (target: (typeof staticTargets)[number]): Promise<ServerProof | null> => {
     if (!target.proof) return null;
     const cacheKey = "proof:" + target.proof.serverKey;
-    if (!freshProbe) {
-      const hit = playbackProbeCache.get(cacheKey);
-      if (hit) {
-        const ttl = hit.result.state === "available" ? PLAYBACK_PROBE_OK_TTL_MS : PLAYBACK_PROBE_FAIL_TTL_MS;
-        if (Date.now() - hit.at < ttl) return hit.result;
-      }
+    const previous = playbackProbeCache.get(cacheKey);
+    if (!freshProbe && previous) {
+      const ttl = previous.result.state === "available" ? PLAYBACK_PROBE_OK_TTL_MS : PLAYBACK_PROBE_FAIL_TTL_MS;
+      if (Date.now() - previous.at < ttl) return previous.result;
     }
-    let last: ServerProof = { state: "unknown", reason: "network", label: target.proof.titles[0].label };
-    for (const title of target.proof.titles) {
+    const probeTitle = async (title: ProofTitle): Promise<ServerProof> => {
       try {
-        if (target.proof.serverKey === "srv_byse") {
+        if (target.proof!.serverKey === "srv_byse") {
           // Byse frio no playback-health é unknown (cold_resolution) e o
           // cache dele trava a re-sonda: resolve de verdade (PoW/ticket)
           // e verifica o prefixo da mídia, sem expor a URL no card.
@@ -764,30 +771,48 @@ adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
           const resolved = await fetch(`${baseUrl}/api/byse-resolve?${q}`, { signal: AbortSignal.timeout(30000) });
           const data: any = await resolved.json().catch(() => null);
           if (!resolved.ok || !data?.success || !data?.proxyUrl) {
-            last = { state: resolved.status === 404 ? "unavailable" : "unknown", reason: data?.reason || `upstream_${resolved.status}`, label: title.label };
-            continue;
+            return { state: resolved.status === 404 ? "unavailable" : "unknown", reason: data?.reason || `upstream_${resolved.status}`, label: title.label };
           }
           const media = await probeHealthMedia(baseUrl + data.proxyUrl, AbortSignal.timeout(10000));
-          last = { state: media.state, reason: media.reason, label: title.label, audio: "dub" };
-        } else {
-          const q = new URLSearchParams({ id: String(title.id), type: title.type, name: title.name, servers: target.proof.serverKey, startup: "1" });
-          if (title.type === "tv") { q.set("s", String(title.s || 1)); q.set("e", String(title.e || 1)); }
-          const response = await fetch(`${baseUrl}/api/playback-health?${q}`, { signal: AbortSignal.timeout(20000) });
-          const data: any = await response.json().catch(() => null);
-          const verdict = data?.servers?.[target.proof.serverKey];
-          if (!response.ok || !verdict?.state) {
-            last = { state: "unknown", reason: `upstream_${response.status}`, label: title.label };
-            continue;
-          }
-          last = { state: verdict.state, reason: verdict.reason || "", label: title.label, audio: verdict.audio };
+          return { state: media.state, reason: media.reason, label: title.label, audio: "dub" };
         }
+        const q = new URLSearchParams({ id: String(title.id), type: title.type, name: title.name, servers: target.proof!.serverKey, startup: "1" });
+        if (title.type === "tv") { q.set("s", String(title.s || 1)); q.set("e", String(title.e || 1)); }
+        const response = await fetch(`${baseUrl}/api/playback-health?${q}`, { signal: AbortSignal.timeout(20000) });
+        const data: any = await response.json().catch(() => null);
+        const verdict = data?.servers?.[target.proof!.serverKey];
+        if (!response.ok || !verdict?.state) {
+          return { state: "unknown", reason: `upstream_${response.status}`, label: title.label };
+        }
+        return { state: verdict.state, reason: verdict.reason || "", label: title.label, audio: verdict.audio };
       } catch (error: any) {
-        last = { state: "unknown", reason: error?.name === "TimeoutError" ? "timeout" : "network", label: title.label };
+        return { state: "unknown", reason: error?.name === "TimeoutError" ? "timeout" : "network", label: title.label };
       }
-      // Verde provado encerra; unavailable/unknown tenta o próximo título
-      // (ausência num título não é servidor caído; timeout frio idem).
-      if (last.state === "available") break;
+    };
+    // Agregação honesta: available encerra; inconclusivo vence ausência
+    // (E1 unknown + E2 sem fonte NÃO é SEM_FONTE — a última tentativa
+    // mandando sozinha pintava o estado errado). Transitório ganha uma
+    // segunda passada nos títulos inconclusivos antes do amarelo: um
+    // soluço único do resolver não é prova de nada.
+    let results: ServerProof[] = [];
+    for (let pass = 0; pass < 2; pass++) {
+      const titles = pass === 0
+        ? target.proof.titles
+        : target.proof.titles.filter((_, i) => results[i]?.state === "unknown");
+      if (!titles.length) break;
+      for (const title of titles) {
+        const result = await probeTitle(title);
+        const index = target.proof.titles.indexOf(title);
+        results[index] = result;
+        if (result.state === "available") break;
+      }
+      if (results.some((r) => r?.state === "available")) break;
+      if (!results.some((r) => r?.state === "unknown")) break;
     }
+    const proven = results.find((r) => r?.state === "available");
+    const inconclusive = results.find((r) => r?.state === "unknown");
+    let last: ServerProof = proven || inconclusive || results.find(Boolean) ||
+      { state: "unknown", reason: "network", label: target.proof.titles[0].label };
     playbackProbeCache.set(cacheKey, { at: Date.now(), result: last });
     return last;
   };
@@ -881,7 +906,7 @@ adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
             ? `Prova de reprodução: ${proof.label} com mídia verificada${proof.audio === "dub" ? " (dublado)" : ""}.`
             : proof.state === "unavailable"
               ? `Sem fonte nos títulos de teste (${target.proof!.titles.map(t => t.label).join(", ")}) — provedor respondeu, título não confirmado.`
-              : `Prova inconclusiva em ${proof.label}: ${proofReasonLabel(proof.reason)} — re-sonda automática.`;
+              : `Prova inconclusiva em ${target.proof!.titles.map(t => t.label).join(" / ")}: ${proofReasonLabel(proof.reason)} — re-sonda automática.`;
         return {
           name: target.name,
           url: target.url,

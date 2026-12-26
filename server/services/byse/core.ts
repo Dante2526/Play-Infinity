@@ -1452,12 +1452,38 @@ async function resolveByseStreamUncached(fileId: string): Promise<ByseResolved> 
     throw new Error('Origem BYSE inválida');
   }
   rememberByseEmbedHost(embedUrl.hostname);
-  const N1 = embedUrl.origin;
+  // Host rotativo morto (2026-12-26: ahetxy.org 403 no challenge pra
+  // qualquer IP, enquanto n1mwq.org/reserva respondem 200): o
+  // embed_frame_url nao e destino unico. Challenge/attest recusado num
+  // host cai pros hosts conhecidos e o breaker passa a ser consultado
+  // de verdade — antes ele existia mas ninguem lia, e cada probe/play
+  // martelava o host morto (17 mil 403 no log).
+  let N1 = embedUrl.origin;
+  let activeEmbedUrl = embedUrl;
+  let attestResult: { token: string; deviceId: string; confidence: number } | null = null;
+  let lastAttestError: unknown = null;
+  for (const origin of byseCandidateOrigins(embedUrl.hostname)) {
+    if (isByseHostBlocked(origin)) continue;
+    const referer = origin === embedUrl.origin ? embedUrl.href : `${origin}/e/${encodeURIComponent(fileId)}`;
+    try {
+      attestResult = await runByseStageWithSingleTransientRetry(ctx, () =>
+        getByseAttest(origin, referer, byseStageTimeoutMs(ctx)),
+      );
+      N1 = origin;
+      activeEmbedUrl = new URL(referer);
+      break;
+    } catch (err) {
+      lastAttestError = err;
+      if (!isByseHostLevelFailure(err)) throw err;
+      recordByseHostFailure(origin);
+    }
+  }
+  if (!attestResult) {
+    throw lastAttestError instanceof Error ? lastAttestError : new Error('BYSE hosts em pausa (503)');
+  }
 
   try {
-    const { token, deviceId, confidence } = await runByseStageWithSingleTransientRetry(ctx, () =>
-      getByseAttest(N1, embedUrl.href, byseStageTimeoutMs(ctx)),
-    );
+    const { token, deviceId, confidence } = attestResult;
 
     const sess = getByseSession();
     const fingerprint = { token, viewer_id: sess.viewerId, device_id: deviceId, confidence };
@@ -1467,7 +1493,7 @@ async function resolveByseStreamUncached(fileId: string): Promise<ByseResolved> 
       const r = await byseJsonFetch(`${N1}/api/videos/${encodeURIComponent(fileId)}/embed/captcha`, {
         method: "POST",
         body: JSON.stringify({ fingerprint }),
-        headers: { Origin: N1, Referer: embedUrl.href, Cookie: cookie },
+        headers: { Origin: N1, Referer: activeEmbedUrl.href, Cookie: cookie },
         timeoutMs: byseStageTimeoutMs(ctx),
       });
       if (!r.json || typeof r.json !== "object" || !("pow_nonce" in r.json) || typeof (r.json as any).pow_difficulty !== "number") {
@@ -1492,7 +1518,7 @@ async function resolveByseStreamUncached(fileId: string): Promise<ByseResolved> 
       const r = await byseJsonFetch(`${N1}/api/videos/${encodeURIComponent(fileId)}/embed/captcha/verify`, {
         method: "POST",
         body: JSON.stringify({ pow_token: cj.pow_token, solution, fingerprint }),
-        headers: { Origin: N1, Referer: embedUrl.href, Cookie: cookie },
+        headers: { Origin: N1, Referer: activeEmbedUrl.href, Cookie: cookie },
         timeoutMs: byseStageTimeoutMs(ctx),
       });
       if (!r.json || typeof r.json !== "object" || (r.json as any).status !== "ok" || !(r.json as any).token) {
@@ -1509,7 +1535,7 @@ async function resolveByseStreamUncached(fileId: string): Promise<ByseResolved> 
         body: JSON.stringify({ fingerprint }),
         headers: {
           Origin: N1,
-          Referer: embedUrl.href,
+          Referer: activeEmbedUrl.href,
           Cookie: cookie,
           "X-Captcha-Token": vj.token,
           "X-Embed-Parent": `https://bysebuho.com/e/${encodeURIComponent(fileId)}`,
@@ -1753,7 +1779,7 @@ function startByseResolution(cleanId: string, refresh: boolean, preserveCacheOnF
       const status = byseFailureStatus(err);
       // Token/arquivo morto provado: nada dele fica em cache (memoria nem
       // arquivo compartilhado). Transitório não vira negativo.
-      if (!preserveCacheOnFailure && isByseTokenInvalidStatus(status)) {
+      if (!preserveCacheOnFailure && isByseTokenInvalidStatus(status) && !isByseHostLevelFailure(err)) {
         noteByseTombstone(cleanId);
         persistSharedByseCache();
       }
@@ -1856,6 +1882,28 @@ function getAvailableByseHosts(): string[] {
   }
   // Priorizar n1mwq.org (mais estável)
   return hosts.sort((a, b) => (a === "n1mwq.org" ? -1 : b === "n1mwq.org" ? 1 : 0));
+}
+
+/**
+ * Origens candidatas na ordem de tentativa: host do embed_frame_url
+ * primeiro, depois os conhecidos. Host rotativo morto nao pode ser
+ * destino unico (ahetxy.org 403 em 2026-12-26).
+ */
+export function byseCandidateOrigins(discoveredHost: string): string[] {
+  const hosts = [String(discoveredHost || "").toLowerCase(), ...BYSE_DEFAULT_EMBED_HOSTS];
+  return [...new Set(hosts.filter(Boolean))].map((h) => `https://${h}`);
+}
+
+/**
+ * Falha de HOST (challenge/attest recusado, 429/5xx/rede), nao do
+ * arquivo: nao tombstona token quente nem prova ausencia da fonte.
+ */
+export function isByseHostLevelFailure(err: unknown): boolean {
+  const message = err instanceof Error ? err.message : String(err || "");
+  if (/\/api\/videos\/access\/(challenge|attest)/.test(message)) return true;
+  const status = byseFailureStatus(err);
+  if (status !== null) return status === 403 || status === 429 || (status >= 500 && status <= 599);
+  return isByseTransientFailure(err);
 }
 
 function rememberByseEmbedHost(hostname: string): void {
