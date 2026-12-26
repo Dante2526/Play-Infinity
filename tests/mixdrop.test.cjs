@@ -516,3 +516,22 @@ test('does not enter hold or wipe 26s buffer on transient readyState=2, and resu
   assert.equal(b.plays, 1);
   assert.equal(b.loads, 0);
 });
+
+test('cold startup waiting at 0s with 0 frames suppresses false stall telemetry until playback starts', async () => {
+  const html = await playerHtml();
+  const script = [...html.matchAll(/<script(?:\s[^>]*)?>([\s\S]*?)<\/script>/g)].map(match => match[1]).find(text => text.includes('new Artplayer'));
+  const b = browser(script);
+  b.video.currentTime = 0;
+  b.video.getVideoPlaybackQuality = () => ({ totalVideoFrames: 0, droppedVideoFrames: 0 });
+  b.video.emit('waiting');
+  b.tick(4);
+  const coldStalls = b.messages.filter(m => /TELEMETRY/.test(m.type || '') && m.event === 'stall');
+  assert.equal(coldStalls.length, 0);
+
+  // Após o 1º playing, buffer seco persistente (mesmo durante reload em 0s) volta a reportar normalmente.
+  b.video.emit('playing');
+  b.video.emit('waiting');
+  b.tick(8);
+  const realStalls = b.messages.filter(m => /TELEMETRY/.test(m.type || '') && m.event === 'stall');
+  assert.ok(realStalls.some(m => m.duration >= 7 && m.bufferAhead === 0));
+});

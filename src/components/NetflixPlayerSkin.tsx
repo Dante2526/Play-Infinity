@@ -2184,35 +2184,36 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
       if (msgType === "PLAYER_TELEMETRY_EVENT") {
         if (!iframeRef.current?.contentWindow || e.source !== iframeRef.current.contentWindow) return;
         if (e.data.event === "stall") {
-          const isColdStartupBuffer =
-            (Number(e.data.currentTime) || 0) <= 0.1 &&
-            (!e.data.quality || Number(e.data.quality.totalFrames) === 0) &&
-            String(e.data.reason || "").includes("waiting");
-          if (isColdStartupBuffer) return;
-          console.group(
-            `%c[Player Telemetria] ⚠️ ENGASGO/TRAVAMENTO DETECTADO (${e.data.reason})`,
-            "background:#e50914;color:#fff;font-weight:bold;padding:2px 6px;border-radius:3px;"
-          );
-          console.log(`⏱️ Posição: ${e.data.currentTime}s | Duração travado: ${e.data.duration}s`);
-          console.log(
-            `📦 Buffer à frente: ${e.data.bufferAhead}s ${
-              e.data.bufferAhead < 0.5 ? "🔴 (CRÍTICO / SECO)" : "🟡 (BAIXO)"
-            }`
-          );
-          if (e.data.quality) {
-            console.log(
-              `🎞️ Quadros perdidos: ${e.data.quality.droppedFrames} de ${e.data.quality.totalFrames}`
-            );
-          }
-          console.log(`🌐 Servidor CDN: ${e.data.src}`);
-          console.log(`📊 Total de engasgos nesta sessão: ${e.data.totalStalls}`);
-          console.groupEnd();
-
-          // Auto-Healer no nível da Skin: desativa e redireciona travamentos/buffer seco recorrentes
           const dur = Number(e.data.duration) || 0;
           const stalls = Number(e.data.totalStalls) || 0;
           const buf = Number(e.data.bufferAhead) || 0;
           const reasonStr = String(e.data.reason || "");
+          const isColdStartupBuffer =
+            (Number(e.data.currentTime) || 0) <= 0.1 &&
+            (!e.data.quality || Number(e.data.quality.totalFrames) === 0) &&
+            reasonStr.includes("waiting");
+          if (!isColdStartupBuffer || dur >= 7) {
+            console.group(
+              `%c[Player Telemetria] ⚠️ ENGASGO/TRAVAMENTO DETECTADO (${e.data.reason})`,
+              "background:#e50914;color:#fff;font-weight:bold;padding:2px 6px;border-radius:3px;"
+            );
+            console.log(`⏱️ Posição: ${e.data.currentTime}s | Duração travado: ${e.data.duration}s`);
+            console.log(
+              `📦 Buffer à frente: ${e.data.bufferAhead}s ${
+                e.data.bufferAhead < 0.5 ? "🔴 (CRÍTICO / SECO)" : "🟡 (BAIXO)"
+              }`
+            );
+            if (e.data.quality) {
+              console.log(
+                `🎞️ Quadros perdidos: ${e.data.quality.droppedFrames} de ${e.data.quality.totalFrames}`
+              );
+            }
+            console.log(`🌐 Servidor CDN: ${e.data.src}`);
+            console.log(`📊 Total de engasgos nesta sessão: ${e.data.totalStalls}`);
+            console.groupEnd();
+          }
+
+          // Auto-Healer no nível da Skin: desativa e redireciona travamentos/buffer seco recorrentes
 
           // Guest: nudge (seek+play) e fatal (troca de servidor) sao
           // transporte do anfitriao — telemetria vira so log. Download

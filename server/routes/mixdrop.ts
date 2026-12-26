@@ -1807,6 +1807,7 @@ const router = Router();
                 var totalStallSec = 0;
                 var stallStart = 0;
                 var lastCmdAt = 0;
+                var everPlayed = false;
                 var ERR_NAMES = { 1: "ABORTED (cancelado)", 2: "NETWORK (rede/stream caiu)", 3: "DECODE (falha de decodificacao)", 4: "SRC_NOT_SUPPORTED (fonte invalida)" };
 
                 function vid() { return art.video || document.querySelector("video"); }
@@ -1872,8 +1873,10 @@ const router = Router();
                 function stall(reason) {
                   var v = vid();
                   if (!v || v.paused && !bufferRecovery.holding || v.ended || v.seeking) return;
-                  // Buffering inicial antes do 1º quadro (posição 0s) não é engasgo mid-playback.
-                  if (!playbackEverStarted && (v.currentTime || 0) <= 0.1) return;
+                  var q = quality(v);
+                  if ((v.currentTime || 0) > 0.1 || (q && q.totalFrames > 0) || stallStart > 0) everPlayed = true;
+                  // Buffering inicial antes do 1º quadro (posição 0s, 0 quadros, sem playing prévio) não é engasgo mid-playback.
+                  if (!everPlayed && !bufferRecovery.holding) return;
                   var now = Date.now();
                   if (!stallStart) { stallStart = now; totalStalls++; }
                   push("stall", reason);
@@ -1883,7 +1886,7 @@ const router = Router();
                     bufferAhead: bufAhead(v),
                     currentTime: +(v.currentTime || 0).toFixed(1),
                     src: v.currentSrc || v.src || "",
-                    quality: quality(v),
+                    quality: q,
                     totalStalls: totalStalls
                   });
                 }
@@ -1942,7 +1945,7 @@ const router = Router();
                   v.addEventListener("loadedmetadata", function() { push("metadata", "dur=" + Math.round(v.duration || 0) + "s " + v.videoWidth + "x" + v.videoHeight); });
                   v.addEventListener("waiting", function() { if (bufAhead(v) < 5) stall("waiting (buffer esgotado)"); });
                   v.addEventListener("stalled", function() { if (bufAhead(v) < 2) stall("stalled (proxy/CDN parou de enviar dados)"); });
-                  v.addEventListener("playing", function() { if (!bufferRecovery.holding) recovered(); });
+                  v.addEventListener("playing", function() { everPlayed = true; if (!bufferRecovery.holding) recovered(); });
                   v.addEventListener("play", function() { push("play"); });
                   v.addEventListener("seeking", function() { push("seeking", "alvo=" + (+(v.currentTime || 0).toFixed(1)) + "s"); });
                   v.addEventListener("seeked", function() { push("seeked"); });
