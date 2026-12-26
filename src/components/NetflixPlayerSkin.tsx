@@ -2184,6 +2184,11 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
       if (msgType === "PLAYER_TELEMETRY_EVENT") {
         if (!iframeRef.current?.contentWindow || e.source !== iframeRef.current.contentWindow) return;
         if (e.data.event === "stall") {
+          const isColdStartupBuffer =
+            (Number(e.data.currentTime) || 0) <= 0.1 &&
+            (!e.data.quality || Number(e.data.quality.totalFrames) === 0) &&
+            String(e.data.reason || "").includes("waiting");
+          if (isColdStartupBuffer) return;
           console.group(
             `%c[Player Telemetria] ⚠️ ENGASGO/TRAVAMENTO DETECTADO (${e.data.reason})`,
             "background:#e50914;color:#fff;font-weight:bold;padding:2px 6px;border-radius:3px;"

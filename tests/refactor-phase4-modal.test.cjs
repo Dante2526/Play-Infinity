@@ -65,8 +65,8 @@ test('buildPlayerServers série não-anime: ordem e prioridade originais', () =>
   const list = buildPlayerServers(options);
   // Seriesflix/vidsrc (blacklist) fora da lista.
   assert.deepEqual(keysOf(list), [
-    'srv_byse', 'srv_saimo_hls', 'srv_saimo_mp4', 'srv_mixdrop',
-    'srv_vip', 'srv_streamtape', 'srv_vidara', 'srv_lulu', 'srv_watchplay',
+    'srv_byse', 'srv_saimo_hls', 'srv_saimo_mp4', 'srv_streamtape',
+    'srv_mixdrop', 'srv_vip', 'srv_vidara', 'srv_lulu', 'srv_watchplay',
   ]);
   assert.equal(byKey(list, 'srv_streamtape').internalOnly, true);
   assert.equal(byKey(list, 'srv_byse').internalOnly, undefined);
@@ -104,8 +104,8 @@ test('buildPlayerServers anime: AnimesDigital logo após BYSE, sem Streamberry',
 test('buildPlayerServers filme: sem Seriesflix, ordem original', () => {
   const list = buildPlayerServers(baseOptions({ isSeries: false }).options);
   assert.deepEqual(keysOf(list), [
-    'srv_byse', 'srv_saimo_hls', 'srv_saimo_mp4', 'srv_mixdrop',
-    'srv_vip', 'srv_streamtape', 'srv_vidara', 'srv_lulu', 'srv_watchplay',
+    'srv_byse', 'srv_saimo_hls', 'srv_saimo_mp4', 'srv_streamtape',
+    'srv_mixdrop', 'srv_vip', 'srv_vidara', 'srv_lulu', 'srv_watchplay',
   ]);
   // Filme: v2 sanitizado (consistente com o probe), não mais v1 direto.
   const watchMovie = byKey(list, 'srv_watchplay').buildUrl('12345');
@@ -122,7 +122,7 @@ test('buildPlayerServers: vidsrc fora da lista; blocks do admin filtram (incl. s
   assert.ok(!keysOf(blocked).includes('srv_byse'));
   assert.ok(!keysOf(blocked).includes('srv_saimo_hls'));
   assert.ok(!keysOf(blocked).includes('srv_saimo_mp4'));
-  assert.equal(keysOf(blocked)[0], 'srv_mixdrop');
+  assert.equal(keysOf(blocked)[0], 'srv_streamtape');
 });
 
 test('buildPlayerServers: título curto não injeta Streamberry/AnimesDigital', () => {

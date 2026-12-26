@@ -144,7 +144,7 @@ test('episode advancement remains available independently of the removed Vizer p
     );
   });
 
-  nodeTest('VideoPlayerModal e NetflixPlayerSkin mantêm StreamTape após MixDrop e seletor visível', () => {
+  nodeTest('VideoPlayerModal e NetflixPlayerSkin mantêm StreamTape antes de MixDrop e seletor visível', () => {
     const modalSrc = fs.readFileSync(path.resolve(__dirname, '../src/components/VideoPlayerModal.tsx'), 'utf8');
     const skinSrc = fs.readFileSync(path.resolve(__dirname, '../src/components/NetflixPlayerSkin.tsx'), 'utf8');
     // Fase 4: a lista de servidores saiu do modal pra buildPlayerServers.
@@ -153,11 +153,11 @@ test('episode advancement remains available independently of the removed Vizer p
 
     const seriesMixdropIdx = serversSrc.indexOf('key: "srv_mixdrop"');
     const seriesStreamtapeIdx = serversSrc.indexOf('key: "srv_streamtape"');
-    assertStrict.ok(seriesMixdropIdx !== -1 && seriesStreamtapeIdx !== -1 && seriesMixdropIdx < seriesStreamtapeIdx);
+    assertStrict.ok(seriesMixdropIdx !== -1 && seriesStreamtapeIdx !== -1 && seriesStreamtapeIdx < seriesMixdropIdx);
 
     const movieMixdropIdx = serversSrc.indexOf('key: "srv_mixdrop"', seriesMixdropIdx + 1);
     const movieStreamtapeIdx = serversSrc.indexOf('key: "srv_streamtape"', seriesStreamtapeIdx + 1);
-    assertStrict.ok(movieMixdropIdx !== -1 && movieStreamtapeIdx !== -1 && movieMixdropIdx < movieStreamtapeIdx);
+    assertStrict.ok(movieMixdropIdx !== -1 && movieStreamtapeIdx !== -1 && movieStreamtapeIdx < movieMixdropIdx);
 
     assertStrict.match(modalSrc, /filterServersWithContent\(servers, selectedServerKey, startupHints\.identity === healthIdentity \? startupHints\.hints : \{\}, serverHealth\.identity === healthIdentity \? serverHealth\.servers : \{\}\)/);
     // Hints do startup publicados em state com identity (merge na expansão),

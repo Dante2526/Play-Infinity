@@ -1550,7 +1550,7 @@ const router = Router();
                               return;
                             }
                             if (mseDeadlineParkWorthy()) { parkMseDeadline(); return; }
-                            var mseProvenReady = video.readyState >= 3 || (video.readyState >= 2 && video.duration > 0);
+                            var mseProvenReady = video.readyState >= 3 || (video.readyState >= 1 && video.duration > 0 && isFinite(video.duration));
                             if (mseProvenReady && mseDeadlineRearms < 3) {
                               mseDeadlineRearms++;
                               armMseDeadline(1000);
@@ -1872,6 +1872,8 @@ const router = Router();
                 function stall(reason) {
                   var v = vid();
                   if (!v || v.paused && !bufferRecovery.holding || v.ended || v.seeking) return;
+                  // Buffering inicial antes do 1º quadro (posição 0s) não é engasgo mid-playback.
+                  if (!playbackEverStarted && (v.currentTime || 0) <= 0.1) return;
                   var now = Date.now();
                   if (!stallStart) { stallStart = now; totalStalls++; }
                   push("stall", reason);

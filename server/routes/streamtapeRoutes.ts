@@ -888,7 +888,7 @@ streamtapeRouter.get("/api/streamtape-proxy-iframe", async (req: Request, res: R
               // Fonte provada (dados atuais/futuros) com play pendente:
               // graça LIMITADA de 3×1s — nem timeout falso imediato aos
               // 4,5s, nem loop de rearm que nunca força o nativo.
-              var mseProvenReady = v.readyState >= 3 || (v.readyState >= 2 && v.duration > 0);
+              var mseProvenReady = v.readyState >= 3 || (v.readyState >= 1 && v.duration > 0 && isFinite(v.duration));
               if (mseProvenReady && mseDeadlineRearms < 3) {
                 mseDeadlineRearms++;
                 armMseDeadline(1000);

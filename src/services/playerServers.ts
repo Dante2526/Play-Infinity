@@ -99,6 +99,29 @@ export function buildPlayerServers({
   if (isSeries) {
     list = [
       {
+        key: "srv_streamtape",
+        label: "StreamTape HD",
+        badge: "StreamTape • MP4 direto • Skin Netflix 100%",
+        buildUrl: (id: string, s?: number, e?: number) => {
+          const epS = s ?? season ?? 1;
+          const epE = e ?? episode ?? 1;
+          const lookupId = effectiveMovieId || tmdbId || id;
+          const targetKey = `tv:${lookupId}:${epS}:${epE}`;
+          const fidVal = streamtapeFileIdsRef.current[targetKey];
+          const isSameEp = epS === season && epE === episode;
+          const fid = (fidVal || (isSameEp ? streamtapeFileId : null)) ? `&fileId=${encodeURIComponent(fidVal || streamtapeFileId || "")}` : "";
+          const cleanTitle = title ? title.split(/\s*-\s*(?:T\d|Temporada|\d+ª\s*Temp)/i)[0].trim() : "";
+          const nameParam = cleanTitle ? `&name=${encodeURIComponent(cleanTitle)}` : "";
+          const tParam = (isSameEp && lastKnownTimeRef.current && lastKnownTimeRef.current > 2) ? `&t=${Math.floor(lastKnownTimeRef.current)}` : "";
+          return `/api/streamtape-proxy-iframe?id=${id}&s=${epS}&e=${epE}${fid}${nameParam}${tParam}&cb=${Date.now()}`;
+        },
+        isMatch: (u: string) => u.includes("/api/streamtape-proxy-iframe") || u.includes("streamtape"),
+        name: "StreamTape HD",
+        // Servidor de fallback interno: nunca aparece na UI do usuário
+        // (acionado automaticamente quando o servidor primário falha).
+        internalOnly: true
+      },
+      {
         key: "srv_mixdrop",
         label: "MixDrop",
         badge: "MixDrop VIP HD • Skin Netflix",
@@ -134,33 +157,27 @@ export function buildPlayerServers({
         },
         isMatch: (u: string) => u.includes("/api/vip-proxy-iframe") || u.includes("myembed.biz") || u.includes("playerflix") || u.includes("/api/myembed-stream"),
         name: "VIP Player"
-      },
+      }
+    ];
+  } else {
+    list = [
       {
         key: "srv_streamtape",
         label: "StreamTape HD",
         badge: "StreamTape • MP4 direto • Skin Netflix 100%",
-        buildUrl: (id: string, s?: number, e?: number) => {
-          const epS = s ?? season ?? 1;
-          const epE = e ?? episode ?? 1;
-          const lookupId = effectiveMovieId || tmdbId || id;
-          const targetKey = `tv:${lookupId}:${epS}:${epE}`;
-          const fidVal = streamtapeFileIdsRef.current[targetKey];
-          const isSameEp = epS === season && epE === episode;
-          const fid = (fidVal || (isSameEp ? streamtapeFileId : null)) ? `&fileId=${encodeURIComponent(fidVal || streamtapeFileId || "")}` : "";
+        buildUrl: (id: string) => {
+          const fid = streamtapeFileId ? `&fileId=${encodeURIComponent(streamtapeFileId)}` : "";
           const cleanTitle = title ? title.split(/\s*-\s*(?:T\d|Temporada|\d+ª\s*Temp)/i)[0].trim() : "";
           const nameParam = cleanTitle ? `&name=${encodeURIComponent(cleanTitle)}` : "";
-          const tParam = (isSameEp && lastKnownTimeRef.current && lastKnownTimeRef.current > 2) ? `&t=${Math.floor(lastKnownTimeRef.current)}` : "";
-          return `/api/streamtape-proxy-iframe?id=${id}&s=${epS}&e=${epE}${fid}${nameParam}${tParam}&cb=${Date.now()}`;
+          const tParam = (lastKnownTimeRef.current && lastKnownTimeRef.current > 2) ? `&t=${Math.floor(lastKnownTimeRef.current)}` : "";
+          return `/api/streamtape-proxy-iframe?id=${effectiveMovieId || tmdbId || id}${fid}${nameParam}${tParam}&cb=${Date.now()}`;
         },
         isMatch: (u: string) => u.includes("/api/streamtape-proxy-iframe") || u.includes("streamtape"),
         name: "StreamTape HD",
         // Servidor de fallback interno: nunca aparece na UI do usuário
         // (acionado automaticamente quando o servidor primário falha).
         internalOnly: true
-      }
-    ];
-  } else {
-    list = [
+      },
       {
         key: "srv_mixdrop",
         label: "MixDrop",
@@ -189,23 +206,6 @@ export function buildPlayerServers({
           `/api/myembed-stream?id=${imdbId || effectiveMovieId || id}&type=movie&cb=${Date.now()}`,
         isMatch: (u: string) => u.includes("/api/vip-proxy-iframe") || u.includes("myembed.biz") || u.includes("playerflix") || u.includes("/api/myembed-stream"),
         name: "VIP Player"
-      },
-      {
-        key: "srv_streamtape",
-        label: "StreamTape HD",
-        badge: "StreamTape • MP4 direto • Skin Netflix 100%",
-        buildUrl: (id: string) => {
-          const fid = streamtapeFileId ? `&fileId=${encodeURIComponent(streamtapeFileId)}` : "";
-          const cleanTitle = title ? title.split(/\s*-\s*(?:T\d|Temporada|\d+ª\s*Temp)/i)[0].trim() : "";
-          const nameParam = cleanTitle ? `&name=${encodeURIComponent(cleanTitle)}` : "";
-          const tParam = (lastKnownTimeRef.current && lastKnownTimeRef.current > 2) ? `&t=${Math.floor(lastKnownTimeRef.current)}` : "";
-          return `/api/streamtape-proxy-iframe?id=${effectiveMovieId || tmdbId || id}${fid}${nameParam}${tParam}&cb=${Date.now()}`;
-        },
-        isMatch: (u: string) => u.includes("/api/streamtape-proxy-iframe") || u.includes("streamtape"),
-        name: "StreamTape HD",
-        // Servidor de fallback interno: nunca aparece na UI do usuário
-        // (acionado automaticamente quando o servidor primário falha).
-        internalOnly: true
       }
     ];
   }
