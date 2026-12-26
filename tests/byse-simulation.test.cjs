@@ -10,9 +10,9 @@ beforeEach(async()=>{
 });
 afterEach(()=>{global.fetch=nativeFetch});
 function chain({tamper=false,foreign=false,alternatives=false}={}){
- const calls=[];let nonce='simulation-nonce';
+ const calls=[];calls.reqs=[];let nonce='simulation-nonce';
  global.fetch=async(raw,opts)=>{
-  const url=new URL(raw);calls.push(url.pathname);
+  const url=new URL(raw);calls.push(url.pathname);calls.reqs.push({url:url.href,method:opts?.method||'GET',headers:opts?.headers||{}});
   if(url.pathname.endsWith('/details'))return Response.json({embed_frame_url:'https://n1mwq.org/e/simulation'});
   if(url.pathname.endsWith('/challenge'))return Response.json({nonce,challenge_id:'challenge'});
   if(url.pathname.endsWith('.m3u8')) return url.pathname.includes('bad') ? new Response('down',{status:503}) : new Response('#EXTM3U\n#EXTINF:6,\npart.ts');
@@ -126,4 +126,39 @@ test('embed_frame_url and media allowlist reject SSRF, private hosts and invalid
  assert.equal(api.allowedByseMediaUrl('https://evil.com/video.m3u8'),false);
  assert.equal(api.allowedByseMediaUrl('https://edge-sprintcdn.evil.invalid/video.m3u8'),false);
  assert.equal(api.allowedByseMediaUrl('https://127.0.0.1/video.m3u8'),false);
+});
+
+test('cadeia completa com host morto: headers coerentes no host reserva (challenge/attest/captcha/verify/playback)',async()=>{
+ // Simulação pedida 2026-12-26: embed_frame_url rotacionou pro host morto
+ // (403 no challenge); a cadeia inteira tem que fechar no host reserva
+ // com Origin/Referer/Cookie coerentes em TODAS as etapas, sem stream.
+ const calls=chain();const baseFetch=global.fetch;
+ global.fetch=async(raw,opts)=>{
+  const url=new URL(raw);
+  if(url.pathname.endsWith('/details')){calls.reqs.push({url:url.href,method:opts?.method||'GET',headers:opts?.headers||{}});return Response.json({embed_frame_url:'https://ahetxy.org/4hs1e/episode4?x=1'});}
+  if(url.hostname==='ahetxy.org'){calls.reqs.push({url:url.href,method:opts?.method||'GET',headers:opts?.headers||{}});return new Response('blocked',{status:403});}
+  return baseFetch(raw,opts);
+ };
+ const result=await api.resolveByseStream('episode4');
+ assert.equal(result.m3u8,'https://r66nv9ed.com/master.m3u8');
+ const byStage={};
+ for(const r of calls.reqs){const u=new URL(r.url);byStage[u.pathname.split('/').pop()]=r;}
+ // details: Origin+Referer do bysebuho
+ assert.equal(byStage.details.headers.Origin,'https://bysebuho.com');
+ assert.equal(byStage.details.headers.Referer,'https://bysebuho.com/e/episode4');
+ for(const stage of ['challenge','attest','captcha','verify','playback']){
+  const r=byStage[stage];assert.ok(r,`etapa ${stage} nao chamada`);
+  const u=new URL(r.url);
+  assert.equal(u.origin,'https://n1mwq.org',`${stage} fora do host reserva`);
+  assert.equal(r.headers.Origin,'https://n1mwq.org',`${stage} Origin`);
+  // Referer preserva caminho/query reais do embed, nao /e/<fileId> fabricado
+  assert.equal(r.headers.Referer,'https://n1mwq.org/4hs1e/episode4?x=1',`${stage} Referer`);
+  assert.match(r.headers.Cookie,/byse_viewer_id=/,`${stage} Cookie viewer`);
+  assert.equal(r.headers['Sec-Fetch-Site'],'same-origin',`${stage} Sec-Fetch-Site`);
+  assert.match(r.headers['sec-ch-ua'],/Chrome";v="131"/,`${stage} sec-ch-ua`);
+  assert.match(r.headers['User-Agent'],/Chrome\/131/,`${stage} UA`);
+ }
+ assert.match(byStage.captcha.headers.Cookie,/byse_device_id=device/);
+ assert.equal(byStage.playback.headers['X-Captcha-Token'],'clearance');
+ assert.equal(byStage.playback.headers['X-Embed-Parent'],'https://bysebuho.com/e/episode4');
 });

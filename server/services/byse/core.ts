@@ -685,6 +685,12 @@ async function byseJsonFetch(url: string, opts: { method?: string; body?: string
 
 
       "Accept-Language": "pt-BR,pt;q=0.9,en;q=0.8",
+      "sec-ch-ua": '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"',
+      "sec-ch-ua-mobile": "?0",
+      "sec-ch-ua-platform": '"Windows"',
+      "Sec-Fetch-Dest": "empty",
+      "Sec-Fetch-Mode": "cors",
+      "Sec-Fetch-Site": "same-origin",
 
 
 
@@ -1433,7 +1439,7 @@ async function resolveByseStreamUncached(fileId: string): Promise<ByseResolved> 
   const det = await runByseStageWithSingleTransientRetry(ctx, async () => {
     const r = await byseJsonFetch(
       `https://bysebuho.com/api/videos/${encodeURIComponent(fileId)}/embed/details`,
-      { headers: { Referer: `https://bysebuho.com/e/${encodeURIComponent(fileId)}` }, timeoutMs: byseStageTimeoutMs(ctx) },
+      { headers: { Origin: "https://bysebuho.com", Referer: `https://bysebuho.com/e/${encodeURIComponent(fileId)}` }, timeoutMs: byseStageTimeoutMs(ctx) },
     );
     if (!r.json || typeof r.json !== "object" || !("embed_frame_url" in r.json)) {
       throw new Error(`embed/details falhou (${r.status}): [upstream]`);
@@ -1464,7 +1470,12 @@ async function resolveByseStreamUncached(fileId: string): Promise<ByseResolved> 
   let lastAttestError: unknown = null;
   for (const origin of byseCandidateOrigins(embedUrl.hostname)) {
     if (isByseHostBlocked(origin)) continue;
-    const referer = origin === embedUrl.origin ? embedUrl.href : `${origin}/e/${encodeURIComponent(fileId)}`;
+    // Headers: ao cair pro host reserva, o Referer mantem o caminho/query
+    // REAIS do embed_frame_url (ex.: /4hs1e/<code>), trocando so a origem.
+    // Fabricar /e/<fileId> quebrava captcha/playback no host reserva:
+    // challenge/attest genericos passavam, mas as etapas do arquivo
+    // validam o Referer contra o embed emitido (2026-12-26).
+    const referer = origin === embedUrl.origin ? embedUrl.href : `${origin}${embedUrl.pathname}${embedUrl.search}`;
     try {
       attestResult = await runByseStageWithSingleTransientRetry(ctx, () =>
         getByseAttest(origin, referer, byseStageTimeoutMs(ctx)),
