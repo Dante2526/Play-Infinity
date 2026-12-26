@@ -963,8 +963,13 @@ adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
 /**
  * GET /api/admin/vps-telemetry
  * Retorna telemetria em tempo real da VPS Oracle e health probes dos serviços
+ * (com cache curto de 15s + dedupe single-flight para não disparar múltiplos `pm2 jlist` simultâneos)
  */
-adminOpsRouter.get("/vps-telemetry", async (_req: Request, res: Response) => {
+const VPS_TELEMETRY_CACHE_TTL_MS = 15_000;
+let _vpsTelemetryCache: { at: number; payload: any } | null = null;
+let _vpsTelemetryInflight: Promise<any> | null = null;
+
+async function collectVpsTelemetry() {
   const startTime = Date.now();
 
   // 1. Probe HTTP do Proxy de TV (HTTPS)
@@ -979,7 +984,7 @@ adminOpsRouter.get("/vps-telemetry", async (_req: Request, res: Response) => {
   try {
     const probeStart = Date.now();
     const ctrl = new AbortController();
-    const to = setTimeout(() => ctrl.abort(), 6000);
+    const to = setTimeout(() => ctrl.abort(), 3500);
     const resp = await fetch(ORACLE_HEALTH_URL, { signal: ctrl.signal });
     clearTimeout(to);
     proxyStatus.latencyMs = Date.now() - probeStart;
@@ -987,7 +992,7 @@ adminOpsRouter.get("/vps-telemetry", async (_req: Request, res: Response) => {
     proxyStatus.online = resp.ok;
   } catch (err: any) {
     proxyStatus.online = false;
-    proxyStatus.error = err?.name === "AbortError" ? "Timeout (6s)" : (err?.message || "Inacessível");
+    proxyStatus.error = err?.name === "AbortError" ? "Timeout (3.5s)" : (err?.message || "Inacessível");
   }
 
   // 2. Probe HTTP do Servidor Web local / público
@@ -1131,35 +1136,82 @@ adminOpsRouter.get("/vps-telemetry", async (_req: Request, res: Response) => {
     vpsHardware.error = sshErr?.message || "Falha na conexão SSH com a VPS";
   }
 
-  res.json({
+  return {
     success: true,
     timestamp: new Date().toISOString(),
     queryDurationMs: Date.now() - startTime,
     proxyStatus,
     webServerStatus,
     vpsHardware
-  });
+  };
+}
+
+adminOpsRouter.get("/vps-telemetry", async (_req: Request, res: Response) => {
+  const now = Date.now();
+  if (_vpsTelemetryCache && now - _vpsTelemetryCache.at < VPS_TELEMETRY_CACHE_TTL_MS) {
+    return res.json(_vpsTelemetryCache.payload);
+  }
+  let inflight = _vpsTelemetryInflight;
+  if (!inflight) {
+    inflight = collectVpsTelemetry()
+      .then((payload) => {
+        _vpsTelemetryCache = { at: Date.now(), payload };
+        return payload;
+      })
+      .finally(() => {
+        if (_vpsTelemetryInflight === inflight) _vpsTelemetryInflight = null;
+      });
+    _vpsTelemetryInflight = inflight;
+  }
+  try {
+    const payload = await inflight;
+    return res.json(payload);
+  } catch (err: any) {
+    return res.status(500).json({
+      success: false,
+      error: err?.message || "Falha ao coletar telemetria da VPS"
+    });
+  }
 });
 
 /**
  * GET /api/admin/vps-bot-logs
  * Retorna os logs do robô de criação da VPS (ampere-creator) via SSH
+ * (cache de 10s + single-flight dedupe)
  */
-adminOpsRouter.get("/vps-bot-logs", async (_req: Request, res: Response) => {
-  try {
-    const command = "tail -n 30 /home/ubuntu/.pm2/logs/ampere-creator-out.log";
-    const result = await executeSystemOrSshCommand(command, 15000);
-    
-    if (result.code !== 0 && !result.stdout) {
-      throw new Error(result.stderr || `Comando retornou código ${result.code}`);
-    }
+const VPS_BOT_LOGS_CACHE_TTL_MS = 10_000;
+let _vpsBotLogsCache: { at: number; payload: { success: true; logs: string } } | null = null;
+let _vpsBotLogsInflight: Promise<{ success: true; logs: string }> | null = null;
 
-    res.json({
-      success: true,
-      logs: result.stdout || "Log vazio ou não encontrado."
+adminOpsRouter.get("/vps-bot-logs", async (_req: Request, res: Response) => {
+  const now = Date.now();
+  if (_vpsBotLogsCache && now - _vpsBotLogsCache.at < VPS_BOT_LOGS_CACHE_TTL_MS) {
+    return res.json(_vpsBotLogsCache.payload);
+  }
+  let inflight = _vpsBotLogsInflight;
+  if (!inflight) {
+    inflight = (async () => {
+      const command = "tail -n 30 /home/ubuntu/.pm2/logs/ampere-creator-out.log";
+      const result = await executeSystemOrSshCommand(command, 15000);
+      if (result.code !== 0 && !result.stdout) {
+        throw new Error(result.stderr || `Comando retornou código ${result.code}`);
+      }
+      const payload = {
+        success: true as const,
+        logs: result.stdout || "Log vazio ou não encontrado."
+      };
+      _vpsBotLogsCache = { at: Date.now(), payload };
+      return payload;
+    })().finally(() => {
+      if (_vpsBotLogsInflight === inflight) _vpsBotLogsInflight = null;
     });
+    _vpsBotLogsInflight = inflight;
+  }
+  try {
+    const payload = await inflight;
+    return res.json(payload);
   } catch (err: any) {
-    res.status(500).json({
+    return res.status(500).json({
       success: false,
       error: err?.message || "Falha ao obter logs do robô na VPS"
     });
