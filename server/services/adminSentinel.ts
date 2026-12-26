@@ -2429,7 +2429,7 @@ export async function runSentinelCheck(forcePush = false, skipPush = false, manu
     // 3.2 DOMÍNIO DO VIZER (mudança real alerta já; timeout exige 3 rodadas)
     // =========================================================================
     try {
-      const vizerRes: any = await checkVizerHealth({ timeoutMs: 14000, phaseTimeoutMs: 6500 });
+      const vizerRes: any = await checkVizerHealth({ timeoutMs: 20000, phaseTimeoutMs: 14000 });
       const vizerAlertId = "scraper:vizer_domain";
       const isVizerOk = vizerRes.status === "ONLINE";
       const VIZER_FAILS_BEFORE_ALERT = 3;

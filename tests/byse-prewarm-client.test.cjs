@@ -296,3 +296,27 @@ test('502 entra no backoff: repetição imediata não re-dispara; após 30s tent
   calls[1].resolve(okResponse());
   assert.equal(await second, 'warmed');
 });
+
+test('prewarm envia prewarm=1 e trata HTTP 200 unavailable sem poluir console com 502/404', async () => {
+  const t0 = nativeNow();
+  Date.now = () => t0;
+  const first = api.triggerBysePrewarm({ id: 969681, type: 'movie', name: 'Homem-Aranha', debounceMs: 0, priority: 'background' });
+  await tick();
+  assert.equal(calls.length, 1);
+  assert.match(calls[0].url, /prewarm=1/);
+  calls[0].resolve({ ok: true, status: 200, json: async () => ({ success: false, prewarm: true, unavailable: true, noSource: false, reason: 'byse_resolution_failed' }) });
+  assert.equal(await first, 'failed');
+  // Backoff de 30s segura nova chamada imediata mesmo vindo HTTP 200
+  assert.equal(await api.triggerBysePrewarm({ id: 969681, type: 'movie', debounceMs: 0, priority: 'background' }), 'failed');
+  await tick();
+  assert.equal(calls.length, 1);
+
+  // noSource=true com HTTP 200 entra no cache negativo definitivo (10 min)
+  const second = api.triggerBysePrewarm({ id: 126027, type: 'tv', season: 1, episode: 1, debounceMs: 0, priority: 'background' });
+  await tick();
+  calls[1].resolve({ ok: true, status: 200, json: async () => ({ success: false, prewarm: true, unavailable: true, noSource: true, reason: 'byse_no_source' }) });
+  assert.equal(await second, 'failed');
+  Date.now = () => t0 + 5 * 60 * 1000;
+  assert.equal(await api.triggerBysePrewarm({ id: 126027, type: 'tv', season: 1, episode: 1, debounceMs: 0, priority: 'background' }), 'failed');
+  assert.equal(calls.length, 2, 'noSource=true segura por 10min');
+});

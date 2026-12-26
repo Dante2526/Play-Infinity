@@ -165,6 +165,7 @@ export function triggerBysePrewarm(input: BysePrewarmInput): Promise<BysePrewarm
     const params = new URLSearchParams({
       id: String(numId),
       name: (input.name || '').slice(0, 160),
+      prewarm: '1',
     });
     if (isTv) {
       params.set('s', String(s));
@@ -190,9 +191,10 @@ export function triggerBysePrewarm(input: BysePrewarmInput): Promise<BysePrewarm
           result = 'warmed';
         } else {
           result = controller.signal.aborted ? 'aborted' : 'failed';
-          // 404 definitivo e 502/429 transitório entram no cache
-          // negativo (backoff por título); abort por preempção, não.
-          if (result === 'failed') recordPrewarmFailure(key, status === 404);
+          // 404 definitivo (ou HTTP 200 prewarm com noSource=true) e
+          // falha transitória (502/429/200 unavailable) entram no cache
+          // negativo com backoff por título; abort por preempção, não.
+          if (result === 'failed') recordPrewarmFailure(key, status === 404 || Boolean(data?.noSource));
         }
         // Limpa o ativo ANTES de resolver: quem aguarda a promise (fila da
         // Home) precisa enxergar o slot livre ao disparar o próximo item.

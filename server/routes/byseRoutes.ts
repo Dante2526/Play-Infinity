@@ -231,9 +231,16 @@ export function createByseRouter(deps = { resolve: resolveByseStream, sources: g
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
       const isTest = process.env.NODE_ENV === 'test' || process.argv.some(a => a.includes('test'));
-      if (!isTest) console.warn(`[byse] ${req.path} 502 (id=${req.query.id || req.query.fileId || '?'} s=${req.query.s || '-'} e=${req.query.e || '-'}): ${msg}`);
+      const isPrewarm = req.path === '/api/byse-resolve' && req.query.prewarm === '1';
+      if (!isTest && !isPrewarm) console.warn(`[byse] ${req.path} 502 (id=${req.query.id || req.query.fileId || '?'} s=${req.query.s || '-'} e=${req.query.e || '-'}): ${msg}`);
       const noSource = (error as any)?.code === 'BYSE_NO_SOURCE';
       const reason = noSource ? 'byse_no_source' : error instanceof Error && error.message === 'timeout' ? 'byse_resolution_timeout' : 'byse_resolution_failed';
+      // Prewarm especulativo (Home/hover) responde 200 com unavailable=true
+      // para não poluir o console do navegador com 502/404 vermelhos antes
+      // mesmo de o usuário dar play. Chamadas reais (player/health) mantêm 404/502.
+      if (isPrewarm) {
+        return res.status(200).json({ success: false, prewarm: true, unavailable: true, noSource, reason, error: 'BYSE indisponível para este conteúdo.' });
+      }
       // 404 = sem fonte (definitivo; health/prewarm tratam como ausência,
       // não transitório). 502 fica pra resolução que falhou de verdade.
       if (req.path === '/api/byse-resolve') return res.status(noSource ? 404 : 502).json({success:false,reason,error:'BYSE indisponível para este conteúdo.'});

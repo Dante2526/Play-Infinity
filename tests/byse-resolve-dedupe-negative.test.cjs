@@ -107,3 +107,16 @@ test('refresh=1 (renovação) fura o cache negativo e tenta de verdade', async (
   assert.equal(renewal.statusCode, 404);
   assert.equal(calls.sources, 2, 'renovação re-seleciona de verdade');
 });
+
+test('prewarm=1 devolve HTTP 200 silencioso quando BYSE indisponível, sem mudar 404/502 das chamadas reais', async () => {
+  const { call } = makeHandler(async () => []);
+  const prewarmRes = await call({ id: '969681', prewarm: '1' });
+  assert.equal(prewarmRes.statusCode, 200);
+  assert.equal(prewarmRes.body.success, false);
+  assert.equal(prewarmRes.body.prewarm, true);
+  assert.equal(prewarmRes.body.unavailable, true);
+  assert.equal(prewarmRes.body.noSource, true);
+
+  const realRes = await call({ id: '969681' });
+  assert.equal(realRes.statusCode, 404);
+});
