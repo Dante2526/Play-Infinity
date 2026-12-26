@@ -680,7 +680,7 @@ async function byseJsonFetch(url: string, opts: { method?: string; body?: string
 
 
 
-      Accept: "application/json, text/plain, */*",
+      Accept: "*/*",
 
 
 

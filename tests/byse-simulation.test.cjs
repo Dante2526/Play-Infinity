@@ -13,6 +13,10 @@ function chain({tamper=false,foreign=false,alternatives=false}={}){
  const calls=[];calls.reqs=[];let nonce='simulation-nonce';
  global.fetch=async(raw,opts)=>{
   const url=new URL(raw);calls.push(url.pathname);calls.reqs.push({url:url.href,method:opts?.method||'GET',headers:opts?.headers||{}});
+  // Regra real do upstream (provada na VPS 2026-12-26): Accept com
+  // application/json dispara 403 no challenge, mesmo com sec-ch-* coerentes;
+  // Accept */* passa. A simulacao recusa igual pra regressao nao voltar.
+  if(url.pathname.endsWith('/challenge')&&String(opts?.headers?.Accept||'').includes('application/json'))return new Response('blocked',{status:403});
   if(url.pathname.endsWith('/details'))return Response.json({embed_frame_url:'https://n1mwq.org/e/simulation'});
   if(url.pathname.endsWith('/challenge'))return Response.json({nonce,challenge_id:'challenge'});
   if(url.pathname.endsWith('.m3u8')) return url.pathname.includes('bad') ? new Response('down',{status:503}) : new Response('#EXTM3U\n#EXTINF:6,\npart.ts');
@@ -161,4 +165,18 @@ test('cadeia completa com host morto: headers coerentes no host reserva (challen
  assert.match(byStage.captcha.headers.Cookie,/byse_device_id=device/);
  assert.equal(byStage.playback.headers['X-Captcha-Token'],'clearance');
  assert.equal(byStage.playback.headers['X-Embed-Parent'],'https://bysebuho.com/e/episode4');
+});
+
+test('Accept sem application/json em toda a cadeia (regra real do anti-bot)',async()=>{
+ // Regressao v1.5.144: sec-ch-* entraram mas o Accept application/json ficou
+ // e o challenge real seguiu 403. Nenhuma etapa pode mandar esse Accept.
+ const calls=chain();const result=await api.resolveByseStream('episode4');
+ assert.equal(result.m3u8,'https://r66nv9ed.com/master.m3u8');
+ const stages=calls.reqs.filter(r=>/\/(details|challenge|attest|captcha|verify|playback)$/.test(new URL(r.url).pathname));
+ assert.ok(stages.length>=6,`etapas da cadeia: ${stages.length}`);
+ for(const r of stages){
+  const stage=new URL(r.url).pathname.split('/').pop();
+  assert.equal(r.headers.Accept,'*/*',`${stage} Accept`);
+  assert.doesNotMatch(String(r.headers.Accept),/application\/json/,`${stage} Accept json`);
+ }
 });
