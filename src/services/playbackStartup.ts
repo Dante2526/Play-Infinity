@@ -1047,6 +1047,10 @@ export function startupNoMetadataLimit(
     );
     return otherListed ? 10500 : 15000;
   }
+  // VIP Player (/api/myembed-stream) executa extração upstream + manifesto HLS
+  // ao vivo antes de emitir loadedmetadata: 7,5s matava stream funcional sob
+  // carga. Com alternativa já verificada, o corte rápido de 6s/8s acima segue.
+  if (selectedKey === 'srv_vip') return 12000;
   return untriedAlternatives >= 2 ? 7500 : 10500;
 }
 

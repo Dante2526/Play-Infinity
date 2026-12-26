@@ -1,3 +1,9 @@
+## 25/12/2026 — Piso de 12s para `srv_vip`, Anti-Loop `VoiceAssistant` e `verify-public-frontend` resiliente (`v1.5.133`)
+- **`src/services/playbackStartup.ts`:** `startupNoMetadataLimit` passa a conceder `12000ms` para `srv_vip` quando não há alternativa já verificada (`available`), evitando corte prematuro em `7,5s` durante extração + manifesto HLS sob carga (corte rápido de `6s`/`8s` com alternativa verificada preservado).
+- **`src/hooks/usePlayerVoiceAssistant.ts`:** `stuckStartStreakRef` quebra o loop infinito de `[VoiceAssistant] Destravando start() pendente após 2s.` quando `SpeechRecognition.start()` nunca dispara `onstart`/`onerror` (ex.: Brave desktop), aplicando backoff progressivo (`3s → 5s → 10s → ... → 60s`), limitando spam de aviso e tentando WebAudio após 2 travamentos seguidos.
+- **`scripts/verify-public-frontend.cjs`:** validação dos assets agora roda sequencialmente (sem rajada de 6 bundles gzip simultâneos no Express pós-reload) com timeout de `20s`, 4 tentativas em erro transitório de rede/5xx e mensagem distinta para timeout vs divergência real de HTML/asset.
+- **Verificação:** `92/92` testes passando (`public-frontend`, `playback-startup`, `player-voice-assistant`, `voice-permission-resilience`, `voice-stt-guard`) + `npx tsc --noEmit` limpo. Diagnóstico na VPS Oracle provou `ALPN: h2` ativado pós-ajuste e `c39bbcf` ativo.
+
 ## 25/12/2026 — Correções dos logs de reprodução Harry Potter 224377 (local, sem push)
 - **WatchPlayer (`server/routes/watchplayerRoutes.ts`):** `autoStartTimer` mantém o corte de 6,0s (`tries > 100`) quando não há player na página, mas concede até ~10,8s (`tries <= 180`) se `<video>`/`artInstance`/`#tv-player` já montou — evita `timeout_no_stream` prematuro com manifesto HLS pesado sob carga.
 - **VIP Player (`server/routes/myembedRoutes.ts`):** sanitização de `ajaxData.data?.title` quando vem como objeto (elimina `<title>VIP Player - [object Object]</title>`).

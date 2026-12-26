@@ -186,6 +186,7 @@ export function usePlayerVoiceAssistant({
   const recognitionRef = useRef<any>(null);
   const isStartingRef = useRef(false);
   const startingAtRef = useRef(0);
+  const stuckStartStreakRef = useRef(0);
   const isListeningRef = useRef(false);
   const isAwakeRef = useRef(false);
   const awakeTimerRef = useRef<any>(null);
@@ -614,6 +615,7 @@ export function usePlayerVoiceAssistant({
         isListeningRef.current = true;
         setIsListening(true);
         isStartingRef.current = false;
+        stuckStartStreakRef.current = 0;
         consecutiveFailuresRef.current = 0;
         nextRetryAtRef.current = 0;
         finalizedIndicesRef.current.clear();
@@ -1143,6 +1145,7 @@ export function usePlayerVoiceAssistant({
       webAudioSessionRef.current = { stop: stopSession };
       recognitionRef.current = { isWebAudioFallback: true, abort: stopSession };
       isStartingRef.current = false;
+      stuckStartStreakRef.current = 0;
       isListeningRef.current = true;
       setIsListening(true);
       consecutiveFailuresRef.current = 0;
@@ -1165,8 +1168,24 @@ export function usePlayerVoiceAssistant({
 
     if (isStartingRef.current) {
       if (now - startingAtRef.current < 2000) return;
-      console.warn('[VoiceAssistant] Destravando start() pendente após 2s.');
+      stuckStartStreakRef.current += 1;
+      const streak = stuckStartStreakRef.current;
+      if (streak <= 2) {
+        console.warn('[VoiceAssistant] Destravando start() pendente após 2s.');
+      }
       isStartingRef.current = false;
+      if (!allowOneShot) {
+        if (!useWebAudioFallbackRef.current && streak === 2 && hasWebAudioSttSupport() && now >= sttCooldownUntilRef.current) {
+          useWebAudioFallbackRef.current = true;
+        }
+        const cooldownMs = streak <= 1 ? 3000 : Math.min(60_000, 5000 * Math.pow(2, streak - 2));
+        nextRetryAtRef.current = now + cooldownMs;
+        safeStopCurrentRecognition();
+        if (isContinuousRef.current) {
+          scheduleSessionStart(cooldownMs, false);
+        }
+        return;
+      }
     }
 
     if (typeof document !== 'undefined' && document.visibilityState !== 'visible' && !allowOneShot) {

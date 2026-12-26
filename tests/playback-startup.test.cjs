@@ -270,6 +270,9 @@ test('sem metadados: alternativa verificada encurta a cascata (6s/8s), sem ela m
  assert.equal(api.startupNoMetadataLimit('srv_byse',cand,new Set(),{},{soleProven:true,coldByse:true}),14500,'BYSE frio solo mantém orçamento frio');
  assert.equal(api.startupNoMetadataLimit('srv_byse',cand,new Set(),{},{soleProven:true,coldByse:false}),20000,'BYSE quente solo acompanha teto de 20s');
  assert.equal(api.startupNoMetadataLimit('srv_streamtape',cand,new Set(),{srv_streamtape:{state:'available'},srv_vidara:{state:'available'}},{soleProven:true}),8000,'alternativa verificada ainda corta em 8s');
+ // VIP Player faz scrape + manifesto HLS ao vivo: sem alternativa verificada ganha 12s (não morre em 7,5s).
+ assert.equal(api.startupNoMetadataLimit('srv_vip',['srv_vip','srv_vidara','srv_lulu'],new Set(),{}),12000,'VIP sem alternativa verificada ganha 12s');
+ assert.equal(api.startupNoMetadataLimit('srv_vip',['srv_vip','srv_vidara','srv_lulu'],new Set(),health),6000,'VIP com alternativa verificada segue cortando em 6s');
 });
 
 test('causa comum: 4+ falhas pulam cauda inconclusiva pra retomada provada',()=>{

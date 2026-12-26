@@ -1682,3 +1682,21 @@ test('admin/login/checkout never request microphone; normal site keeps proactive
     assert.doesNotMatch(source, /requestMicrophonePermission/, `${file} must not proactively request microphone`);
   }
 });
+
+test('start() silenciosamente preso aplica backoff progressivo sem loop infinito a cada 2s', async () => {
+  const harness = await createVoiceHookHarness({
+    autoStart: false,
+    disableWebAudio: true,
+    initialStorage: { play_infinity_mic_permission_v1: 'granted', play_infinity_voice_continuous_v1: 'true' }
+  });
+  try {
+    // 25s de relógio: antes do fix, disparava ~10 tentativas em loop infinito (~1 a cada 2.5s).
+    await harness.clock.advance(25000);
+    assert.ok(
+      harness.instances.length <= 4,
+      `esperado backoff com no máximo 4 tentativas em 25s, recebeu ${harness.instances.length}`
+    );
+  } finally {
+    harness.unmount();
+  }
+});
