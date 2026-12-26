@@ -94,8 +94,13 @@ export const seasonAvailabilityCache = new LRUCache<string, SeasonAvailabilityCa
   ttl: SEASON_AVAILABILITY_TTL_MS,
 });
 
-// 6. TMDB Response Cache - acelera o catálogo para Smart TVs e conexões lentas
-export const tmdbCache = new LRUCache<string, { status: number; data: any }>({
+// 6. TMDB Response Cache - acelera o catálogo para Smart TVs e conexões lentas.
+// A janela FRESCA é 15 min (TMDB_CACHE_FRESH_MS no tmdbProxy); o LRU guarda
+// a entrada por até 12h, mas quem decide o stale é o proxy: lista serve
+// stale-while-revalidate até 12h, busca/detalhes/temporada só usam stale
+// em erro transitório até 2h. Expirar seco fazia a home inteira esperar o
+// TMDB frio a cada 15 min.
+export const tmdbCache = new LRUCache<string, { status: number; data: any; fetchedAt?: number }>({
   max: 400,
   // Resposta TMDB (credits/append) pode ter MBs: teto em bytes aprox.
   // pelo JSON serializado, além do teto de entradas.
@@ -104,7 +109,7 @@ export const tmdbCache = new LRUCache<string, { status: number; data: any }>({
     try { return Math.max(1, JSON.stringify(value.data)?.length || 1); }
     catch { return 1024; }
   },
-  ttl: 1000 * 60 * 15, // 15 minutos
+  ttl: 1000 * 60 * 60 * 12, // 12h (stale-while-revalidate após 15 min)
 });
 
 // 7. WatchPlayer Working Prefix Cache - rota/prefixo funcional de séries do

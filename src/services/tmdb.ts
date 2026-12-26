@@ -286,6 +286,211 @@ const _clientTmdbCache = new Map<string, { outcome: TmdbFetchOutcome<any>; expir
 const _clientTmdbInflight = new Map<string, Promise<TmdbFetchOutcome<any>>>();
 const CLIENT_TMDB_CACHE_TTL = 10 * 60 * 1000; // 10 minutos
 
+// Cache persistente (localStorage) só das LISTAS da home/detalhes
+// (discover/trending/popular/top_rated/similar/recommendations).
+// Motivo: todo deploy reinicia os workers e zera o cache TMDB do
+// servidor; a home dispara ~10 discover distintos de uma vez numa VPS
+// de 1GB ainda no smoke pós-deploy e cada um passava dos 9s do cliente
+// (fallback vazio, fileira some). Com a última lista boa salva, a home
+// abre na hora com o stale e revalida em background — deploy e VPS
+// lenta deixam de apagar o catálogo. Busca/detalhes/temporada NÃO
+// entram: stale ali é resposta errada, não fileira velha.
+const TMDB_LIST_CACHE_KEY = "play-infinity:tmdb-list-cache-v1";
+const TMDB_LIST_STALE_MAX_MS = 24 * 60 * 60 * 1000; // stale servível: 24h
+const TMDB_LIST_ENTRY_MAX_BYTES = 128 * 1024;
+const TMDB_LIST_TOTAL_MAX_BYTES = 1536 * 1024;
+const TMDB_LIST_RAW_MAX_BYTES = 4 * 1024 * 1024;
+const TMDB_LIST_REVALIDATE_THROTTLE_MS = 60 * 1000;
+const TMDB_LIST_REVALIDATE_MAX_ATTEMPTS = 200;
+const TMDB_CLOCK_SKEW_MS = 60 * 1000;
+const _tmdbListRevalidateAttemptAt = new Map<string, number>();
+
+export function isTmdbListCacheUrl(url: string): boolean {
+  return /^\/api\/tmdb\/(discover|trending)\//.test(url)
+    || /^\/api\/tmdb\/(movie|tv)\/(popular|top_rated)(\?|$)/.test(url)
+    || /^\/api\/tmdb\/(movie|tv)\/\d+\/(similar|recommendations)(\?|$)/.test(url);
+}
+
+type TmdbListCacheEntry = { at: number; data: any };
+
+// Mesma normalização do proxy: ordem dos params e cache-busters não
+// fragmentam o cache persistente (entrada salva numa ordem servia
+// miss na outra e a fileira esperava a rede à toa).
+function canonicalTmdbListKey(url: string): string {
+  const [path, rawQuery = ""] = url.split("?", 2);
+  const entries = [...new URLSearchParams(rawQuery).entries()]
+    .filter(([key]) => !["api_key", "cb", "_cb", "cache_buster", "_"].includes(key))
+    .sort(([aKey, aValue], [bKey, bValue]) => aKey.localeCompare(bKey) || aValue.localeCompare(bValue));
+  const query = new URLSearchParams(entries).toString();
+  return query ? `${path}?${query}` : path;
+}
+
+function tmdbByteLength(value: string): number {
+  try { return new TextEncoder().encode(value).length; }
+  catch { return value.length * 2; }
+}
+
+function cloneTmdbData<T>(data: T): T {
+  try {
+    if (typeof structuredClone !== "undefined") return structuredClone(data);
+  } catch { /* cai pro JSON */ }
+  try { return JSON.parse(JSON.stringify(data)); }
+  catch { return data; }
+}
+
+// Lista boa de verdade: erro disfarçado de 200, vazio transitório ou
+// item sem id nunca sobrescreve a última boa (envenenamento do cache).
+function isUsableTmdbListData(data: any): boolean {
+  return !!data && typeof data === "object" && !Array.isArray(data)
+    && data.success !== false
+    && (!("status_code" in data) || data.status_code === 1)
+    && Array.isArray(data.results)
+    && data.results.some((item: any) => item && typeof item === "object" && item.id != null && item.id !== "" && Number(item.id) > 0);
+}
+
+let _tmdbListCacheMemo: { raw: string; cache: Record<string, TmdbListCacheEntry> } | null = null;
+
+function persistTmdbListCache(cache: Record<string, TmdbListCacheEntry>): boolean {
+  try {
+    if (typeof localStorage === "undefined") return false;
+    if (Object.keys(cache).length === 0) {
+      localStorage.removeItem(TMDB_LIST_CACHE_KEY);
+      _tmdbListCacheMemo = null;
+      return true;
+    }
+    const serialized = JSON.stringify(cache);
+    localStorage.setItem(TMDB_LIST_CACHE_KEY, serialized);
+    _tmdbListCacheMemo = { raw: serialized, cache };
+    return true;
+  } catch {
+    _tmdbListCacheMemo = null;
+    return false;
+  }
+}
+
+function readTmdbListCache(): Record<string, TmdbListCacheEntry> {
+  try {
+    const raw = typeof localStorage !== "undefined" ? localStorage.getItem(TMDB_LIST_CACHE_KEY) : null;
+    if (!raw) { _tmdbListCacheMemo = null; return {}; }
+    if (_tmdbListCacheMemo?.raw === raw) return _tmdbListCacheMemo.cache;
+    // Raw gigante/envenenado não é parseado a cada abertura da home.
+    if (tmdbByteLength(raw) > TMDB_LIST_RAW_MAX_BYTES) {
+      persistTmdbListCache({});
+      return {};
+    }
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      persistTmdbListCache({});
+      return {};
+    }
+    const now = Date.now();
+    const clean: Record<string, TmdbListCacheEntry> = {};
+    let changed = false;
+    for (const [url, entry] of Object.entries(parsed)) {
+      const e = entry as TmdbListCacheEntry;
+      const ageMs = e && typeof e.at === "number" && Number.isFinite(e.at) ? now - e.at : Number.NaN;
+      if (isTmdbListCacheUrl(url) && Number.isFinite(ageMs)
+          && ageMs >= -TMDB_CLOCK_SKEW_MS && ageMs <= TMDB_LIST_STALE_MAX_MS
+          && isUsableTmdbListData(e.data)) {
+        const key = canonicalTmdbListKey(url);
+        if (key !== url) changed = true;
+        if (!clean[key] || clean[key].at < e.at) clean[key] = e;
+      } else {
+        changed = true;
+      }
+    }
+    _tmdbListCacheMemo = { raw, cache: clean };
+    // Poda na leitura também: entrada vencida/futura/inválida não fica
+    // ocupando quota até a próxima escrita acontecer.
+    if (changed) persistTmdbListCache(clean);
+    return clean;
+  } catch {
+    _tmdbListCacheMemo = null;
+    return {};
+  }
+}
+
+function readTmdbListEntry(url: string): TmdbListCacheEntry | undefined {
+  if (!isTmdbListCacheUrl(url)) return undefined;
+  const entry = readTmdbListCache()[canonicalTmdbListKey(url)];
+  if (!entry) return undefined;
+  const ageMs = Date.now() - entry.at;
+  if (ageMs < -TMDB_CLOCK_SKEW_MS || ageMs > TMDB_LIST_STALE_MAX_MS) return undefined;
+  // Clone: quem chama pode mutar results sem envenenar o cache.
+  return { at: entry.at, data: cloneTmdbData(entry.data) };
+}
+
+function writeTmdbListEntry(url: string, data: any): void {
+  if (!isTmdbListCacheUrl(url) || !isUsableTmdbListData(data)) return;
+  try {
+    if (typeof localStorage === "undefined") return;
+    url = canonicalTmdbListKey(url);
+    const entry: TmdbListCacheEntry = { at: Date.now(), data: cloneTmdbData(data) };
+    if (tmdbByteLength(JSON.stringify(entry)) > TMDB_LIST_ENTRY_MAX_BYTES) return;
+    const cache = { ...readTmdbListCache(), [url]: entry };
+    // Poda eficiente: ordena 1x, mede cada entrada 1x e remove as mais
+    // antigas até caber — sem sort+stringify do cache inteiro por item.
+    const now = Date.now();
+    const entries = Object.entries(cache)
+      .filter(([, e]) => now - e.at >= -TMDB_CLOCK_SKEW_MS && now - e.at <= TMDB_LIST_STALE_MAX_MS)
+      .sort((a, b) => a[1].at - b[1].at);
+    const sizes = new Map(entries.map(([key, e]) => [key, tmdbByteLength(JSON.stringify(e)) + tmdbByteLength(key) + 8]));
+    let total = [...sizes.values()].reduce((sum, size) => sum + size, 2);
+    while (total > TMDB_LIST_TOTAL_MAX_BYTES && entries.length > 1) {
+      const oldestIndex = entries.findIndex(([key]) => key !== url);
+      if (oldestIndex < 0) break;
+      const [oldestKey] = entries.splice(oldestIndex, 1)[0];
+      total -= sizes.get(oldestKey) || 0;
+    }
+    const pruned = Object.fromEntries(entries);
+    if (!persistTmdbListCache(pruned)) {
+      // Quota: tenta de novo só com a entrada nova em vez de perder tudo.
+      persistTmdbListCache({ [url]: entry });
+    }
+  } catch {
+    // Quota/privacidade — cache é otimização, nunca quebra a home.
+  }
+}
+
+function shouldRevalidateTmdbList(url: string): boolean {
+  const now = Date.now();
+  const last = _tmdbListRevalidateAttemptAt.get(url) || 0;
+  // Relógio que andou pra trás: tentativa "futura" não bloqueia pra sempre.
+  if (last <= now && now - last < TMDB_LIST_REVALIDATE_THROTTLE_MS) return false;
+  _tmdbListRevalidateAttemptAt.delete(url);
+  _tmdbListRevalidateAttemptAt.set(url, now);
+  for (const [key, at] of _tmdbListRevalidateAttemptAt) {
+    if (at > now || now - at >= TMDB_LIST_REVALIDATE_THROTTLE_MS) _tmdbListRevalidateAttemptAt.delete(key);
+  }
+  while (_tmdbListRevalidateAttemptAt.size > TMDB_LIST_REVALIDATE_MAX_ATTEMPTS) {
+    const oldest = _tmdbListRevalidateAttemptAt.keys().next().value;
+    if (!oldest) break;
+    _tmdbListRevalidateAttemptAt.delete(oldest);
+  }
+  return true;
+}
+
+// Teto de revalidações simultâneas: 10 fileiras vencendo juntas não
+// viram 10 fetches de uma vez na VPS de 1GB; o resto entra na fila.
+const TMDB_LIST_REVALIDATE_MAX_ACTIVE = 3;
+let _tmdbListRevalidateActive = 0;
+const _tmdbListRevalidateQueue: string[] = [];
+
+function scheduleTmdbListRevalidate(url: string): void {
+  if (_tmdbListRevalidateQueue.includes(url)) return;
+  _tmdbListRevalidateQueue.push(url);
+  const pump = () => {
+    while (_tmdbListRevalidateActive < TMDB_LIST_REVALIDATE_MAX_ACTIVE && _tmdbListRevalidateQueue.length > 0) {
+      const next = _tmdbListRevalidateQueue.shift()!;
+      _tmdbListRevalidateActive++;
+      void fetchTmdbRaw(next, { silent: true, revalidate: true })
+        .catch(() => {})
+        .finally(() => { _tmdbListRevalidateActive--; pump(); });
+    }
+  };
+  pump();
+}
+
 /**
  * Requisição bruta à rota interna /api/tmdb (Express proxy seguro).
  * Devolve o status HTTP real (distingue 404 de timeout/erro de rede) e registra
@@ -294,11 +499,29 @@ const CLIENT_TMDB_CACHE_TTL = 10 * 60 * 1000; // 10 minutos
  */
 const getTmdbApiBase = getApiBaseUrl;
 
-async function fetchTmdbRaw<T>(url: string, opts?: { silent?: boolean; cache?: boolean }): Promise<TmdbFetchOutcome<T>> {
+async function fetchTmdbRaw<T>(url: string, opts?: { silent?: boolean; cache?: boolean; revalidate?: boolean }): Promise<TmdbFetchOutcome<T>> {
   const now = Date.now();
   const cached = opts?.cache === false ? undefined : _clientTmdbCache.get(url);
-  if (cached && now < cached.expiresAt) {
-    return cached.outcome as TmdbFetchOutcome<T>;
+  // Revalidação em background ignora o cache de memória fresco: senão
+  // ela "revalida" sem rede, o persistente nunca atualiza o timestamp
+  // e toda leitura seguinte agenda outra tentativa.
+  if (cached && now < cached.expiresAt && !opts?.revalidate) {
+    // LRU de verdade + clone: mutação do chamador não envenena o cache.
+    _clientTmdbCache.delete(url);
+    _clientTmdbCache.set(url, cached);
+    return { ...cached.outcome, data: cloneTmdbData(cached.outcome.data) } as TmdbFetchOutcome<T>;
+  }
+
+  // Lista da home com última resposta boa salva: serve o stale na hora
+  // (fresco <10min nem revalida) e atualiza em background. É o que
+  // impede deploy/VPS lenta de apagar as fileiras no timeout de 9s.
+  const persisted = opts?.cache === false || opts?.revalidate ? undefined : readTmdbListEntry(url);
+  if (persisted) {
+    if (now - persisted.at >= CLIENT_TMDB_CACHE_TTL && !_clientTmdbInflight.has(url)
+        && shouldRevalidateTmdbList(url)) {
+      scheduleTmdbListRevalidate(url);
+    }
+    return { ok: true, status: 200, data: persisted.data as T };
   }
 
   // cache:false não entra no voo de quem aceita cache (podia receber
@@ -306,74 +529,126 @@ async function fetchTmdbRaw<T>(url: string, opts?: { silent?: boolean; cache?: b
   const inflightKey = opts?.cache === false ? `${url}|nocache` : url;
   const existingInflight = _clientTmdbInflight.get(inflightKey);
   if (existingInflight) {
-    return existingInflight as Promise<TmdbFetchOutcome<T>>;
+    // Clone por chamador: voo compartilhado não é objeto compartilhado
+    // (mutação de um chamador envenenava o dado dos outros).
+    return existingInflight.then(outcome => ({ ...outcome, data: cloneTmdbData(outcome.data) })) as Promise<TmdbFetchOutcome<T>>;
   }
 
   const requestPromise = (async (): Promise<TmdbFetchOutcome<T>> => {
-    let timeoutId: ReturnType<typeof setTimeout> | undefined;
-    try {
-      let controller: AbortController | null = null;
-      if (typeof AbortController !== 'undefined') {
-        controller = new AbortController();
-        timeoutId = setTimeout(() => {
-          try { controller?.abort(); } catch(e){console.warn("Silenced error:", e);}
-        }, 9000);
-      }
-
-      const fetchOptions: RequestInit = {
-        ...options,
-        ...(controller ? { signal: controller.signal } : {})
-      };
-
-      const resolvedUrl = url.startsWith('/api') ? `${getTmdbApiBase()}${url}` : url;
-      const res = await fetch(resolvedUrl, fetchOptions);
-
-      if (!res.ok) {
-        // silent: o chamador vai aplicar uma estratégia própria (ex.: remapeamento
-        // de temporada) e só deve avisar no console se nada der certo.
-        if (!opts?.silent) {
-          console.warn(`[TMDB Service] Proxy local retornou status ${res.status} para ${url}. Ativando fallback de dados...`);
+    // Timeout de 9s ganha UMA segunda tentativa: o servidor espera até
+    // 15s o TMDB e mantém o voo/cache — o retry junta nesse voo (ou lê
+    // o cache recém-populado) em vez de cair no fallback vazio com a
+    // resposta a poucos segundos de chegar.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      let timeoutId: ReturnType<typeof setTimeout> | undefined;
+      try {
+        let controller: AbortController | null = null;
+        if (typeof AbortController !== 'undefined') {
+          controller = new AbortController();
+          timeoutId = setTimeout(() => {
+            try { controller?.abort(); } catch(e){console.warn("Silenced error:", e);}
+          }, 9000);
         }
-        // Stale-if-error: cache vencido ainda serve melhor que vazio.
-        if (cached?.outcome.ok) return cached.outcome as TmdbFetchOutcome<T>;
-        return { ok: false, status: res.status, data: null };
-      }
 
-      const data = await res.json();
-      if (data && typeof data === "object") {
-        if (!("status_code" in data) || (data as any).status_code === 1) {
-          const outcome: TmdbFetchOutcome<T> = { ok: true, status: res.status, data: data as T };
-          if (_clientTmdbCache.size > 300) {
-            const firstKey = _clientTmdbCache.keys().next().value;
-            if (firstKey) _clientTmdbCache.delete(firstKey);
+        const fetchOptions: RequestInit = {
+          ...options,
+          ...(controller ? { signal: controller.signal } : {})
+        };
+
+        const resolvedUrl = url.startsWith('/api') ? `${getTmdbApiBase()}${url}` : url;
+        const res = await fetch(resolvedUrl, fetchOptions);
+
+        if (!res.ok) {
+          // silent: o chamador vai aplicar uma estratégia própria (ex.: remapeamento
+          // de temporada) e só deve avisar no console se nada der certo.
+          if (!opts?.silent) {
+            console.warn(`[TMDB Service] Proxy local retornou status ${res.status} para ${url}. Ativando fallback de dados...`);
           }
-          if (opts?.cache !== false) _clientTmdbCache.set(url, { outcome, expiresAt: Date.now() + CLIENT_TMDB_CACHE_TTL });
+          // Stale-if-error só em falha transitória: 404/401/403 é
+          // definitivo e stale mascarando ele inventa título/lista
+          // que o TMDB já disse que não existe (irmão do proxy).
+          const transient = res.status === 408 || res.status === 425 || res.status === 429 || res.status >= 500;
+          if (transient && cached?.outcome.ok) return { ...cached.outcome, data: cloneTmdbData(cached.outcome.data) } as TmdbFetchOutcome<T>;
+          const staleList = transient && opts?.cache !== false ? readTmdbListEntry(url) : undefined;
+          if (staleList) return { ok: true, status: 200, data: staleList.data as T };
+          return { ok: false, status: res.status, data: null };
+        }
+
+        const data = await res.json();
+        if (data && typeof data === "object" && !Array.isArray(data)
+            && (data as any).success !== false
+            && (!("status_code" in data) || (data as any).status_code === 1)) {
+          // Lista vazia/inválida não apaga a última boa nem é gravada.
+          if (isTmdbListCacheUrl(url) && !isUsableTmdbListData(data)) {
+            if (cached?.outcome.ok) return { ...cached.outcome, data: cloneTmdbData(cached.outcome.data) } as TmdbFetchOutcome<T>;
+            const staleList = opts?.cache === false ? undefined : readTmdbListEntry(url);
+            if (staleList) return { ok: true, status: 200, data: staleList.data as T };
+            return { ok: true, status: res.status, data: data as T };
+          }
+          const outcome: TmdbFetchOutcome<T> = { ok: true, status: res.status, data: data as T };
+          if (opts?.cache !== false) {
+            // Poda: vencidos fora; teto duro de 300 (LRU) antes de gravar.
+            const pruneNow = Date.now();
+            for (const [key, entry] of _clientTmdbCache) {
+              if (entry.expiresAt <= pruneNow && key !== url) _clientTmdbCache.delete(key);
+            }
+            _clientTmdbCache.delete(url);
+            while (_clientTmdbCache.size >= 300) {
+              const firstKey = _clientTmdbCache.keys().next().value;
+              if (!firstKey) break;
+              _clientTmdbCache.delete(firstKey);
+            }
+            _clientTmdbCache.set(url, {
+              outcome: { ...outcome, data: cloneTmdbData(data) },
+              expiresAt: Date.now() + CLIENT_TMDB_CACHE_TTL,
+            });
+            writeTmdbListEntry(url, data);
+          }
           return outcome;
         }
-      }
-      return { ok: false, status: res.status, data: null };
-    } catch (err: any) {
-      // silent também vale aqui: catalog-season/season com fallback próprio
-      // não deve poluir o console com warning amarelo a cada timeout.
-      if (!opts?.silent) {
-        if (err?.name === 'AbortError') {
-          console.warn(`[TMDB Service] Requisição abortada por timeout de 9s (${url}). Ativando fallback instantâneo...`);
-        } else {
-          console.warn(`[TMDB Service] Proxy local inacessível (${err?.message || err}) em ${url}. Ativando fallback...`);
+        if (cached?.outcome.ok) return { ...cached.outcome, data: cloneTmdbData(cached.outcome.data) } as TmdbFetchOutcome<T>;
+        const staleList = opts?.cache === false ? undefined : readTmdbListEntry(url);
+        if (staleList) return { ok: true, status: 200, data: staleList.data as T };
+        return { ok: false, status: res.status, data: null };
+      } catch (err: any) {
+        // Retry só onde ele ajuda: lista em foreground sem stale salvo.
+        // Busca/detalhes/temporada e revalidação em background não
+        // dobram a espera (9s -> 18s) nem a carga na VPS.
+        if (err?.name === 'AbortError' && attempt === 0 && isTmdbListCacheUrl(url)
+            && opts?.cache !== false && !opts?.revalidate) {
+          await new Promise(resolve => setTimeout(resolve, 250 + Math.random() * 500));
+          continue;
         }
+        // silent também vale aqui: catalog-season/season com fallback próprio
+        // não deve poluir o console com warning amarelo a cada timeout.
+        if (!opts?.silent) {
+          if (err?.name === 'AbortError') {
+            console.warn(`[TMDB Service] Requisição abortada por timeout de 9s (${url}). Ativando fallback instantâneo...`);
+          } else {
+            console.warn(`[TMDB Service] Proxy local inacessível (${err?.message || err}) em ${url}. Ativando fallback...`);
+          }
+        }
+        if (cached?.outcome.ok) return { ...cached.outcome, data: cloneTmdbData(cached.outcome.data) } as TmdbFetchOutcome<T>;
+        const staleList = opts?.cache === false ? undefined : readTmdbListEntry(url);
+        if (staleList) return { ok: true, status: 200, data: staleList.data as T };
+        return { ok: false, status: 0, data: null };
+      } finally {
+        clearTimeout(timeoutId);
       }
-      if (cached?.outcome.ok) return cached.outcome as TmdbFetchOutcome<T>;
-      return { ok: false, status: 0, data: null };
-    } finally {
-      clearTimeout(timeoutId);
-      _clientTmdbInflight.delete(inflightKey);
     }
+    return { ok: false, status: 0, data: null };
   })();
 
   _clientTmdbInflight.set(inflightKey, requestPromise);
-  return requestPromise;
+  // Limpeza por identidade ao assentar: o finally dentro do voo apagava
+  // antes de um retry/timeout assentar e podia remover voo novo.
+  requestPromise.finally(() => {
+    if (_clientTmdbInflight.get(inflightKey) === requestPromise) {
+      _clientTmdbInflight.delete(inflightKey);
+    }
+  }).catch(() => {});
+  return requestPromise.then(outcome => ({ ...outcome, data: cloneTmdbData(outcome.data) }));
 }
-
 /**
  * Wrapper de requisição resiliente ao TMDB:
  * Valida res.ok, status HTTP (401/404/429), timeout estrito de 6s e JSON seguro com fallback.
