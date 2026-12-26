@@ -1232,8 +1232,12 @@ const router = Router();
               }
 
               // Timeout após 100 ticks (6.0 segundos sem stream válido,
-              // fora da janela de re-assinatura e com a aba visível)
+              // fora da janela de re-assinatura e com a aba visível).
+              // Com player já montado (ArtPlayer/<video>/#tv-player), concede
+              // até 180 ticks (~10.8s) para manifesto HLS pesado sob carga.
               if (!piAutoStartHeld && tries > 100) {
+                var piHasMountedPlayer = !!(v || window.artInstance || document.querySelector('#tv-player'));
+                if (piHasMountedPlayer && tries <= 180) return;
                 clearInterval(autoStartTimer);
                 if (!piUserPaused && (!v || (!v.duration && v.currentTime === 0 && v.paused))) {
                   try {

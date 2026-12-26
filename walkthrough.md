@@ -1,3 +1,10 @@
+## 25/12/2026 — Correções dos logs de reprodução Harry Potter 224377 (local, sem push)
+- **WatchPlayer (`server/routes/watchplayerRoutes.ts`):** `autoStartTimer` mantém o corte de 6,0s (`tries > 100`) quando não há player na página, mas concede até ~10,8s (`tries <= 180`) se `<video>`/`artInstance`/`#tv-player` já montou — evita `timeout_no_stream` prematuro com manifesto HLS pesado sob carga.
+- **VIP Player (`server/routes/myembedRoutes.ts`):** sanitização de `ajaxData.data?.title` quando vem como objeto (elimina `<title>VIP Player - [object Object]</title>`).
+- **TMDB Proxy (`server/routes/tmdbProxy.ts`):** timeout upstream alinhado ao frontend (`15s → 8s`, retry de busca `10s → 5s`), guarda de `JSON.parse` (retorna `502` se inválido) e `504` em `TimeoutError`/`AbortError` em vez de `500`.
+- **Header (`server.ts`):** `originAgentCluster: false` em `commonHelmet` para eliminar o aviso `Origin-Agent-Cluster` em iframes `/api/*`.
+- **Verificação:** `47/47` testes passando (`watchplayer-base-offline`, `tmdb-proxy-cache`, `auditoria-seguranca-medios`, `watch-range-automute-frameurl`, `battery-2026-12-16-items-1-2-8`) e `npx tsc --noEmit` com 0 erros. Diagnóstico ao vivo confirmou mídia real em `MixDrop`/`StreamTape`/`VIP`/`WatchPlayer`, porém com picos de latência na VPS Oracle (`/api/health` 242ms–3053ms) e `moov` de 1,04 MB no episódio de estreia.
+
 ## 25/12/2026 — Saimo leg fallback: guard do sawTransient no markSourceFailed (v1.5.126 local, sem push)
 - Bug: `markSourceFailed` marcava `sawTransientFailure` (flag do gate dub→leg) também pra cópia LEG — 1ª leg com 5xx/timeout/erro de corpo envenenava o gate e a 2ª cópia leg nem era tentada (os outros caminhos de skip já tinham guard `!legFallbackSet.has(...)`, o markSourceFailed não).
 - Correção: `noteTransientFailure(url)` único — transitório de dub segue em `sawTransientFailure` (gate), transitório de leg vai pra `sawLegTransientFailure`, que não bloqueia a próxima leg mas conta pro 502 final (leg temporariamente fora não vira 404 "não existe"). Os 5 skips irmãos (deadline/budget/DNS privado/erro/breaker) usam o mesmo helper. Negativo/breaker/pin da cópia leg seguem como antes.

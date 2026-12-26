@@ -267,7 +267,19 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>VIP Player - ${String(ajaxData.data?.title || "Play Infinity").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")}</title>
+  <title>VIP Player - ${(() => {
+    const raw = ajaxData.data?.title;
+    const text = typeof raw === "string"
+      ? raw
+      : (raw && typeof raw === "object"
+          ? String(raw["pt-BR"] || raw.pt || raw.name || raw.title || raw.original || "")
+          : "");
+    return (text.trim() || "Play Infinity")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  })()}</title>
   ${OPAQUE_ORIGIN_SHIM_TAG}
   <style>
     html, body {

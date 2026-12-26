@@ -36,12 +36,17 @@ router.get(["/api/tmdb", "/api/tmdb/*"], async (req, res) => {
           query.set("api_key", apiKey);
           const url = `https://api.themoviedb.org/3/${cleanPath}?${query.toString()}`;
           const response = await fetch(url, {
-            signal: AbortSignal.timeout(15000),
+            signal: AbortSignal.timeout(8000),
             headers: { "accept": "application/json" }
           });
           const { text: tmdbText, exceeded: tmdbExceeded } = await readTextWithCap(response, 4 * 1024 * 1024);
           if (tmdbExceeded) throw new Error("TMDB response too large");
-          let data = JSON.parse(tmdbText);
+          let data: any;
+          try {
+            data = JSON.parse(tmdbText);
+          } catch {
+            return { status: response.ok ? 502 : response.status, data: { error: "Resposta inválida do TMDB." } };
+          }
 
           // Auto-correção de digitação (typo): se a busca no TMDB retornar vazia,
           // consulta títulos aproximados no catálogo local do Saimo (ex.: Matcbox -> Matchbox)
@@ -55,7 +60,7 @@ router.get(["/api/tmdb", "/api/tmdb/*"], async (req, res) => {
               const retryUrl = `https://api.themoviedb.org/3/${cleanPath}?${retryQuery.toString()}`;
               try {
                 const retryRes = await fetch(retryUrl, {
-                  signal: AbortSignal.timeout(10000),
+                  signal: AbortSignal.timeout(5000),
                   headers: { "accept": "application/json" }
                 });
                 const { text: retryText, exceeded: retryExceeded } = await readTextWithCap(retryRes, 4 * 1024 * 1024);
@@ -89,9 +94,12 @@ router.get(["/api/tmdb", "/api/tmdb/*"], async (req, res) => {
           _tmdbProxyInflight.delete(cacheKey);
         }
       }
-    } catch (err) {
+    } catch (err: any) {
+      const isTimeout = err?.name === "TimeoutError" || err?.name === "AbortError";
       console.error("[TMDB Proxy Error]:", err);
-      return res.status(500).json({ error: "Erro interno no proxy do TMDB." });
+      return res.status(isTimeout ? 504 : 500).json({
+        error: isTimeout ? "Tempo limite excedido ao consultar o TMDB." : "Erro interno no proxy do TMDB."
+      });
     }
   });
 
