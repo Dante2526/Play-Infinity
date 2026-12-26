@@ -1,9 +1,9 @@
 // One domain list for catalogue resolution and the admin health monitor.
 // vizer.golf/dog/center passaram a redirecionar pra vizer.city em
-// 17/12/2026 e todos (city incluso) pra vizer.futbol em 24/12/2026
-// (301 na listagem, redirect de aplicação no AJAX);
+// 17/12/2026, todos pra vizer.futbol em 24/12/2026 e pra vizer.guru em
+// 26/12/2026 (301 na listagem, redirect de aplicação no AJAX);
 // domínio novo primeiro, antigos como fallback.
-export const VIZER_DOMAINS = ['https://www.vizer.futbol', 'https://vizer.futbol', 'https://www.vizer.city', 'https://vizer.city', 'https://www.vizer.golf', 'https://vizer.golf', 'https://www.vizer.dog', 'https://vizer.dog', 'https://www.vizer.center', 'https://vizer.center'];
+export const VIZER_DOMAINS = ['https://www.vizer.guru', 'https://vizer.guru', 'https://www.vizer.futbol', 'https://vizer.futbol', 'https://www.vizer.city', 'https://vizer.city', 'https://www.vizer.golf', 'https://vizer.golf', 'https://www.vizer.dog', 'https://vizer.dog', 'https://www.vizer.center', 'https://vizer.center'];
 let workingDomain: string | null = null;
 export const getVizerWorkingDomain = () => workingDomain;
 export const getVizerDomainOrder = () => workingDomain ? [workingDomain, ...VIZER_DOMAINS.filter(base => base !== workingDomain)] : [...VIZER_DOMAINS];

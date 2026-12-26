@@ -1277,6 +1277,27 @@ adminOpsRouter.post("/vps-action", async (req: Request, res: Response) => {
   }
 });
 
+// Cache de /api/admin/github-runs + classificação imutável de runs Android
+// concluídos: evita estourar os 60 req/h anônimos da API do GitHub quando
+// GITHUB_TOKEN não está configurado na VPS e preserva último snapshot em 403.
+interface GithubRunsCacheEntry {
+  payload: Record<string, any>;
+  expiresAt: number;
+  cachedAt: number;
+}
+const githubRunsCache = new Map<string, GithubRunsCacheEntry>();
+const githubRunsInflight = new Map<string, Promise<{ status: number; body: Record<string, any> }>>();
+const githubAndroidJobsCache = new Map<number, boolean>();
+let githubRateLimitUntil = 0;
+
+function rememberAndroidJobClassification(runId: number, ran: boolean) {
+  if (githubAndroidJobsCache.size >= 200) {
+    const oldest = githubAndroidJobsCache.keys().next().value;
+    if (oldest !== undefined) githubAndroidJobsCache.delete(oldest);
+  }
+  githubAndroidJobsCache.set(runId, ran);
+}
+
 /**
  * GET /api/admin/github-runs
  * Consulta o histórico de execuções do GitHub Actions
@@ -1296,182 +1317,274 @@ adminOpsRouter.get("/github-runs", async (req: Request, res: Response) => {
     });
   }
 
+  const now = Date.now();
+  const cached = githubRunsCache.get(cleanRepo);
+  const forceFresh = req.query.fresh === "1";
+
+  if (!forceFresh && cached && cached.expiresAt > now) {
+    return res.json(cached.payload);
+  }
+
+  if (githubRateLimitUntil > now) {
+    if (cached) {
+      return res.json({ ...cached.payload, stale: true, rateLimited: true });
+    }
+    const waitMin = Math.max(1, Math.ceil((githubRateLimitUntil - now) / 60000));
+    return res.status(403).json({
+      success: false,
+      error: `Limite de requisições do GitHub atingido (renova em ~${waitMin} min). Configure GITHUB_TOKEN no ambiente do servidor para ampliar o limite.`,
+      repo: cleanRepo
+    });
+  }
+
+  const existingInflight = githubRunsInflight.get(cleanRepo);
+  if (existingInflight) {
+    const result = await existingInflight;
+    return res.status(result.status).json(result.body);
+  }
+
   const [owner, repoName] = parts;
   // per_page maior: runs Android pulados pela trava são filtrados
   // abaixo e não podem esvaziar o histórico visível.
   const apiUrl = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}/actions/runs?per_page=20`;
 
-  try {
-    const headers: Record<string, string> = {
-      Accept: "application/vnd.github+json",
-      "User-Agent": "PlayInfinity-Admin-Monitor",
-      "X-GitHub-Api-Version": "2022-11-28"
-    };
-
-    if (token && token.trim()) {
-      headers.Authorization = `Bearer ${token.trim()}`;
-    }
-
-    const response = await fetch(apiUrl, { signal: AbortSignal.timeout(15000), headers });
-
-    if (!response.ok) {
-      const { text: errText } = await readTextWithCap(response, 256 * 1024);
-      let errorMsg = `GitHub API retornou status ${response.status}`;
-      try {
-        const parsed = JSON.parse(errText);
-        errorMsg = parsed.message || errorMsg;
-      } catch {}
-
-      if (response.status === 404) {
-        errorMsg = `Repositório '${cleanRepo}' não encontrado ou é privado. Se for privado, configure GITHUB_TOKEN no ambiente do servidor.`;
-      } else if (response.status === 401 || response.status === 403) {
-        errorMsg = `Acesso negado ou limite de requisições do GitHub atingido. Configure GITHUB_TOKEN no ambiente do servidor.`;
-      }
-
-      return res.status(response.status).json({
-        success: false,
-        error: errorMsg,
-        repo: cleanRepo
-      });
-    }
-
-    const data: any = await response.json();
-    const allRuns = (data.workflow_runs || []).map((run: any) => {
-      const createdAt = new Date(run.created_at).getTime();
-      const updatedAt = new Date(run.updated_at).getTime();
-      const isCompleted = run.status === "completed";
-      const durationSeconds = isCompleted
-        ? Math.max(0, Math.floor((updatedAt - createdAt) / 1000))
-        : Math.max(0, Math.floor((Date.now() - createdAt) / 1000));
-
-      return {
-        id: run.id,
-        name: run.name,
-        display_title: run.display_title || run.head_commit?.message || "Deploy",
-        status: run.status, // queued, in_progress, completed
-        conclusion: run.conclusion, // success, failure, cancelled, null
-        html_url: run.html_url,
-        head_branch: run.head_branch,
-        head_sha: (run.head_sha || "").substring(0, 7),
-        created_at: run.created_at,
-        updated_at: run.updated_at,
-        durationSeconds,
-        actor: {
-          login: run.actor?.login || "desconhecido",
-          avatar_url: run.actor?.avatar_url || ""
-        },
-        commit: {
-          message: run.head_commit?.message || "Sem mensagem de commit",
-          author: run.head_commit?.author?.name || run.actor?.login || "Autor",
-          timestamp: run.head_commit?.timestamp || run.created_at
-        }
+  const task = (async (): Promise<{ status: number; body: Record<string, any> }> => {
+    try {
+      const hasToken = Boolean(token && token.trim());
+      const headers: Record<string, string> = {
+        Accept: "application/vnd.github+json",
+        "User-Agent": "PlayInfinity-Admin-Monitor",
+        "X-GitHub-Api-Version": "2022-11-28"
       };
-    });
 
-    // Build Android pulado pela trava não aparece no painel (pedido do
-    // Near): prova pelos jobs — build skipped ou decide ainda rodando
-    // some; só fica Android que realmente compilou/falhou. Consulta
-    // falhando deixa androidBuildRan=null e o filtro usa a heurística
-    // de duração/falha, nunca inventa build.
-    await Promise.all(allRuns.filter((r: any) => isAndroidWorkflow(r.name)).map(async (run: any) => {
-      try {
-        const jobsUrl = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}/actions/runs/${run.id}/jobs`;
-        const jobsRes = await fetch(jobsUrl, { signal: AbortSignal.timeout(15000), headers });
-        run.androidBuildRan = jobsRes.ok ? classifyAndroidJobs((await jobsRes.json()).jobs || []) : null;
-      } catch {
-        run.androidBuildRan = null;
+      if (hasToken) {
+        headers.Authorization = `Bearer ${token.trim()}`;
       }
-    }));
-    const runs = filterVisibleDeployRuns(allRuns).slice(0, 8);
-    const latestRun: any = pickLatestDeployRun(runs);
 
-    // Se houver deploy em andamento ou na fila, consultamos os jobs e steps em tempo real
-    let activeRunDetails: {
-      currentStepName: string | null;
-      steps: Array<{ name: string; status: string; conclusion: string | null }>;
-      estimatedRemainingSeconds: number;
-      estimatedProgressPercent: number;
-    } | null = null;
+      const response = await fetch(apiUrl, { signal: AbortSignal.timeout(15000), headers });
 
-    if (latestRun && (latestRun.status === "in_progress" || latestRun.status === "queued")) {
-      try {
-        const jobsUrl = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}/actions/runs/${latestRun.id}/jobs`;
-        const jobsRes = await fetch(jobsUrl, { signal: AbortSignal.timeout(15000), headers });
-        if (jobsRes.ok) {
-          const jobsData: any = await jobsRes.json();
-          for (const job of jobsData.jobs || []) {
-            if (job.status === "in_progress" || job.status === "queued" || (job.steps && job.steps.length > 0)) {
-              const mappedSteps = (job.steps || []).map((s: any) => ({
-                name: s.name,
-                status: s.status, // "queued", "in_progress", "completed"
-                conclusion: s.conclusion // "success", "failure", null
-              }));
-              const runningStep = mappedSteps.find((s: any) => s.status === "in_progress");
-              activeRunDetails = {
-                currentStepName: runningStep?.name || (job.status === "queued" ? "Aguardando runner do GitHub..." : null),
-                steps: mappedSteps,
-                estimatedRemainingSeconds: 0,
-                estimatedProgressPercent: 0
-              };
-              break;
-            }
+      if (!response.ok) {
+        const { text: errText } = await readTextWithCap(response, 256 * 1024);
+        let errorMsg = `GitHub API retornou status ${response.status}`;
+        try {
+          const parsed = JSON.parse(errText);
+          errorMsg = parsed.message || errorMsg;
+        } catch {}
+
+        const remaining = response.headers.get("x-ratelimit-remaining");
+        const resetSec = Number(response.headers.get("x-ratelimit-reset") || 0);
+        const isRateLimit =
+          response.status === 429 ||
+          (response.status === 403 && (remaining === "0" || /rate limit/i.test(errorMsg)));
+
+        if (isRateLimit) {
+          const resetMs = resetSec > 0 ? resetSec * 1000 : Date.now() + 5 * 60 * 1000;
+          githubRateLimitUntil = Math.min(resetMs, Date.now() + 65 * 60 * 1000);
+          if (cached) {
+            return { status: 200, body: { ...cached.payload, stale: true, rateLimited: true } };
           }
         }
-      } catch (jobErr) {
-        console.warn("[AdminOps] Falha ao consultar steps do run em progresso:", jobErr);
-      }
-    }
 
-    // Se a última execução falhou, buscamos os jobs para descobrir o passo exato do erro
-    let latestFailedJobStep: string | null = null;
-    if (latestRun && latestRun.conclusion === "failure") {
-      try {
-        const jobsUrl = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}/actions/runs/${latestRun.id}/jobs`;
-        const jobsRes = await fetch(jobsUrl, { signal: AbortSignal.timeout(15000), headers });
-        if (jobsRes.ok) {
-          const jobsData: any = await jobsRes.json();
-          for (const job of jobsData.jobs || []) {
-            if (job.conclusion === "failure") {
-              const failedStep = (job.steps || []).find((s: any) => s.conclusion === "failure");
-              if (failedStep) {
-                latestFailedJobStep = `Etapa com falha: "${failedStep.name}" (Job: ${job.name})`;
+        if (response.status === 404) {
+          errorMsg = `Repositório '${cleanRepo}' não encontrado ou é privado. Se for privado, configure GITHUB_TOKEN no ambiente do servidor.`;
+        } else if (response.status === 401 || response.status === 403) {
+          errorMsg = `Acesso negado ou limite de requisições do GitHub atingido. Configure GITHUB_TOKEN no ambiente do servidor.`;
+        }
+
+        return {
+          status: response.status,
+          body: {
+            success: false,
+            error: errorMsg,
+            repo: cleanRepo
+          }
+        };
+      }
+
+      const data: any = await response.json();
+      const allRuns = (data.workflow_runs || []).map((run: any) => {
+        const createdAt = new Date(run.created_at).getTime();
+        const updatedAt = new Date(run.updated_at).getTime();
+        const isCompleted = run.status === "completed";
+        const durationSeconds = isCompleted
+          ? Math.max(0, Math.floor((updatedAt - createdAt) / 1000))
+          : Math.max(0, Math.floor((Date.now() - createdAt) / 1000));
+
+        return {
+          id: run.id,
+          name: run.name,
+          display_title: run.display_title || run.head_commit?.message || "Deploy",
+          status: run.status, // queued, in_progress, completed
+          conclusion: run.conclusion, // success, failure, cancelled, null
+          html_url: run.html_url,
+          head_branch: run.head_branch,
+          head_sha: (run.head_sha || "").substring(0, 7),
+          created_at: run.created_at,
+          updated_at: run.updated_at,
+          durationSeconds,
+          actor: {
+            login: run.actor?.login || "desconhecido",
+            avatar_url: run.actor?.avatar_url || ""
+          },
+          commit: {
+            message: run.head_commit?.message || "Sem mensagem de commit",
+            author: run.head_commit?.author?.name || run.actor?.login || "Autor",
+            timestamp: run.head_commit?.timestamp || run.created_at
+          }
+        };
+      });
+
+      // Build Android pulado pela trava não aparece no painel (pedido do
+      // Near): prova pelos jobs — build skipped ou decide ainda rodando
+      // some; só fica Android que realmente compilou/falhou. Runs concluídos
+      // são cacheados (imutáveis) para não queimar a cota do GitHub a cada poll.
+      const androidRuns = allRuns.filter((r: any) => isAndroidWorkflow(r.name));
+      let uncachedProbes = 0;
+      await Promise.all(androidRuns.map(async (run: any) => {
+        if (run.status === "completed" && githubAndroidJobsCache.has(run.id)) {
+          run.androidBuildRan = githubAndroidJobsCache.get(run.id)!;
+          return;
+        }
+        // Sem GITHUB_TOKEN, runs concluídos rápidos (<=45s) com sucesso já são
+        // classificados como pulados pela heurística de filterVisibleDeployRuns
+        // sem gastar cota de /jobs.
+        if (!hasToken && run.status === "completed" && run.conclusion === "success" && run.durationSeconds <= 45) {
+          run.androidBuildRan = null;
+          return;
+        }
+        if (!hasToken && uncachedProbes >= 3) {
+          run.androidBuildRan = null;
+          return;
+        }
+        uncachedProbes++;
+        try {
+          const jobsUrl = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}/actions/runs/${run.id}/jobs`;
+          const jobsRes = await fetch(jobsUrl, { signal: AbortSignal.timeout(15000), headers });
+          const classified = jobsRes.ok ? classifyAndroidJobs((await jobsRes.json()).jobs || []) : null;
+          run.androidBuildRan = classified;
+          if (run.status === "completed" && classified !== null) {
+            rememberAndroidJobClassification(run.id, classified);
+          }
+        } catch {
+          run.androidBuildRan = null;
+        }
+      }));
+      const runs = filterVisibleDeployRuns(allRuns).slice(0, 8);
+      const latestRun: any = pickLatestDeployRun(runs);
+
+      // Se houver deploy em andamento ou na fila, consultamos os jobs e steps em tempo real
+      let activeRunDetails: {
+        currentStepName: string | null;
+        steps: Array<{ name: string; status: string; conclusion: string | null }>;
+        estimatedRemainingSeconds: number;
+        estimatedProgressPercent: number;
+      } | null = null;
+
+      if (latestRun && (latestRun.status === "in_progress" || latestRun.status === "queued")) {
+        try {
+          const jobsUrl = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}/actions/runs/${latestRun.id}/jobs`;
+          const jobsRes = await fetch(jobsUrl, { signal: AbortSignal.timeout(15000), headers });
+          if (jobsRes.ok) {
+            const jobsData: any = await jobsRes.json();
+            for (const job of jobsData.jobs || []) {
+              if (job.status === "in_progress" || job.status === "queued" || (job.steps && job.steps.length > 0)) {
+                const mappedSteps = (job.steps || []).map((s: any) => ({
+                  name: s.name,
+                  status: s.status, // "queued", "in_progress", "completed"
+                  conclusion: s.conclusion // "success", "failure", null
+                }));
+                const runningStep = mappedSteps.find((s: any) => s.status === "in_progress");
+                activeRunDetails = {
+                  currentStepName: runningStep?.name || (job.status === "queued" ? "Aguardando runner do GitHub..." : null),
+                  steps: mappedSteps,
+                  estimatedRemainingSeconds: 0,
+                  estimatedProgressPercent: 0
+                };
+                break;
               }
             }
           }
+        } catch (jobErr) {
+          console.warn("[AdminOps] Falha ao consultar steps do run em progresso:", jobErr);
         }
-      } catch (jobErr) {
-        console.warn("[AdminOps] Falha ao consultar jobs do run:", jobErr);
       }
+
+      // Se a última execução falhou, buscamos os jobs para descobrir o passo exato do erro
+      let latestFailedJobStep: string | null = null;
+      if (latestRun && latestRun.conclusion === "failure") {
+        try {
+          const jobsUrl = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}/actions/runs/${latestRun.id}/jobs`;
+          const jobsRes = await fetch(jobsUrl, { signal: AbortSignal.timeout(15000), headers });
+          if (jobsRes.ok) {
+            const jobsData: any = await jobsRes.json();
+            for (const job of jobsData.jobs || []) {
+              if (job.conclusion === "failure") {
+                const failedStep = (job.steps || []).find((s: any) => s.conclusion === "failure");
+                if (failedStep) {
+                  latestFailedJobStep = `Etapa com falha: "${failedStep.name}" (Job: ${job.name})`;
+                }
+              }
+            }
+          }
+        } catch (jobErr) {
+          console.warn("[AdminOps] Falha ao consultar jobs do run:", jobErr);
+        }
+      }
+
+      // Calcular média histórica de deploys com sucesso para estimar tempo restante
+      const successfulRuns = runs.filter((r: any) => isDeployWorkflow(r.name) && r.status === "completed" && r.conclusion === "success" && r.durationSeconds >= 20);
+      const averageDurationSeconds = successfulRuns.length > 0
+        ? Math.round(successfulRuns.reduce((acc: number, r: any) => acc + r.durationSeconds, 0) / successfulRuns.length)
+        : 85; // Média de ~85 segundos padrão
+
+      if (activeRunDetails && latestRun) {
+        const elapsed = latestRun.durationSeconds;
+        activeRunDetails.estimatedRemainingSeconds = Math.max(5, averageDurationSeconds - elapsed);
+        activeRunDetails.estimatedProgressPercent = latestRun.status === "queued"
+          ? 5
+          : Math.min(95, Math.max(8, Math.round((elapsed / averageDurationSeconds) * 100)));
+      }
+
+      const payload = {
+        success: true,
+        repo: cleanRepo,
+        total_count: data.total_count || runs.length,
+        runs,
+        latestFailedJobStep,
+        averageDurationSeconds,
+        activeRunDetails
+      };
+      const isRunning = Boolean(latestRun && (latestRun.status === "in_progress" || latestRun.status === "queued"));
+      const ttlMs = isRunning ? 12_000 : (hasToken ? 20_000 : 60_000);
+      if (githubRunsCache.size >= 16) {
+        const oldest = githubRunsCache.keys().next().value;
+        if (oldest !== undefined) githubRunsCache.delete(oldest);
+      }
+      githubRunsCache.set(cleanRepo, { payload, cachedAt: Date.now(), expiresAt: Date.now() + ttlMs });
+
+      return { status: 200, body: payload };
+    } catch (fetchErr: any) {
+      if (cached) {
+        return { status: 200, body: { ...cached.payload, stale: true } };
+      }
+      return {
+        status: 500,
+        body: {
+          success: false,
+          error: `Falha ao conectar na API do GitHub: ${fetchErr?.message || "Erro desconhecido"}`
+        }
+      };
     }
+  })();
 
-    // Calcular média histórica de deploys com sucesso para estimar tempo restante
-    const successfulRuns = runs.filter((r: any) => isDeployWorkflow(r.name) && r.status === "completed" && r.conclusion === "success" && r.durationSeconds >= 20);
-    const averageDurationSeconds = successfulRuns.length > 0
-      ? Math.round(successfulRuns.reduce((acc: number, r: any) => acc + r.durationSeconds, 0) / successfulRuns.length)
-      : 85; // Média de ~85 segundos padrão
-
-    if (activeRunDetails && latestRun) {
-      const elapsed = latestRun.durationSeconds;
-      activeRunDetails.estimatedRemainingSeconds = Math.max(5, averageDurationSeconds - elapsed);
-      activeRunDetails.estimatedProgressPercent = latestRun.status === "queued"
-        ? 5
-        : Math.min(95, Math.max(8, Math.round((elapsed / averageDurationSeconds) * 100)));
+  githubRunsInflight.set(cleanRepo, task);
+  try {
+    const result = await task;
+    return res.status(result.status).json(result.body);
+  } finally {
+    if (githubRunsInflight.get(cleanRepo) === task) {
+      githubRunsInflight.delete(cleanRepo);
     }
-
-    return res.json({
-      success: true,
-      repo: cleanRepo,
-      total_count: data.total_count || runs.length,
-      runs,
-      latestFailedJobStep,
-      averageDurationSeconds,
-      activeRunDetails
-    });
-  } catch (fetchErr: any) {
-    return res.status(500).json({
-      success: false,
-      error: `Falha ao conectar na API do GitHub: ${fetchErr?.message || "Erro desconhecido"}`
-    });
   }
 });
 
@@ -1521,6 +1634,7 @@ adminOpsRouter.post("/github-trigger", async (req: Request, res: Response) => {
       });
 
       if (response.status === 204) {
+        githubRunsCache.delete(cleanRepo);
         return res.json({
           success: true,
           message: `Deploy disparado com sucesso via workflow '${wf}' na branch '${branch}'!`

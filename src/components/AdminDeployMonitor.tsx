@@ -281,18 +281,21 @@ export function AdminDeployMonitor() {
     }
   };
 
+  const isDeployRunning = (() => {
+    const active = pickLatestDeployRun(githubData?.runs || []);
+    return active?.status === "in_progress" || active?.status === "queued";
+  })();
+
   // Ticker de 1 segundo para atualizar o cronômetro e a barra de progresso em tempo real quando houver deploy em andamento
   useEffect(() => {
-    const active = pickLatestDeployRun(githubData?.runs || []);
-    const isRunning = active?.status === "in_progress" || active?.status === "queued";
-    if (!isRunning) return;
+    if (!isDeployRunning) return;
 
     const timer = setInterval(() => {
       setCurrentTime(Date.now());
     }, 1000);
 
     return () => clearInterval(timer);
-  }, [githubData?.runs]);
+  }, [isDeployRunning]);
 
   // Ações da VPS e Terminal Modal
   const [actionLoading, setActionLoading] = useState<string | null>(null);
@@ -396,25 +399,27 @@ export function AdminDeployMonitor() {
     }
   }, [githubRepo]);
 
-  // Carregamento inicial e auto-refresh periódico
+  // Carregamento inicial (montagem / troca de repo)
   useEffect(() => {
     fetchVpsData();
     fetchGithubRuns();
     fetchBotLogs();
+  }, [fetchVpsData, fetchGithubRuns, fetchBotLogs]);
 
-    // Se o deploy estiver em execução na fila ou rodando, acelera para 4s para acompanhar os steps
-    const active = pickLatestDeployRun(githubData?.runs || []);
-    const isRunning = active?.status === "in_progress" || active?.status === "queued";
-    const intervalMs = isRunning ? 4000 : 10000;
+  // Auto-refresh periódico — usa booleano estável em vez de githubData?.runs
+  // nas deps para não criar loop infinito de requisições a cada resposta.
+  useEffect(() => {
+    const intervalMs = isDeployRunning ? 10000 : 30000;
 
     const interval = setInterval(() => {
+      if (document.hidden) return;
       fetchVpsData();
       fetchGithubRuns();
       fetchBotLogs();
     }, intervalMs);
 
     return () => clearInterval(interval);
-  }, [fetchVpsData, fetchGithubRuns, fetchBotLogs, githubData?.runs]);
+  }, [fetchVpsData, fetchGithubRuns, fetchBotLogs, isDeployRunning]);
 
   // Executar ação de manutenção na VPS (Reiniciar, Git pull & build)
   const handleVpsAction = async (action: "restart-all" | "reload-all" | "restart-proxy" | "restart-app" | "reload-app" | "git-pull-build", title: string) => {

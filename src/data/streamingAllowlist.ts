@@ -117,6 +117,7 @@ export const ALLOWED_LIVE_STREAMING_DOMAINS: string[] = [
   "vizer.golf",
   "vizer.city",
   "vizer.futbol",
+  "vizer.guru",
   "cdn8embed.xyz",
   "playerembedcanais.site",
   "cdn10embed.xyz",

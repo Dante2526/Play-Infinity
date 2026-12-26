@@ -2,7 +2,7 @@
 """
 Duplo-check TMDB IDs pra filmes do vizer-catalog que não têm TMDB ID.
 
-Método 1 (PRINCIPAL): Scrapear a página do filme no www.vizer.futbol
+Método 1 (PRINCIPAL): Scrapear a página do filme no www.vizer.guru
   → extrair data-tmdb-id do HTML
   → atualizar o filme com esse TMDB ID
 
@@ -31,7 +31,7 @@ HEADERS = {
 def fetch_tmdb_id_from_movie_page(video_id, slug, audio):
     """Scrapeia a página do filme no vizer e extrai data-tmdb-id."""
     audio_lower = 'dublado' if 'dub' in audio.lower() else 'legendado' if 'leg' in audio.lower() else audio.lower()
-    url = f"https://www.vizer.futbol/filmes/online/{slug}-{audio_lower}-{video_id}/"
+    url = f"https://www.vizer.guru/filmes/online/{slug}-{audio_lower}-{video_id}/"
     req = urllib.request.Request(url, headers=HEADERS)
     try:
         with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
