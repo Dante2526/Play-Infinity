@@ -33,8 +33,9 @@ test('auth: onAuth null e troca de uid derrubam playback e limpam concessão', (
   assert.match(app, /setPlayerModal\(\(prev\) => \(\{ \.\.\.prev, isOpen: false, partyCode: undefined \}\)\);\s*\n\s*setIsPaywallOpen\(false\);/);
   assert.match(app, /const accountChanged = previousUid !== null && previousUid !== \(user\?\.uid \?\? null\);/);
   assert.match(app, /if \(!user \|\| accountChanged\) \{\s*\n\s*teardownPlaybackForAccountChange\(\);/);
-  // Troca direta limpa local da conta anterior antes de baixar a nova.
-  assert.match(app, /if \(accountChanged && user\) \{[\s\S]*?clearLocalUserData\(\);/);
+  // Troca direta (ou conta entrante diferente da quarentena do boot)
+  // limpa local da conta anterior antes de baixar a nova.
+  assert.match(app, /if \(\(accountChanged && user\) \|\| quarantinedOtherAccount\) \{[\s\S]*?clearLocalUserData\(\);/);
 });
 
 test('auth: revogada fecha Live antes do signOut (mesmo se ele falhar)', () => {

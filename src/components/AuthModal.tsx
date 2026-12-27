@@ -3,7 +3,7 @@ import { X, Lock, Mail, AlertCircle, User } from "lucide-react";
 import { createUserWithEmailAndPassword, signInWithEmailAndPassword, signOut, updateProfile, sendPasswordResetEmail, deleteUser } from "firebase/auth";
 import { doc, getDoc, setDoc } from "firebase/firestore";
 import { auth, db } from "../services/firebase";
-import { clearLocalUserData } from "../utils/safeStorage";
+import { clearLocalUserData, shouldClearLocalBeforeLogin } from "../utils/safeStorage";
 import { clearLocalPlaybackHistoryState } from "../services/playbackHistory";
 import { clearLocalWatchedEpisodesState } from "../services/watchedEpisodes";
 import { reportAppError } from "./GlobalErrorModal";
@@ -134,10 +134,19 @@ export function AuthModal({ isOpen, onClose, isDismissible = true }: AuthModalPr
         // localStorage, que o fetchFavoritesFromCloud() mesclava pra conta nova
         // (e sincronizava pro Firestore dela via syncFavoritesToCloud).
         // Reset em memória junto: cache/dirty dos serviços não pode
-        // ressuscitar histórico/watched da conta anterior.
-        clearLocalUserData();
-        clearLocalPlaybackHistoryState();
-        clearLocalWatchedEpisodesState();
+        // ressuscitar histórico/watched da conta anterior. EXCEÇÃO:
+        // relogin da mesma conta preserva o local em quarentena
+        // (progresso que só existe no aparelho, nuvem congelada por
+        // quota — 2026-12-26); uid trocado com mesmo e-mail é limpo
+        // pelo App ao detectar a conta entrante.
+        if (shouldClearLocalBeforeLogin({
+          lastEmail: localStorage.getItem("playinfinity_last_email"),
+          email,
+        })) {
+          clearLocalUserData();
+          clearLocalPlaybackHistoryState();
+          clearLocalWatchedEpisodesState();
+        }
 
         const userCred = await signInWithEmailAndPassword(auth, email.trim(), password);
         // Verifica se a conta ainda existe no Firestore (não foi revogada/excluída)

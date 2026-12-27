@@ -4,6 +4,7 @@ import {
   INITIAL_RELEASE_WATCH,
   advanceReleaseWatch,
   fetchServerRelease,
+  shouldSilentReloadForUpdate,
   type ReleaseWatchState,
 } from "../services/appUpdateCheck";
 import { safeSessionStorage } from "../utils/safeStorage";
@@ -16,19 +17,45 @@ import { safeSessionStorage } from "../utils/safeStorage";
  * - Poll de 5 min + leitura ao voltar para primeiro plano.
  * - Release nova confirmada: banner discreto com "Atualizar" (reload
  *   busca index.html no-store + assets com hash novos).
- * - Se o usuário ignorar e mandar o app para segundo plano sem vídeo
- *   tocando, recarrega em silêncio: ao voltar, já está na versão nova.
+ * - Se o usuário ignorar e mandar o app para segundo plano sem player
+ *   aberto (pausado conta como aberto), recarrega em silêncio: ao
+ *   voltar, já está na versão nova. Aba do admin e aba do filme no
+ *   mesmo navegador são independentes: recarregar uma não derruba a
+ *   outra.
  * - Dispensar vale só para aquela release, nesta sessão.
  */
 
 const POLL_MS = 5 * 60 * 1000;
 const DISMISS_KEY = "playinfinity_dismiss_web_update_release";
 
+function hasOpenPlayer(): boolean {
+  try {
+    // Sinal do App: playerModal.isOpen || Live aberto (tocando,
+    // pausado, carregando ou em erro). É ele que separa a aba de
+    // reprodução da aba do admin no mesmo navegador/conta: recarregar
+    // o admin p/ pegar o deploy não pode derrubar o filme pausado
+    // na outra aba (2026-12-26).
+    if (document.body?.classList.contains("player-overlay-active")) return true;
+    if (document.body?.classList.contains("live-player-open")) return true;
+    // Skin VOD montada (mini-player/PiP inclusive).
+    return document.querySelector('[data-player-open="true"]') !== null;
+  } catch {
+    return true;
+  }
+}
+
 function hasPlayingVideo(): boolean {
   try {
-    if (Array.from(document.querySelectorAll("video")).some(
+    return Array.from(document.querySelectorAll("video")).some(
       (v) => !v.paused && !v.ended && v.readyState > 2
-    )) return true;
+    );
+  } catch {
+    return true;
+  }
+}
+
+function hasPlayerIframe(): boolean {
+  try {
     // O player VOD toca dentro de iframe (skin): o <video> dele não está
     // neste documento. Qualquer iframe presente adia o reload silencioso
     // — trocar o bundle no meio do filme perde a sessão de reprodução.
@@ -74,8 +101,16 @@ export function WebUpdateBanner() {
     const onVisibility = () => {
       if (document.visibilityState === "visible") {
         check();
-      } else if (confirmedRef.current && confirmedRef.current !== dismissedRef.current && !hasPlayingVideo()) {
-        // Segundo plano sem playback: troca o bundle sem interromper nada.
+      } else if (shouldSilentReloadForUpdate({
+        confirmed: confirmedRef.current,
+        dismissed: dismissedRef.current,
+        playerOpen: hasOpenPlayer(),
+        videoPlaying: hasPlayingVideo(),
+        playerIframePresent: hasPlayerIframe(),
+      })) {
+        // Segundo plano sem player aberto: troca o bundle sem
+        // interromper nada. Com filme aberto (mesmo pausado), nunca:
+        // quem recarrega é só a aba que o dono recarregou (admin).
         window.location.reload();
       }
     };

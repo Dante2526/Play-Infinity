@@ -57,6 +57,40 @@ export function advanceReleaseWatch(
   return { ...state, candidate: current };
 }
 
+export interface SilentReloadSignals {
+  /** Release nova confirmada (duas leituras seguidas). */
+  confirmed: string | null;
+  /** Release dispensada pelo usuário nesta sessão. */
+  dismissed: string | null;
+  /**
+   * Player VOD/Live aberto nesta aba — tocando, pausado, carregando ou
+   * em tela de erro. Pausado NÃO é ocioso: o dono troca p/ a aba do
+   * admin (mesma conta, mesmo Chrome) p/ recarregar o painel e o
+   * filme pausado na outra aba não pode recarregar junto (2026-12-26).
+   */
+  playerOpen: boolean;
+  /** Algum <video> tocando fora do player (ex.: prévia do hero). */
+  videoPlaying: boolean;
+  /** Iframe de player presente (skin VOD toca dentro de iframe). */
+  playerIframePresent: boolean;
+}
+
+/**
+ * Reload silencioso ao ir p/ segundo plano só sem sessão de
+ * reprodução aberta nesta aba. Antes a trava era só "vídeo tocando
+ * ou iframe presente": filme pausado em <video> nativo (offline/
+ * download), modal ainda carregando (sem iframe/skin) ou em erro
+ * recarregavam junto quando o dono mexia na outra aba.
+ */
+export function shouldSilentReloadForUpdate(signals: SilentReloadSignals): boolean {
+  if (!signals.confirmed) return false;
+  if (signals.confirmed === signals.dismissed) return false;
+  if (signals.playerOpen) return false;
+  if (signals.videoPlaying) return false;
+  if (signals.playerIframePresent) return false;
+  return true;
+}
+
 /** Lê a release em produção; null em qualquer falha (rede fora etc.). */
 export async function fetchServerRelease(): Promise<string | null> {
   try {

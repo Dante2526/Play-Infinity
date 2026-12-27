@@ -1681,6 +1681,18 @@ if (typeof window !== "undefined") {
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "hidden") doFlush();
   });
+  // Outra aba do mesmo navegador/conta (ex.: admin + filme no Chrome)
+  // salvou progresso: o evento `storage` só dispara nas OUTRAS abas.
+  // Sem isto, o Continue desta aba seguia com o card velho (30min) e
+  // o clique retomava nele mesmo com o store já em 50min. getStore()
+  // relê o raw mudado; aqui só avisamos as superfícies p/ reconstruir.
+  window.addEventListener("storage", (e) => {
+    if (!e.key) return;
+    if (e.key === STORAGE_KEY || e.key.startsWith(`${STORAGE_KEY}__p_`) ||
+        e.key === DELETED_STORAGE_KEY || e.key.startsWith(`${DELETED_STORAGE_KEY}__p_`)) {
+      try { window.dispatchEvent(new CustomEvent("playinfinity:history_updated")); } catch {}
+    }
+  });
 }
 
 /**

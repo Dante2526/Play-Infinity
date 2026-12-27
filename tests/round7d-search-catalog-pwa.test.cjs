@@ -67,7 +67,11 @@ test('home sem fileira Kids duplicada e morto confirmado fora do catálogo', () 
 test('update banner não recarrega com iframe do player nem após dispensar', () => {
   const banner = read('src/components/WebUpdateBanner.tsx');
   assert.match(banner, /querySelector\("iframe"\)/);
-  assert.match(banner, /confirmedRef\.current !== dismissedRef\.current/);
+  // Decisão pura: dispensado não recarrega e player aberto (pausado
+  // inclusive) nunca recarrega junto com a outra aba (2026-12-26).
+  assert.match(banner, /shouldSilentReloadForUpdate\(\{/);
+  assert.match(banner, /dismissed: dismissedRef\.current/);
+  assert.match(banner, /playerOpen: hasOpenPlayer\(\)/);
   assert.match(banner, /checkingRef/);
 });
 

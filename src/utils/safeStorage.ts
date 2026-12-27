@@ -70,6 +70,54 @@ export const safeSessionStorage = {
   }
 };
 
+/** Último uid logado neste navegador (quarentena do local no boot). */
+export const LAST_UID_STORAGE_KEY = "playinfinity_last_uid";
+
+/**
+ * Boot com auth null NÃO apaga o local de quem estava logado: duas
+ * abas inicializando Auth (admin + filme, mesma conta) podem emitir
+ * null transitório, e apagar histórico+dirty aqui destruía o
+ * progresso que só existia no aparelho (nuvem congelada por quota
+ * devolvia o ponto antigo no relogin — 2026-12-26). Logout explícito
+ * já limpa antes do signOut (UserProfilePage/AuthModal); sessão que
+ * cai NO MEIO da execução (hadSessionThisRun) segue limpando.
+ */
+export function shouldPreserveLocalOnAuthNull(input: {
+  hadSessionThisRun: boolean;
+  wasLoggedIn: boolean;
+}): boolean {
+  return !input.hadSessionThisRun && input.wasLoggedIn;
+}
+
+/**
+ * Local preservado no boot só volta p/ a MESMA conta: uid entrante
+ * diferente do último logado limpa antes de qualquer fetch/merge.
+ * Sem lastUid gravado (legado) não limpa — merge por uid do
+ * histórico já descarta item de outra conta.
+ */
+export function shouldClearLocalForIncomingUser(input: {
+  lastUid: string | null | undefined;
+  uid: string | null | undefined;
+}): boolean {
+  return Boolean(input.lastUid && input.uid && input.lastUid !== input.uid);
+}
+
+/**
+ * Login manual da MESMA conta não limpa o local antes: o progresso
+ * em quarentena (auth null transitório + nuvem congelada por quota)
+ * só existe no aparelho e o merge pós-login precisa dele. E-mail
+ * diferente (ou sem último e-mail) limpa como antes; mesmo e-mail
+ * com uid trocado é pego depois pelo shouldClearLocalForIncomingUser.
+ */
+export function shouldClearLocalBeforeLogin(input: {
+  lastEmail: string | null | undefined;
+  email: string | null | undefined;
+}): boolean {
+  const last = (input.lastEmail || "").trim().toLowerCase();
+  const next = (input.email || "").trim().toLowerCase();
+  return !last || !next || last !== next;
+}
+
 export function clearLocalUserData() {
   // Chaves REAIS lidas/escritas pelos serviços (verificar ao adicionar novos
   // serviços com estado local). favorite_timestamps e deleted_history ficavam
@@ -78,6 +126,7 @@ export function clearLocalUserData() {
   // deletado filtrando o histórico baixado da nuvem da conta nova).
   const keysToRemove = [
     "playinfinity_logged_in",
+    "playinfinity_last_uid",
     "playinfinity_cached_subscription",
     "playinfinity_playback_history",
     "playinfinity_deleted_history",

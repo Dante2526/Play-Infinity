@@ -78,7 +78,7 @@ import { onAuthStateChanged, User, signOut } from "firebase/auth";
 import { doc, onSnapshot, updateDoc } from "firebase/firestore";
 import { auth, db } from "./services/firebase";
 import { isAiStudioOrDevEnvironment } from "./utils/envUtils";
-import { safeSessionStorage, safeLocalStorage, clearLocalUserData } from "./utils/safeStorage";
+import { safeSessionStorage, safeLocalStorage, clearLocalUserData, LAST_UID_STORAGE_KEY, shouldPreserveLocalOnAuthNull, shouldClearLocalForIncomingUser } from "./utils/safeStorage";
 import { useSmartTV } from "./hooks/useSmartTV";
 import { isSmartTvRuntime, isSmartTvUserAgent } from "./utils/smartTvKeys";
 import { Capacitor } from "@capacitor/core";
@@ -1220,7 +1220,14 @@ export default function App() {
         teardownPlaybackForAccountChange();
         if (hadSessionThisRun) clearDownloadsOnLogout();
       }
-      if (accountChanged && user) {
+      // Boot com null preservou o local em quarentena (ver abaixo):
+      // se quem entra é OUTRA conta, limpa antes de baixar/mesclar.
+      const quarantinedOtherAccount = Boolean(user) && !hadSessionThisRun &&
+        shouldClearLocalForIncomingUser({
+          lastUid: localStorage.getItem(LAST_UID_STORAGE_KEY),
+          uid: user?.uid,
+        });
+      if ((accountChanged && user) || quarantinedOtherAccount) {
         // Troca direta: limpa o local da conta anterior antes de
         // baixar o da nova (favoritos/custom Live inclusos).
         clearLocalUserData();
@@ -1235,6 +1242,7 @@ export default function App() {
       setIsAuthInitialized(true);
       if (user) {
         localStorage.setItem("playinfinity_logged_in", "true");
+        localStorage.setItem(LAST_UID_STORAGE_KEY, user.uid);
         // O registro de push agora é coordenado pelo NotificationPermissionGate
         // (modal educativo que respeita quem recusou). O prompt direto do
         // navegador aqui no login era invasivo e não explicava o valor.
@@ -1262,6 +1270,15 @@ export default function App() {
         // agora — apagaria a lista de downloads que o modo local
         // offline vai tocar. Se a rede voltar e seguir sem sessão,
         // o próximo evento de auth (ou login) limpa normalmente.
+        setUserDisplayName("");
+      } else if (shouldPreserveLocalOnAuthNull({ hadSessionThisRun, wasLoggedIn })) {
+        // Boot com null de quem estava logado (duas abas inicializando
+        // Auth: admin + filme, mesma conta): NÃO apagar histórico/
+        // dirty locais — o progresso de hoje pode existir só no
+        // aparelho (nuvem congelada por quota) e o relogin da mesma
+        // conta mescla e reenvia. Outra conta entrando limpa acima
+        // (quarantinedOtherAccount); logout explícito já limpou
+        // antes do signOut e cai aqui com hadSessionThisRun.
         setUserDisplayName("");
       } else {
         setUserDisplayName("");

@@ -114,6 +114,32 @@ export function findHistoryEntry<T extends ResumeHistoryLike>(
   }) || null;
 }
 
+/**
+ * Posição explícita VELHA não vence histórico fresco mais avançado do
+ * mesmo título/episódio: o card do Continue carrega o currentTime de
+ * quando a fileira montou; se o dono assistiu mais (outra aba, mesma
+ * conta) e o store já está em 50min, clicar no card velho de 30min
+ * retomava em 30 (2026-12-26). Explícito 0 (reassistir do início) e
+ * explícito à frente do histórico seguem respeitados; episódio
+ * diferente do salvo também (grade é escolha do usuário).
+ */
+export function fresherHistoryResumeTime(
+  history: ResumeHistoryLike | null | undefined,
+  requested: { season?: number; episode?: number; initialTime?: number },
+): number | null {
+  const explicit = Number(requested.initialTime);
+  if (!history || !Number.isFinite(explicit) || explicit <= 0) return null;
+  if (isResumeCompleted(history)) return null;
+  const histSeason = Number(history.season) || undefined;
+  const histEpisode = Number(history.episode) || undefined;
+  if (histSeason && histEpisode && requested.season && requested.episode &&
+      (histSeason !== requested.season || histEpisode !== requested.episode)) {
+    return null;
+  }
+  const saved = Number(history.currentTime) || 0;
+  return saved > explicit + 30 ? saved : null;
+}
+
 export interface ResumeTarget {
   season?: number;
   episode?: number;
@@ -146,11 +172,15 @@ export function resolveResumeTarget(
   },
 ): ResumeTarget {
   if (requested.initialTime !== undefined && requested.initialTime !== null) {
+    const fresher = fresherHistoryResumeTime(history, requested);
     return {
       season: requested.season,
       episode: requested.episode,
-      initialTime: requested.initialTime > 0 ? applyResumeRewind(requested.initialTime) : 0,
-      kind: "explicit",
+      initialTime: fresher !== null
+        ? applyResumeRewind(fresher)
+        : requested.initialTime > 0 ? applyResumeRewind(requested.initialTime) : 0,
+      ...(fresher !== null && history?.serverKey ? { serverKey: history.serverKey } : {}),
+      kind: fresher !== null ? "resume" : "explicit",
     };
   }
   if (!history) {
@@ -228,11 +258,14 @@ export function resolveOfflineResumeTarget(
   },
 ): ResumeTarget {
   if (requested.initialTime !== undefined && requested.initialTime !== null) {
+    const fresher = fresherHistoryResumeTime(history, requested);
     return {
       season: requested.season,
       episode: requested.episode,
-      initialTime: requested.initialTime > 0 ? applyResumeRewind(requested.initialTime) : 0,
-      kind: "explicit",
+      initialTime: fresher !== null
+        ? applyResumeRewind(fresher)
+        : requested.initialTime > 0 ? applyResumeRewind(requested.initialTime) : 0,
+      kind: fresher !== null ? "resume" : "explicit",
     };
   }
   const isSeries = requested.mediaType === "series" ||
