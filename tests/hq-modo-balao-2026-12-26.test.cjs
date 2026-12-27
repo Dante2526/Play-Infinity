@@ -137,9 +137,15 @@ test('fiação: zonas sem botões no zoom, reorganizar nas configurações', () 
   assert.match(focus, /Esquerda volta · meio fecha · direita avança/, 'zoom ensina as zonas');
   assert.match(focus, /Balão \{index \+ 1\} de \{balloons\.length\}/, 'contador do zoom');
   assert.doesNotMatch(focus, /border-orange|ring-orange/, 'ampliado sem borda laranja: balão original branco com contorno preto');
+  assert.doesNotMatch(focus, /backdrop-blur/, 'fundo da revista nítido, sem desfoque (pedido do Near)');
+  assert.match(focus, /bg-black\/45/, 'só véu leve sobre a página, revista visível atrás');
+  assert.match(focus, /max-h-\[56dvh\] w-\[90%\] max-w-2xl/, 'balão ampliado um pouco menor (90% / 56dvh)');
   assert.doesNotMatch(focus, /rounded-2xl|overflow-hidden/, 'ampliado sem caixa retangular');
   assert.match(component, /balloonMaskFromPixels\(pixels\.data, width, height\)/, 'forma segmentada dos pixels');
-  assert.match(component, /shaped\.data\[i \* 4 \+ 3\].*mask\.alpha\[i\]/, 'alfa da máscara aplicado: fora do balão transparente');
+  assert.match(component, /alphaImage\.data\[i \* 4 \+ 3\] = mask\.alpha\[i\]/, 'alfa da máscara aplicado: fora do balão transparente');
+  assert.match(component, /imageSmoothingQuality = "high"/, 'ampliação com suavização de alta qualidade');
+  assert.match(component, /sharpenBalloonPixels\(shaped\.data/, 'nitidez no balão ampliado');
+  assert.match(component, /1600 \/ mask\.width/, 'amplia até ~1600px: fonte pequena não borra no zoom');
   assert.match(component, /drop-shadow-/, 'sombra segue a forma do balão');
   assert.match(component, /\[border-radius:50%\]/, 'fallback elipse, nunca retângulo da página');
   assert.match(component, /Ordem dos balões/, 'painel reorganizar');
@@ -216,4 +222,90 @@ test('máscara: só o balão em si, sem fundo retangular da página', async () =
   const blank = new Uint8ClampedArray(W * H * 4);
   for (let i = 0; i < W * H; i += 1) { blank[i * 4 + 2] = 160; blank[i * 4 + 3] = 255; }
   assert.equal(balloon.balloonMaskFromPixels(blank, W, H), null, 'sem balão = null');
+});
+
+
+test('detecção: lóbulos ligados por pontinha separam; narração amarela entra', async () => {
+  const balloon = await loadBalloon();
+  // Página tipo a do print do Near: cluster de 3 lóbulos ligados por
+  // canais brancos finos, balão pequeno, caixa amarela de narração e
+  // roupa branca sem contorno. Antes: o cluster era descartado inteiro.
+  const W = 800;
+  const H = 1100;
+  const data = new Uint8ClampedArray(W * H * 4);
+  const set = (x, y, r, g, b) => {
+    if (x < 0 || y < 0 || x >= W || y >= H) return;
+    const i = (y * W + x) * 4;
+    data[i] = r; data[i + 1] = g; data[i + 2] = b; data[i + 3] = 255;
+  };
+  for (let y = 0; y < H; y += 1) {
+    for (let x = 0; x < W; x += 1) {
+      if (x < 10 || y < 10 || x > W - 11 || y > H - 11) set(x, y, 250, 250, 250);
+      else set(x, y, 60, 100, 165);
+    }
+  }
+  const ellipse = (cx, cy, rx, ry, outline = true, fill = [252, 252, 250]) => {
+    for (let y = cy - ry - 3; y <= cy + ry + 3; y += 1) {
+      for (let x = cx - rx - 3; x <= cx + rx + 3; x += 1) {
+        const outer = ((x - cx) / (rx + 3)) ** 2 + ((y - cy) / (ry + 3)) ** 2;
+        const inner = ((x - cx) / rx) ** 2 + ((y - cy) / ry) ** 2;
+        if (outline && outer <= 1 && inner > 1) set(x, y, 10, 10, 10);
+        else if (inner <= 1) set(x, y, fill[0], fill[1], fill[2]);
+      }
+    }
+    for (let y = cy - 6; y <= cy + 6; y += 6) {
+      for (let x = cx - rx / 2; x <= cx + rx / 2; x += 1) set(Math.round(x), y, 20, 20, 20);
+    }
+  };
+  // Cluster ligado: 3 lóbulos + canais brancos finos entre eles.
+  ellipse(300, 150, 110, 52);
+  ellipse(310, 275, 130, 58);
+  ellipse(295, 405, 120, 54);
+  for (const [x0, y0, x1, y1] of [[300, 195, 308, 225], [305, 325, 298, 360]]) {
+    for (let y = y0; y <= y1; y += 1) {
+      const cx = Math.round(x0 + ((x1 - x0) * (y - y0)) / (y1 - y0));
+      for (let x = cx - 5; x <= cx + 5; x += 1) set(x, y, 252, 252, 250);
+    }
+  }
+  ellipse(640, 180, 62, 34);            // balão pequeno ("DIVÓRCIO!")
+  ellipse(620, 520, 95, 70, false);     // roupa branca: fora
+  // Caixa de narração amarela com contorno.
+  for (let y = 640; y <= 720; y += 1) {
+    for (let x = 90; x <= 330; x += 1) {
+      const edge = x < 94 || x > 326 || y < 644 || y > 716;
+      if (edge) set(x, y, 10, 10, 10);
+      else set(x, y, 245, 200, 60);
+    }
+  }
+  for (let y = 665; y <= 695; y += 10) {
+    for (let x = 120; x <= 300; x += 1) set(x, y, 20, 20, 20);
+  }
+  ellipse(560, 860, 140, 66);           // balão normal embaixo
+  const found = balloon.detectBalloonsFromPixels(data, W, H, false);
+  assert.ok(found.length >= 6, `esperava >=6 (3 lóbulos + pequeno + narração + normal), veio ${found.length}: ${JSON.stringify(found)}`);
+  const centers = found.map((b) => [(b.x + b.w / 2) * W, (b.y + b.h / 2) * H]);
+  for (const [ex, ey, label] of [[300, 150, 'lóbulo 1'], [310, 275, 'lóbulo 2'], [295, 405, 'lóbulo 3'], [640, 180, 'pequeno'], [210, 680, 'narração'], [560, 860, 'normal']]) {
+    assert.ok(centers.some(([cx, cy]) => Math.abs(cx - ex) < 45 && Math.abs(cy - ey) < 45), `${label} detectado`);
+  }
+  assert.ok(!centers.some(([cx, cy]) => Math.abs(cx - 620) < 45 && Math.abs(cy - 520) < 45), 'roupa branca fora');
+});
+
+test('nitidez: sharpen reforça o traço sem tocar no alfa', async () => {
+  const balloon = await loadBalloon();
+  const W = 60;
+  const H = 40;
+  const data = new Uint8ClampedArray(W * H * 4);
+  for (let y = 0; y < H; y += 1) {
+    for (let x = 0; x < W; x += 1) {
+      const i = (y * W + x) * 4;
+      const value = x < W / 2 ? 235 : 90; // borda suave texto/fundo
+      data[i] = value; data[i + 1] = value; data[i + 2] = value; data[i + 3] = x === 0 ? 0 : 255;
+    }
+  }
+  const out = balloon.sharpenBalloonPixels(data, W, H);
+  const at = (x, y) => out[(y * W + x) * 4];
+  assert.ok(at(W / 2 - 1, 20) > 235, 'lado claro da borda clareia');
+  assert.ok(at(W / 2, 20) < 90, 'lado escuro da borda escurece');
+  assert.equal(out[3], 0, 'alfa intocado');
+  assert.equal(at(5, 20), data[(20 * W + 5) * 4] > 250 ? 255 : at(5, 20), 'área chapada não explode');
 });

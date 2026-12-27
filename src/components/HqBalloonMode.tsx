@@ -1,6 +1,6 @@
 import React from "react";
 import { ChevronLeft, ChevronRight, X } from "lucide-react";
-import { balloonMaskFromPixels, balloonTapZone, type HqBalloon } from "../services/hqBalloonMode";
+import { balloonMaskFromPixels, balloonTapZone, sharpenBalloonPixels, type HqBalloon } from "../services/hqBalloonMode";
 
 interface BalloonShapeImage {
   dataUrl: string;
@@ -49,7 +49,7 @@ function extractBalloonShape(src: string, balloon: HqBalloon): Promise<BalloonSh
     const sourceW = (cropRight - cropX) * image.naturalWidth;
     const sourceH = (cropBottom - cropY) * image.naturalHeight;
     if (sourceW < 24 || sourceH < 16) return null;
-    const scale = Math.min(1, 1400 / sourceW, 1400 / sourceH);
+    const scale = Math.min(1, 2000 / sourceW, 2000 / sourceH);
     const width = Math.max(24, Math.round(sourceW * scale));
     const height = Math.max(16, Math.round(sourceH * scale));
     const canvas = document.createElement("canvas");
@@ -61,18 +61,50 @@ function extractBalloonShape(src: string, balloon: HqBalloon): Promise<BalloonSh
     const pixels = context.getImageData(0, 0, width, height);
     const mask = balloonMaskFromPixels(pixels.data, width, height);
     if (!mask) return null;
+    // Qualidade do ampliado: o balão da fonte tem poucos pixels pro
+    // tamanho do zoom. Amplia com suavização de alta qualidade até
+    // ~1600px de largura (teto 3x) e aplica nitidez — texto legível
+    // em vez de borrão (reclamação do Near).
+    const upscale = Math.min(3, Math.max(1, 1600 / mask.width));
     const output = document.createElement("canvas");
-    output.width = mask.width;
-    output.height = mask.height;
+    output.width = Math.round(mask.width * upscale);
+    output.height = Math.round(mask.height * upscale);
     const outputContext = output.getContext("2d");
     if (!outputContext) return null;
-    outputContext.drawImage(canvas, mask.x, mask.y, mask.width, mask.height, 0, 0, mask.width, mask.height);
-    const shaped = outputContext.getImageData(0, 0, mask.width, mask.height);
+    outputContext.imageSmoothingEnabled = true;
+    outputContext.imageSmoothingQuality = "high";
+    outputContext.drawImage(canvas, mask.x, mask.y, mask.width, mask.height, 0, 0, output.width, output.height);
+    const shaped = outputContext.getImageData(0, 0, output.width, output.height);
+    // Alfa da máscara reamostrado no tamanho final (borda suave).
+    const alphaCanvas = document.createElement("canvas");
+    alphaCanvas.width = mask.width;
+    alphaCanvas.height = mask.height;
+    const alphaContext = alphaCanvas.getContext("2d");
+    if (!alphaContext) return null;
+    const alphaImage = alphaContext.createImageData(mask.width, mask.height);
     for (let i = 0; i < mask.alpha.length; i += 1) {
-      shaped.data[i * 4 + 3] = Math.round((shaped.data[i * 4 + 3] * mask.alpha[i]) / 255);
+      alphaImage.data[i * 4] = 255;
+      alphaImage.data[i * 4 + 1] = 255;
+      alphaImage.data[i * 4 + 2] = 255;
+      alphaImage.data[i * 4 + 3] = mask.alpha[i];
     }
+    alphaContext.putImageData(alphaImage, 0, 0);
+    const alphaScaled = document.createElement("canvas");
+    alphaScaled.width = output.width;
+    alphaScaled.height = output.height;
+    const alphaScaledContext = alphaScaled.getContext("2d");
+    if (!alphaScaledContext) return null;
+    alphaScaledContext.imageSmoothingEnabled = true;
+    alphaScaledContext.imageSmoothingQuality = "high";
+    alphaScaledContext.drawImage(alphaCanvas, 0, 0, output.width, output.height);
+    const alphaPixels = alphaScaledContext.getImageData(0, 0, output.width, output.height);
+    for (let i = 0; i < output.width * output.height; i += 1) {
+      shaped.data[i * 4 + 3] = Math.round((shaped.data[i * 4 + 3] * alphaPixels.data[i * 4 + 3]) / 255);
+    }
+    const sharpened = sharpenBalloonPixels(shaped.data, output.width, output.height);
+    shaped.data.set(sharpened);
     outputContext.putImageData(shaped, 0, 0);
-    return { dataUrl: output.toDataURL("image/png"), width: mask.width, height: mask.height };
+    return { dataUrl: output.toDataURL("image/png"), width: output.width, height: output.height };
   })().catch(() => null);
   if (balloonShapeCache.size >= 16) {
     const oldest = balloonShapeCache.keys().next().value;
@@ -173,7 +205,9 @@ export function HqBalloonFocus({
   const balloon = balloons[index];
   return (
     <div
-      className="absolute inset-0 z-30 flex flex-col items-center justify-center gap-3 bg-black/78 px-3 py-20 backdrop-blur-[2px]"
+      // Fundo da revista nítido, sem desfoque (pedido do Near): só um
+      // véu leve pra o balão destacar, a página continua visível atrás.
+      className="absolute inset-0 z-30 flex flex-col items-center justify-center gap-3 bg-black/45 px-3 py-20"
       role="dialog"
       aria-label={balloon ? `Balão ${index + 1} de ${balloons.length}` : "Modo balão"}
       onClick={(event) => {
@@ -189,19 +223,21 @@ export function HqBalloonFocus({
         <>
           {/* Só o balão em si, na forma dele, sem moldura nem fundo
               da página (Near: não é o recorte da página). */}
+          {/* Um pouco menor que antes (Near): 90% da largura e teto
+              de altura menor, sem perder a leitura. */}
           <BalloonCrop
             src={src}
             balloon={balloon}
-            className="max-h-[62dvh] w-full max-w-3xl"
+            className="max-h-[56dvh] w-[90%] max-w-2xl"
           />
-          <p className="text-sm font-black text-white" aria-live="polite">
+          <p className="text-sm font-black text-white drop-shadow-[0_1px_6px_rgba(0,0,0,0.95)]" aria-live="polite">
             Balão {index + 1} de {balloons.length}
-            <span className="font-bold text-neutral-400"> · página {page + 1} de {pageCount}</span>
+            <span className="font-bold text-neutral-300"> · página {page + 1} de {pageCount}</span>
           </p>
-          <p className="text-xs font-bold text-neutral-300">Esquerda volta · meio fecha · direita avança</p>
+          <p className="text-xs font-bold text-neutral-200 drop-shadow-[0_1px_6px_rgba(0,0,0,0.95)]">Esquerda volta · meio fecha · direita avança</p>
         </>
       ) : (
-        <p className="max-w-sm text-center text-sm font-bold text-neutral-200">
+        <p className="max-w-sm text-center text-sm font-bold text-neutral-100 drop-shadow-[0_1px_6px_rgba(0,0,0,0.95)]">
           {scanning
             ? "Procurando os balões desta página…"
             : "Nenhum balão achado nesta página. Toque na direita pra próxima, na esquerda pra voltar ou no meio pra fechar."}
