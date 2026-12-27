@@ -434,6 +434,15 @@ export function createHqNowService(deps: HqNowDeps = {}) {
   // ---- cache de metadados (TTL + dedupe + stale-while-revalidate) ----
   const metaCache = new Map<string, { at: number; value: unknown; retryAfter?: number }>();
   const inflight = new Map<string, Promise<{ value: any; stale: boolean }>>();
+  // Cache negativo curto: sem stale na mão, upstream fora fazia CADA
+  // clique pagar o timeout inteiro e voltar 502 (log 2026-12-27:
+  // /api/hq/series/3229 repetido). Falha recente responde na hora
+  // pelo mesmo erro honesto, sem martelar o upstream/VPS.
+  const failureCache = new Map<string, { at: number; error: unknown }>();
+  const FAILURE_CACHE_MS = 20 * 1000;
+  // Nome conhecido por série (listas/detalhe): permite a rota tentar
+  // a mesma série no Jon quando o HQ Now cai sem cache do detalhe.
+  const knownSeriesNames = new Map<number, string>();
   // Capa upstream por série (nunca exposta; alimenta /api/hq/cover/:id).
   const coverBySeries = new Map<number, string>();
   // Título/número conhecidos por capítulo: é o que permite a rota
@@ -465,6 +474,13 @@ export function createHqNowService(deps: HqNowDeps = {}) {
     }
   }
 
+  function rememberSeriesName(id: number | null, name: unknown): void {
+    const text = String(name ?? "").trim();
+    if (!id || !text) return;
+    if (knownSeriesNames.size > 10000) knownSeriesNames.clear();
+    knownSeriesNames.set(id, text);
+  }
+
   function normalizeList(rawList: unknown): HqItem[] {
     if (!Array.isArray(rawList)) {
       throw new HqUpstreamError("HQ Now retornou lista inválida.");
@@ -472,6 +488,7 @@ export function createHqNowService(deps: HqNowDeps = {}) {
     const items: HqItem[] = [];
     for (const raw of rawList) {
       rememberCover(raw);
+      rememberSeriesName(toId(raw?.id), raw?.name);
       const item = normalizeHqItem(raw, { includeSynopsis: false });
       if (item) items.push(item);
     }
@@ -493,6 +510,7 @@ export function createHqNowService(deps: HqNowDeps = {}) {
           if (oldest) metaCache.delete(oldest);
         }
         metaCache.set(key, { at: Date.now(), value });
+        failureCache.delete(key);
         return { value, stale: false };
       } catch (err) {
         if (err instanceof HqUnavailableError) {
@@ -506,6 +524,10 @@ export function createHqNowService(deps: HqNowDeps = {}) {
           // Backoff curto: upstream fora não vira uma chamada por request.
           staleHit.retryAfter = Date.now() + Math.min(Math.max(ttlMs, 1000), 30 * 1000);
           return { value: staleHit.value as T, stale: true };
+        }
+        if (!(err instanceof HqUnavailableError)) {
+          if (failureCache.size > 1000) failureCache.clear();
+          failureCache.set(key, { at: Date.now(), error: err });
         }
         throw err;
       } finally {
@@ -532,6 +554,10 @@ export function createHqNowService(deps: HqNowDeps = {}) {
         void refreshInBackground(key, ttlMs, loader).catch(() => {});
       }
       return { value: hit.value as T, stale: true };
+    }
+    const failure = failureCache.get(key);
+    if (failure && Date.now() - failure.at < FAILURE_CACHE_MS) {
+      throw failure.error;
     }
     return refreshInBackground(key, ttlMs, loader);
   }
@@ -684,6 +710,7 @@ export function createHqNowService(deps: HqNowDeps = {}) {
         throw new HqUnavailableError("HQ não encontrada.", "HQ_NOT_FOUND");
       }
       rememberCover(raw);
+      rememberSeriesName(id, raw?.name);
       const item = normalizeHqItem(raw); // detalhe mantém sinopse
       if (!item) throw new HqUnavailableError("HQ não encontrada.", "HQ_NOT_FOUND");
       const chapters: HqChapterSummary[] = (Array.isArray(raw.capitulos) ? raw.capitulos : [])
@@ -1120,6 +1147,7 @@ export function createHqNowService(deps: HqNowDeps = {}) {
   function clearMetadataCaches(): { metadataEntries: number; coverEntries: number } {
     const cleared = { metadataEntries: metaCache.size, coverEntries: coverBySeries.size };
     metaCache.clear();
+    failureCache.clear();
     coverBySeries.clear();
     probeCache = null;
     return cleared;
@@ -1129,11 +1157,16 @@ export function createHqNowService(deps: HqNowDeps = {}) {
     return knownChapterMeta.get(chapterId) || null;
   }
 
+  function getKnownSeriesName(seriesId: number): string | null {
+    return knownSeriesNames.get(seriesId) || null;
+  }
+
   return {
     getHome,
     getPublisher,
     getPublisherCatalog,
     getKnownChapterMeta,
+    getKnownSeriesName,
     /** Proxy de imagem no cache em disco compartilhado (Jon/MangaLivre). */
     getProxiedImage: getImage,
     search,

@@ -137,7 +137,7 @@ export async function listReferralCredits(db: any, referrerId: string): Promise<
 }
 
 export async function listAllReferralCredits(db: any, limit = 500): Promise<ReferralCredit[]> {
-  const snap = await db.collection("referral_credits").get();
+  const snap = await db.collection("referral_credits").orderBy("grantedAt", "desc").limit(limit).get();
   const credits: ReferralCredit[] = [];
   snap.forEach((doc: any) => credits.push({ id: doc.id, ...doc.data() }));
   credits.sort((a, b) => String(b.grantedAt).localeCompare(String(a.grantedAt)));

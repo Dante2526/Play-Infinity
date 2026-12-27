@@ -4,6 +4,7 @@ import { isNotificationEligible, type EpisodeAudio } from "../utils/episodeSourc
 import { DEFAULT_PROFILE_ID, isAllowedForKids, readActiveProfileId, sanitizeProfileId, scopedStorageKey } from "./profileScope";
 import { isKidsSafe, type CatalogItem } from "../utils/mediaUtils";
 import { db, auth } from "./firebase";
+import { fetchUserDocShared } from "./userDocCloudFetch";
 import { doc, getDoc, setDoc } from "firebase/firestore";
 import { firestoreQuotaBackoffRemainingMs, noteFirestoreError, noteFirestoreSuccess } from "./firestoreQuotaBackoff";
 
@@ -219,11 +220,8 @@ export async function fetchReadNotificationsFromCloud(): Promise<void> {
   const capturedUid = user.uid;
 
   try {
-    let snap = await getDoc(doc(db, "usuarios", user.uid));
-    if (!snap.exists()) {
-      snap = await getDoc(doc(db, "users", user.uid));
-    }
-    if (auth.currentUser?.uid === capturedUid && snap.exists() && applyRemoteReadNotifications(snap.data())) {
+    const snap = await fetchUserDocShared(user.uid);
+    if (auth.currentUser?.uid === capturedUid && snap.exists && snap.data && applyRemoteReadNotifications(snap.data)) {
       window.dispatchEvent(new CustomEvent("playinfinity:notifications_updated"));
     }
   } catch (e) {

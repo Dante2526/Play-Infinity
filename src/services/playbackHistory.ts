@@ -1,6 +1,7 @@
 import { getAllCatalogItems } from "./favorites";
 import { getDetails } from "./tmdb";
 import { db, auth } from "./firebase";
+import { fetchUserDocShared } from "./userDocCloudFetch";
 import { doc, getDoc, setDoc, updateDoc, runTransaction, serverTimestamp, deleteField, FieldPath } from "firebase/firestore";
 // Regra única de concluído: fonte pura em playerProgressGuards (sem
 // ciclo — guards não importa nada daqui); reexportada p/ quem já
@@ -313,7 +314,13 @@ export const MAX_HISTORY_GLOBAL_CLOUD_BYTES = 450_000;
 export const MIN_HISTORY_PROFILE_CLOUD_BYTES = 30_000;
 const MAX_DELETED_ENTRIES = 300;
 /** Max-wait do throttle de nuvem durante o play. */
-export const PLAYBACK_CLOUD_SYNC_MAX_WAIT_MS = 30000;
+// 120s (era 30s): sync durante o play = leitura da transação +
+// escrita + entrega aos listeners do doc em cada aba/aparelho
+// (~4 leituras/sync). Pausa/fechar/pagehide flusham na hora, então
+// trocar de aparelho após parar segue exato; só o "assistindo nos
+// dois ao mesmo tempo" pode ficar até 2min atrás na nuvem (local
+// sempre exato). Auditoria de quota 2026-12-27.
+export const PLAYBACK_CLOUD_SYNC_MAX_WAIT_MS = 120000;
 const REGRESSION_GUARD_WINDOW_MS = 30000;
 const GHOST_HISTORY_IDS = new Set(['1101412']);
 
@@ -1144,7 +1151,7 @@ function markHistoryDirty(
   } else if (mode === 'throttle') {
     // Throttle, NÃO debounce: o timer nasce no primeiro save sujo e
     // os saves seguintes (a cada ~4s de play) não o resetam. A nuvem
-    // acompanha o play com no máximo ~30s de atraso.
+    // acompanha o play com no máximo ~2min de atraso.
     scheduleHistoryCloudSync();
   }
 }
@@ -1457,8 +1464,14 @@ async function pushHistoryToCloud(
       }
       return merged;
     } catch (e: any) {
-      if (e?.code !== 'unimplemented') throw e;
-      console.warn("[Firestore Sync] runTransaction indisponível, usando escrita direta:", e);
+      // Irmão do watchedEpisodes: failed-precondition/aborted da
+      // transação é contenção (precondição de updateTime perde pra
+      // outro sync/aba escrevendo no mesmo doc), não payload morto.
+      // Escrita direta incremental sem precondição resolve; doc
+      // grande demais falha nela igual e o bloqueio permanente vale.
+      const code = String(e?.code || '');
+      if (code !== 'unimplemented' && !code.endsWith('failed-precondition') && !code.endsWith('aborted')) throw e;
+      console.warn("[Firestore Sync] Transação do histórico perdeu a corrida/indisponível, escrita direta incremental:", e);
     }
   }
   // Último recurso (SDK/WebView sem transação): lê, mescla e grava só
@@ -1792,19 +1805,15 @@ export async function fetchHistoryFromCloud(): Promise<void> {
   const stillSameUser = () => shouldSyncForUid(capturedUid, auth?.currentUser?.uid);
 
   try {
-    let snap = await getDoc(doc(db, "usuarios", user.uid));
+    const snap = await fetchUserDocShared(user.uid);
     if (!stillSameUser()) return;
-    if (!snap.exists()) {
-      snap = await getDoc(doc(db, "users", user.uid));
-      if (!stillSameUser()) return;
-    }
-    if (!snap.exists()) {
+    if (!snap.exists) {
       // Sem documento ainda: só cria a partir de progresso sujo DESTA
       // conta (nunca empurra resíduo local de outra conta/legado).
       if (dirtyUid === capturedUid) void flushHistoryCloud(true);
       return;
     }
-    const data = snap.data() || {};
+    const data = snap.data || {};
     const activeProfileId = readActiveProfileId();
     const byProfile = data.historicoReproducaoPorPerfil || {};
     const deletedByProfile = data.historicoRemovidoPorPerfil || {};

@@ -145,7 +145,7 @@ describe("travas dos drenos de quota", () => {
     assert.match(routes, /24 \* 60 \* 60 \* 1000/);
     const vault = read("server/services/passwordVault.ts");
     assert.match(vault, /decryptedCache/);
-    assert.match(vault, /DECRYPTED_CACHE_MS = 60_000/);
+    assert.match(vault, /DECRYPTED_CACHE_MS = 10 \* 60_000/);
   });
 
   test("painel admin recarrega clientes em 5min visível, não 1min", () => {

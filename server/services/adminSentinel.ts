@@ -818,19 +818,18 @@ export async function registerAdminPushToken(token: string, userEmail?: string):
 
     // 2. Desvincula este token do Painel Admin caso código legado o tenha copiado
     // para `usuarios.fcmTokens` (mantendo a conta de assistir 100% separada do Painel Admin).
-    if (userEmail && FieldValue?.arrayRemove) {
-      // Firestore é case-sensitive: e-mail gravado pode ter maiúscula.
-      // Busca enxuta e match normalizado dos dois lados (mesmo padrão
-      // do push segmentado em adminOps).
-      const wantedEmail = userEmail.toLowerCase().trim();
-      const allUsers = await db.collection("usuarios").select("email", "fcmToken", "fcmTokens").get();
-      const snap = { empty: true, docs: [] as any[] };
-      for (const doc of allUsers.docs) {
-        const em = doc.data()?.email;
-        if (typeof em === "string" && em.toLowerCase().trim() === wantedEmail) { snap.empty = false; snap.docs = [doc]; break; }
-      }
-      if (!snap.empty) {
-        const userDoc = snap.docs[0];
+    if (FieldValue?.arrayRemove) {
+      // Desvincula pelo TOKEN (consultas indexadas), não varrendo a
+      // coleção inteira por e-mail a cada token novo (quota,
+      // auditoria 2026-12-27): quem tem o token gravado é o dono,
+      // qualquer que seja a caixa do e-mail.
+      const [byArray, byField] = await Promise.all([
+        db.collection("usuarios").where("fcmTokens", "array-contains", cleanToken).select("fcmToken", "fcmTokens").get(),
+        db.collection("usuarios").where("fcmToken", "==", cleanToken).select("fcmToken", "fcmTokens").get(),
+      ]);
+      const ownerDocs = new Map<string, any>();
+      for (const d of [...byArray.docs, ...byField.docs]) ownerDocs.set(d.id, d);
+      for (const userDoc of ownerDocs.values()) {
         const userData = userDoc.data() || {};
         const updatePayload: Record<string, any> = {
           fcmTokens: FieldValue.arrayRemove(cleanToken),
@@ -2397,12 +2396,20 @@ export async function runSentinelCheck(forcePush = false, skipPush = false, manu
     let pendingBugsCount = lastMonitoredCounts.pendingBugs;
     if (db) {
       try {
-        const bugSnap = await db.collection("bug_reports").where("status", "==", "pending").get();
-        pendingBugsCount = bugSnap.size;
+        // count() agregado (1 leitura/1000 entradas) + limit(1) p/ o
+        // título: bateria a cada 20min lia todos os pendentes (quota).
+        const pendingQuery = db.collection("bug_reports").where("status", "==", "pending");
+        if (typeof pendingQuery.count === "function") {
+          const countSnap = await pendingQuery.count().get();
+          pendingBugsCount = Number(countSnap.data()?.count) || 0;
+        } else {
+          pendingBugsCount = (await pendingQuery.get()).size;
+        }
         const bugAlertId = "bug:pending_reports";
         if (pendingBugsCount > 0) {
           let firstMediaTitle = "";
-          bugSnap.forEach((doc: any) => {
+          const firstSnap = await pendingQuery.limit(1).get();
+          firstSnap.forEach((doc: any) => {
             if (!firstMediaTitle && doc.data()?.mediaTitle) firstMediaTitle = doc.data().mediaTitle;
           });
           upsertAlert(

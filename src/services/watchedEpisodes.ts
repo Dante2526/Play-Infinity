@@ -1,4 +1,5 @@
 import { db, auth } from "./firebase";
+import { fetchUserDocShared } from "./userDocCloudFetch";
 import { doc, getDoc, setDoc, updateDoc, runTransaction, serverTimestamp, deleteField, FieldPath } from "firebase/firestore";
 import { DEFAULT_PROFILE_ID, readActiveProfileId, sanitizeProfileId, scopedStorageKey } from "./profileScope";
 import { firestoreQuotaBackoffRemainingMs, isFirestoreQuotaError, noteFirestoreError, noteFirestoreSuccess } from "./firestoreQuotaBackoff";
@@ -580,8 +581,17 @@ async function pushWatchedToCloud(
       }
       return merged;
     } catch (e: any) {
-      if (e?.code !== 'unimplemented') throw e;
-      console.warn("[Firestore Sync] runTransaction indisponível (episódios), escrita direta:", e);
+      // failed-precondition/aborted aqui é contenção da transação: o
+      // doc do usuário é escrito por vários syncs (histórico, presença,
+      // outra aba) e a precondição de updateTime perde a corrida —
+      // log 2026-12-27: commit 400 repetido e o sync era marcado
+      // permanente, morrendo de vez. Escrita direta incremental (só
+      // FieldPaths do diff, sem precondição) não perde essa corrida;
+      // se a causa for doc grande demais, ela falha igual e aí sim o
+      // bloqueio permanente do flush vale.
+      const code = String(e?.code || '');
+      if (code !== 'unimplemented' && !code.endsWith('failed-precondition') && !code.endsWith('aborted')) throw e;
+      console.warn("[Firestore Sync] Transação de episódios perdeu a corrida/indisponível, escrita direta incremental:", e);
     }
   }
   // Sem transação: lê, mescla e grava só o diff (poda apaga na nuvem).
@@ -603,6 +613,13 @@ async function pushWatchedToCloud(
     await (updateDoc as any)(doc(db, "usuarios", capturedUid), ...args);
   } else {
     await setDoc(doc(db, "usuarios", capturedUid), cloudFields(merged, remote.hasLegacyField), { merge: true });
+  }
+  if (legacyMirror && isDefault) {
+    updateDoc(doc(db, "users", capturedUid), {
+      episodiosAssistidos: merged.values,
+      episodiosAssistidosMeta: sanitizeMetaForFirestore(merged.meta),
+      ...(incrementalAvailable() ? { watchedEpisodes: deleteField() } : {}),
+    }).catch(() => {});
   }
   return merged;
 }
@@ -748,17 +765,13 @@ export async function fetchWatchedFromCloud(): Promise<void> {
   const stillSameUser = () => auth?.currentUser?.uid === capturedUid;
 
   try {
-    let snap = await getDoc(doc(db, "usuarios", user.uid));
+    const snap = await fetchUserDocShared(user.uid);
     if (!stillSameUser()) return;
-    if (!snap.exists()) {
-      snap = await getDoc(doc(db, "users", user.uid));
-      if (!stillSameUser()) return;
-    }
-    if (!snap.exists()) {
+    if (!snap.exists) {
       if (dirtyUid === capturedUid) void flushWatchedCloud(true);
       return;
     }
-    const data = snap.data() || {};
+    const data = snap.data || {};
     const activeProfileId = readActiveProfileId();
     const applyRemote = async (pid: string, remote: WatchedStore) => {
       const merged = mergeWatchedStores(getStore(pid), remote, capturedUid);

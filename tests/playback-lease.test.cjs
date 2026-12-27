@@ -404,7 +404,7 @@ test('mapa inalterado não escreve: release/409 sem mudança são no-op', () => 
   assert.equal(leases.leaseMapUnchanged(withExpired, blockedPruning.leases), false);
   const server = read('server/services/playbackLeases.ts');
   assert.match(server, /if \(!leaseMapUnchanged\(stored, next\)\)/);
-  assert.match(server, /if \(!leaseMapUnchanged\(stored, decision\.leases\)\)/);
+  assert.match(server, /if \(!heartbeatFreshEnough && !leaseMapUnchanged\(stored, decision\.leases\)\)/);
   // Admin só com e-mail verificado, do token até a decisão.
   assert.match(server, /user\.emailVerified/);
   assert.match(server, /emailVerified === true && isAdminEmail\(email\)/);

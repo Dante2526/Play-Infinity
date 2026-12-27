@@ -187,6 +187,9 @@ test('performance: publisher paralelo à home (ids 3/1), card memo e capa priori
   assert.match(page, /publisherInflightRef/, 'dedupe de busca da editora');
   assert.match(page, /const ComicCard = React\.memo\(function ComicCard/, 'ComicCard memoizado');
   assert.match(page, /const ComicRow = React\.memo\(function ComicRow/, 'ComicRow memoizada');
+  // Fileira não corta à esquerda: scroll-padding igual ao padding em cada
+  // breakpoint, senão o snap-start rola o px pra fora (print PC do Near).
+  assert.match(page, /snap-x snap-proximity[^"]*px-4[^"]*scroll-px-4[^"]*sm:px-6 sm:scroll-px-6[^"]*lg:px-10 lg:scroll-px-10/, 'ComicRow com scroll-px = px');
   assert.match(page, /fetchPriority=\{priority \? "high" : "low"\}/, 'fetchPriority nas capas');
   assert.match(page, /decoding="async"/, 'decoding async');
   assert.match(page, /loading=\{priority \? "eager" : "lazy"\}/, 'primeiras capas eager, resto lazy');

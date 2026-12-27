@@ -54,6 +54,26 @@ export const PLAYBACK_LEASE_TTL_MS = 75_000;
 export const PLAYBACK_LEASES_PER_DEVICE_MAX = 8;
 
 export type PlaybackLeaseKind = "vod" | "live" | "cast";
+
+/**
+ * Cache do plano por uid (quota Firestore, auditoria 2026-12-27):
+ * heartbeat a cada 25s lia o doc do usuário + o doc de leases =
+ * 288 leituras/h por espectador. O plano só muda em pagamento/
+ * vencimento: acquire/takeover leem fresco e primam o cache;
+ * heartbeat/release usam o cache por até 5min (release nem precisa
+ * de plano). Mudança de plano no meio do play vale em ≤5min ou na
+ * próxima abertura. Por processo (2 workers = 2 caches, sem custo).
+ */
+export const LEASE_PLAN_CACHE_TTL_MS = 5 * 60 * 1000;
+const leasePlanCache = new Map<string, { limit: number | null; plan: ScreenPlan; distinctProfiles: boolean; at: number }>();
+export function cachedLeasePlan(uid: string, now: number) {
+  const hit = leasePlanCache.get(uid);
+  return hit && now - hit.at < LEASE_PLAN_CACHE_TTL_MS ? hit : null;
+}
+export function primeLeasePlan(uid: string, value: { limit: number | null; plan: ScreenPlan; distinctProfiles: boolean }, now: number) {
+  if (leasePlanCache.size > 5000) leasePlanCache.clear();
+  leasePlanCache.set(uid, { ...value, at: now });
+}
 export type ScreenPlan = "base" | "plus" | "vitalicio" | "admin";
 
 export interface PlaybackLease {
@@ -413,11 +433,18 @@ export async function runPlaybackLeaseOperation(
     const leaseRef = db.collection("playback_leases").doc(uid);
 
     const outcome = await db.runTransaction(async (transaction: any) => {
-      // Plano decide no servidor, do doc real (usuarios; legado users).
-      let userSnap = await transaction.get(db.collection("usuarios").doc(uid));
-      if (!userSnap.exists) {
-        const legacy = await transaction.get(db.collection("users").doc(uid));
-        if (legacy.exists) userSnap = legacy;
+      // Plano decide no servidor, do doc real (usuarios; legado users)
+      // — mas heartbeat/release não relêem o doc do usuário a cada
+      // 25s (quota): release dispensa plano e heartbeat usa o cache
+      // primado no acquire (≤5min). Sem cache, lê fresco como antes.
+      const cachedPlan = operation === "heartbeat" ? cachedLeasePlan(uid, now) : null;
+      let userSnap: any = null;
+      if (operation !== "release" && !cachedPlan) {
+        userSnap = await transaction.get(db.collection("usuarios").doc(uid));
+        if (!userSnap.exists) {
+          const legacy = await transaction.get(db.collection("users").doc(uid));
+          if (legacy.exists) userSnap = legacy;
+        }
       }
       const leaseSnap = await transaction.get(leaseRef);
       const stored: LeaseMap =
@@ -435,11 +462,13 @@ export async function runPlaybackLeaseOperation(
         return { kind: "released" as const };
       }
 
-      const { limit, plan, distinctProfiles } = screenLimitForUser(
-        userSnap.exists ? userSnap.data() : null,
+      const resolvedPlan = cachedPlan || screenLimitForUser(
+        userSnap?.exists ? userSnap.data() : null,
         email,
         emailVerified,
       );
+      if (!cachedPlan) primeLeasePlan(uid, resolvedPlan, now);
+      const { limit, plan, distinctProfiles } = resolvedPlan;
       const pruned = pruneExpiredLeases(stored, now);
       const existing = input.leaseId ? pruned[input.leaseId] : undefined;
       const ownExisting =
@@ -477,7 +506,12 @@ export async function runPlaybackLeaseOperation(
       });
       // Grava só quando o mapa muda (poda inclusive): 409 repetido do
       // 2º aparelho não vira escrita a cada tentativa/heartbeat.
-      if (!leaseMapUnchanged(stored, decision.leases)) {
+      // Heartbeat do próprio lease com >40s de TTL restante também
+      // não grava (quota de escrita): o próximo heartbeat (25s)
+      // renova com folga antes dos 75s — metade das escritas.
+      const heartbeatFreshEnough = operation === "heartbeat" && ownExisting
+        && decision.allowed && ownExisting.expiresAt - now > 40_000;
+      if (!heartbeatFreshEnough && !leaseMapUnchanged(stored, decision.leases)) {
         transaction.set(leaseRef, { leases: decision.leases, updatedAt: now });
       }
       return { kind: "decision" as const, decision, limit, plan, distinctProfiles };

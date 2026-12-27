@@ -38,7 +38,10 @@ service cloud.firestore {
         // eles na lista, TODO cadastro público era negado pelas regras
         // (conta Auth criada, doc recusado, login dizia "conta removida").
         "referralCode", "referredBy", "referredByName", "rootReferrer",
-        "rootReferrerName", "referralLevel", "referralChain", "referralStatus"
+        "rootReferrerName", "referralLevel", "referralChain", "referralStatus",
+        // Continuar lendo HQ/mangá por perfil (+ tombstones de remoção):
+        // o push cria o doc só com estes campos se ele ainda não existe.
+        "hqProgressoPorPerfil", "hqProgressoRemovidoPorPerfil"
       ];
       let keysOk = request.resource.data.keys().hasOnly(allowedKeys);
       let assinaturaOk = !("assinatura" in request.resource.data) || request.resource.data.assinatura == "INATIVA";
@@ -81,7 +84,17 @@ service cloud.firestore {
           || (request.resource.data.referralChain is list && request.resource.data.referralChain.size() <= 100))
         && (!("referralStatus" in request.resource.data)
           || request.resource.data.referralStatus == "registered");
-      return keysOk && assinaturaOk && tipoAcessoOk && priceOk && sourceOk && referralOk;
+      // HQ: mapas por perfil com teto de perfis (o cliente limita
+      // 100 séries/200 tombstones por perfil; a regra barra payload
+      // livre gigante no doc).
+      let hqOk =
+        (!("hqProgressoPorPerfil" in request.resource.data)
+          || (request.resource.data.hqProgressoPorPerfil is map
+              && request.resource.data.hqProgressoPorPerfil.size() <= 50))
+        && (!("hqProgressoRemovidoPorPerfil" in request.resource.data)
+          || (request.resource.data.hqProgressoRemovidoPorPerfil is map
+              && request.resource.data.hqProgressoRemovidoPorPerfil.size() <= 50));
+      return keysOk && assinaturaOk && tipoAcessoOk && priceOk && sourceOk && referralOk && hqOk;
     }
 
     function isSafeUpdate() {
@@ -104,7 +117,9 @@ service cloud.firestore {
         // lidas e o próprio código de indicação (gerado no perfil).
         "devices", "fcmTokens", "fcmToken", "fcmTokenUpdatedAt",
         "notifPermission", "notifDecidedAt", "notifPermissionUpdatedAt", "notifPromptCount",
-        "readNotifications", "referralCode"
+        "readNotifications", "referralCode",
+        // Continuar lendo HQ/mangá por perfil (+ tombstones).
+        "hqProgressoPorPerfil", "hqProgressoRemovidoPorPerfil"
       ];
       let affectedKeys = request.resource.data.diff(resource.data).affectedKeys();
       let hasOnlyAllowed = affectedKeys.hasOnly(allowedKeys);
@@ -158,8 +173,18 @@ service cloud.firestore {
           || (request.resource.data.readNotifications is list
               && request.resource.data.readNotifications.size() <= 2000));
 
+      // HQ: mapas por perfil com teto de perfis (cliente limita
+      // 100 séries/200 tombstones por perfil).
+      let hqOk =
+        (!affectedKeys.hasAny(["hqProgressoPorPerfil"])
+          || (request.resource.data.hqProgressoPorPerfil is map
+              && request.resource.data.hqProgressoPorPerfil.size() <= 50))
+        && (!affectedKeys.hasAny(["hqProgressoRemovidoPorPerfil"])
+          || (request.resource.data.hqProgressoRemovidoPorPerfil is map
+              && request.resource.data.hqProgressoRemovidoPorPerfil.size() <= 50));
+
       return hasOnlyAllowed && isValidSubscriptionChange && isValidSourceChange
-        && referralCodeOk && pushOk;
+        && referralCodeOk && pushOk && hqOk;
     }
 
     match /usuarios/{userId} {

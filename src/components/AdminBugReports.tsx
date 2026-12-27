@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { collection, query, orderBy, onSnapshot, doc, updateDoc, deleteDoc } from 'firebase/firestore';
+import { collection, query, orderBy, limit, onSnapshot, doc, updateDoc, deleteDoc } from 'firebase/firestore';
 import { db } from '../services/firebase';
 import { adminFetch } from '../services/adminApi';
 import { ConfirmModal } from './ConfirmModal';
@@ -46,7 +46,9 @@ export function AdminBugReports() {
   const flashError = (msg: string) => { setActionError(msg); if (toastTimersRef.current.error) clearTimeout(toastTimersRef.current.error); toastTimersRef.current.error = setTimeout(() => setActionError(null), 4000); };
 
   useEffect(() => {
-    const q = query(collection(db, 'bug_reports'), orderBy('createdAt', 'desc'));
+    // Teto de 200 mais recentes: sem limit, abrir a aba lia TODOS os
+    // relatos já feitos (quota cresce pra sempre, auditoria 2026-12-27).
+    const q = query(collection(db, 'bug_reports'), orderBy('createdAt', 'desc'), limit(200));
     const unsubscribe = onSnapshot(q, (snapshot) => {
       const logs: BugReport[] = [];
       snapshot.forEach((doc) => {

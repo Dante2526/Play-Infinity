@@ -33,7 +33,7 @@ global.CustomEvent = class CustomEvent {
 };
 
 global.__mockAuth = { currentUser: null };
-global.__mockFs = { docs: new Map(), writes: [], failTx: 0, failTxCode: null };
+global.__mockFs = { docs: new Map(), writes: [], failTx: 0, failTxCode: null, failUpdate: 0, failUpdateCode: null };
 
 
 // Mocks JS (usados no fallback sem esbuild) espelhando os do bundle.
@@ -70,6 +70,11 @@ const mockFsApi = () => {
     getDoc: async (ref) => snap(ref),
     setDoc: async (ref, data) => applySet(ref, data),
     updateDoc: async (ref, ...rest) => {
+      if (global.__mockFs.failUpdate > 0) {
+        global.__mockFs.failUpdate--;
+        const code = global.__mockFs.failUpdateCode || 'unavailable';
+        const e = new Error(code); e.code = code; throw e;
+      }
       if (rest.length > 1 || (rest[0] && rest[0].segments)) return applyUpdate(ref, rest);
       if (!global.__mockFs.docs.has(ref.col + '/' + ref.id)) {
         const e = new Error('not-found'); e.code = 'not-found'; throw e;
@@ -213,6 +218,11 @@ async function compileServices() {
                 export const getDoc = async (ref) => snap(ref);
                 export const setDoc = async (ref, data) => applySet(ref, data);
                 export const updateDoc = async (ref, ...rest) => {
+                  if (fs().failUpdate > 0) {
+                    fs().failUpdate--;
+                    const code = fs().failUpdateCode || 'unavailable';
+                    const e = new Error(code); e.code = code; throw e;
+                  }
                   if (rest.length > 1 || (rest[0] && rest[0].segments)) return applyUpdate(ref, rest);
                   if (!fs().docs.has(ref.col + '/' + ref.id)) {
                     const e = new Error('not-found'); e.code = 'not-found'; throw e;
@@ -274,6 +284,8 @@ beforeEach(async () => {
   global.__mockFs.writes = [];
   global.__mockFs.failTx = 0;
   global.__mockFs.failTxCode = null;
+  global.__mockFs.failUpdate = 0;
+  global.__mockFs.failUpdateCode = null;
   api.clearLocalPlaybackHistoryState();
   api.clearLocalWatchedEpisodesState();
 });
@@ -664,11 +676,29 @@ test('poda por bytes: teto respeitado, recente e pointer sobrevivem', () => {
   assert.ok(prunedStore['series:1049'], 'título mais recente nunca cai');
 });
 
-test('erro permanente: sem retry do mesmo payload nem save de play; manual desbloqueia', async () => {
+test('contenção da transação (failed-precondition) cai pra escrita direta e sincroniza', async () => {
+  // Log 2026-12-27: commit da transação perde a precondição de
+  // updateTime pra outro sync/aba no mesmo doc. Não é payload morto:
+  // a escrita direta incremental (sem precondição) tem que passar.
   global.__mockAuth.currentUser = { uid: 'u1' };
   global.__mockFs.docs.set('usuarios/u1', { historicoReproducao: {}, historicoRemovido: {} });
   global.__mockFs.failTx = 1;
   global.__mockFs.failTxCode = 'failed-precondition';
+  seriesSave({ currentTime: 600 });
+  await api.flushPlaybackHistoryCloud();
+  assert.equal(api.isPlaybackHistoryCloudDirty(), false);
+  assert.equal(global.__mockFs.docs.get('usuarios/u1').historicoReproducao['series:100'].currentTime, 600);
+});
+
+test('erro permanente: sem retry do mesmo payload nem save de play; manual desbloqueia', async () => {
+  global.__mockAuth.currentUser = { uid: 'u1' };
+  global.__mockFs.docs.set('usuarios/u1', { historicoReproducao: {}, historicoRemovido: {} });
+  // Permanente de verdade: transação E escrita direta recusam
+  // (ex.: documento no limite de 1 MiB).
+  global.__mockFs.failTx = 1;
+  global.__mockFs.failTxCode = 'failed-precondition';
+  global.__mockFs.failUpdate = 1;
+  global.__mockFs.failUpdateCode = 'failed-precondition';
   seriesSave({ currentTime: 600 });
   await api.flushPlaybackHistoryCloud();
   assert.equal(api.isPlaybackHistoryCloudDirty(), true);
@@ -689,4 +719,15 @@ test('erro permanente: sem retry do mesmo payload nem save de play; manual desbl
   assert.equal(global.__mockFs.docs.get('usuarios/u1').historicoReproducao['series:100'].currentTime, 700);
   assert.equal(api.isPermanentHistorySyncError({ code: 'failed-precondition' }), true);
   assert.equal(api.isPermanentHistorySyncError({ code: 'unavailable' }), false);
+});
+
+test('episódios: contenção da transação cai pra escrita direta e sincroniza', async () => {
+  global.__mockAuth.currentUser = { uid: 'u1' };
+  global.__mockFs.docs.set('usuarios/u1', { episodiosAssistidos: {}, episodiosAssistidosMeta: {} });
+  global.__mockFs.failTx = 1;
+  global.__mockFs.failTxCode = 'failed-precondition';
+  api.markEpisodeWatched(259909, 2, 9, true);
+  await api.flushWatchedEpisodesCloud();
+  assert.equal(api.isWatchedEpisodesCloudDirty(), false);
+  assert.equal(global.__mockFs.docs.get('usuarios/u1').episodiosAssistidos['259909_s2_e9'], true);
 });

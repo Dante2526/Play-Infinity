@@ -45,6 +45,12 @@ import {
   type HqProgressStore,
 } from "../services/hqProgress";
 import {
+  HQ_PROGRESS_UPDATED_EVENT,
+  fetchHqProgressFromCloud,
+  flushHqProgressCloud,
+  markHqProgressDirty,
+} from "../services/hqProgressSync";
+import {
   captureFocalPoint,
   displayedImageRect,
   focalScrollDelta,
@@ -444,7 +450,10 @@ const ComicRow = React.memo(function ComicRow({
   return (
     <section aria-label={title} className="mt-9">
       <h2 className="mb-4 text-xl font-black tracking-tight text-white sm:text-2xl">{title}</h2>
-      <div className="-mx-4 flex snap-x gap-3 overflow-x-auto px-4 pb-2 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden sm:-mx-6 sm:px-6 lg:-mx-10 lg:px-10">
+      {/* scroll-px igual ao px: sem ele o snap-start do 1º card alinha na
+          borda do container e rola o padding pra fora — fileira cortada à
+          esquerda no PC (print do Near). Mesmo padrão ContentRow/Continue. */}
+      <div className="-mx-4 flex snap-x snap-proximity gap-3 overflow-x-auto px-4 pb-2 scroll-px-4 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden sm:-mx-6 sm:px-6 sm:scroll-px-6 lg:-mx-10 lg:px-10 lg:scroll-px-10">
         {items.map((item, index) => (
           <div
             key={itemKey(item)}
@@ -1619,6 +1628,7 @@ export function ComicsPage({
 
   const homeSeqRef = useRef(0);
   const detailSeqRef = useRef(0);
+  const detailLoadingRef = useRef<string | null>(null);
   const searchSeqRef = useRef(0);
   const mangaHomeSeqRef = useRef(0);
   const mangaSearchSeqRef = useRef(0);
@@ -1651,6 +1661,32 @@ export function ComicsPage({
     } catch {
       setProgress({});
     }
+    if (!uid) return;
+    // Continuar lendo sincronizado: baixa/mescla o da nuvem (cache
+    // de 10min no serviço; quota estourada = local vale) e relê.
+    let cancelled = false;
+    void fetchHqProgressFromCloud(uid, profileId).then(() => {
+      if (cancelled) return;
+      try {
+        setProgress(readHqProgress(window.localStorage, uid, profileId));
+      } catch {}
+    });
+    // Progresso feito em outro aparelho (snapshot do App) entra sem
+    // reabrir a página.
+    const onRemoteProgress = (event: Event) => {
+      const detail = (event as CustomEvent).detail;
+      if (detail?.uid !== uid || detail?.profileId !== profileId) return;
+      try {
+        setProgress(readHqProgress(window.localStorage, uid, profileId));
+      } catch {}
+    };
+    window.addEventListener(HQ_PROGRESS_UPDATED_EVENT, onRemoteProgress);
+    return () => {
+      cancelled = true;
+      window.removeEventListener(HQ_PROGRESS_UPDATED_EVENT, onRemoteProgress);
+      // Sair de Quadrinhos não espera o throttle de 15s do push.
+      void flushHqProgressCloud(uid, profileId);
+    };
   }, [isKids, profileId, uid]);
 
   useEffect(() => {
@@ -1941,13 +1977,19 @@ export function ComicsPage({
 
   const openSeries = useCallback(async (item: HqItem) => {
     if (isKids) return;
+    // Clique repetido na mesma série enquanto carrega não dispara
+    // outra requisição (era uma fileira de 502 no console quando o
+    // upstream caía); série diferente continua podendo abrir.
+    if (detailLoadingRef.current === String(item.id)) return;
+    detailLoadingRef.current = String(item.id);
     const seq = ++detailSeqRef.current;
     setDetailLoadingId(String(item.id));
     setDetailError(null);
     setReaderNotice(null);
     try {
+      const nameHint = item.name ? `?name=${encodeURIComponent(item.name.slice(0, 160))}` : "";
       const data = await fetchHq<{ success: true; series: HqSeries }>(
-        `/api/hq/series/${encodeURIComponent(String(item.id))}`,
+        `/api/hq/series/${encodeURIComponent(String(item.id))}${nameHint}`,
       );
       if (seq !== detailSeqRef.current) return;
       if (!data.series) throw new HqApiError("Esta série não foi encontrada.", 404);
@@ -1967,6 +2009,7 @@ export function ComicsPage({
             : "Não consegui abrir esta série agora.",
       );
     } finally {
+      if (detailLoadingRef.current === String(item.id)) detailLoadingRef.current = null;
       if (seq === detailSeqRef.current) setDetailLoadingId(null);
     }
   }, [isKids]);
@@ -2121,6 +2164,9 @@ export function ComicsPage({
     };
     try {
       setProgress(upsertHqProgress(window.localStorage, reader.uid, reader.profileId, entry));
+      // Sync nuvem com throttle (15s): virar página não vira escrita
+      // por página no Firestore.
+      markHqProgressDirty(reader.uid, reader.profileId);
     } catch {
       // Sem storage, a leitura segue; só não guarda o progresso.
     }
@@ -2144,6 +2190,8 @@ export function ComicsPage({
               (entry) => sectionOfEntry(entry) === section,
             ),
       );
+      // Remoção atravessa aparelhos (tombstone) sem esperar throttle.
+      markHqProgressDirty(uid, profileId, { immediate: true });
     } catch {
       // Sem storage, nada a remover neste aparelho.
     }

@@ -169,8 +169,10 @@ export function clearLocalUserData() {
       for (let i = window.localStorage.length - 1; i >= 0; i--) {
         const key = window.localStorage.key(i);
         // Comentários por título + dados escopados por perfil
-        // (histórico/favoritos/assistidos/dirty com sufixo __p_<id>).
-        if (key && (key.startsWith("playinfinity_comments_") || key.includes("__p_"))) {
+        // (histórico/favoritos/assistidos/dirty com sufixo __p_<id>) +
+        // HQ/mangá da conta (progresso/tombstone/dirty/modo do leitor/
+        // balões, chaves pi:hq-* escopadas por uid+perfil).
+        if (key && (key.startsWith("playinfinity_comments_") || key.includes("__p_") || key.startsWith("pi:hq-"))) {
           window.localStorage.removeItem(key);
         }
       }
@@ -183,7 +185,7 @@ export function clearLocalUserData() {
   // Fallback em memória (TV sem localStorage) segue a mesma regra:
   // comentários por título e chaves escopadas por perfil também saem.
   for (const key of Array.from(memoryStorage.keys())) {
-    if (key.startsWith("local:playinfinity_comments_") || key.includes("__p_")) {
+    if (key.startsWith("local:playinfinity_comments_") || key.includes("__p_") || key.startsWith("local:pi:hq-")) {
       memoryStorage.delete(key);
     }
   }

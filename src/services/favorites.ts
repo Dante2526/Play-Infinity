@@ -2,6 +2,7 @@ import { providerCatalogs, featured, featuredCarousel, top10, releases, newest, 
 import { CatalogItem, getAvailabilitySnapshotVersion, isMediaAvailable } from "../utils/mediaUtils";
 import { getDetails, formatImageUrl, formatResponsiveBackdropUrl, TMDBDetails, FALLBACK_POSTER_IMAGE, FALLBACK_BACKDROP_IMAGE } from "./tmdb";
 import { db, auth } from "./firebase";
+import { fetchUserDocShared } from "./userDocCloudFetch";
 import { doc, getDoc, setDoc } from "firebase/firestore";
 import { firestoreQuotaBackoffRemainingMs, noteFirestoreError, noteFirestoreSuccess } from "./firestoreQuotaBackoff";
 import { DEFAULT_PROFILE_ID, extractTmdbCertification, readActiveProfileId, sanitizeProfileId, scopedStorageKey } from "./profileScope";
@@ -419,14 +420,11 @@ export async function fetchFavoritesFromCloud(): Promise<void> {
   const capturedUid = user.uid;
 
   try {
-    let snap = await getDoc(doc(db, "usuarios", user.uid));
-    if (!snap.exists()) {
-      snap = await getDoc(doc(db, "users", user.uid));
-    }
+    const snap = await fetchUserDocShared(user.uid);
     // Conta trocou durante o fetch: não mescla favoritos da anterior.
     if (auth.currentUser?.uid !== capturedUid) return;
-    if (snap.exists()) {
-      const data = snap.data();
+    if (snap.exists && snap.data) {
+      const data = snap.data;
       const activeProfileId = readActiveProfileId();
       const sameIdSet = (a: number[], b: unknown) => {
         if (!Array.isArray(b)) return false;

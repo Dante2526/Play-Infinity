@@ -135,6 +135,7 @@ import { getPlaybackHistory, getItemPlayback, PlaybackHistoryItem, removePlaybac
 import { applyRemoteProfiles, clearLocalProfilesState, fetchProfilesFromCloud, getActiveProfile, profileAvatarGradient } from "./services/profiles";
 import { DEFAULT_PROFILE_ID, PROFILES_UPDATED_EVENT, certificationAge, extractTmdbCertification, filterLiveChannelsForKids, isAllowedForKids, isLiveChannelAllowedForKids, knownKidsCertificationAge, readActiveProfileId, resolveKidsLiveChannel, resolveKidsPlaybackGate } from "./services/profileScope";
 import { clearLocalFavoritesState } from "./services/favorites";
+import { applyRemoteHqProgress, clearLocalHqProgressSyncState, fetchHqProgressFromCloud } from "./services/hqProgressSync";
 const ProfileSwitcherModal = lazyWithRetry(() => import("./components/ProfileSettings").then(m => ({ default: m.ProfileSwitcherModal })));
 import { applyAccessibilityPrefs, loadAccessibilityPrefs, narrateText, narrationTextForElement, stopNarration, ACCESSIBILITY_EVENT } from "./utils/accessibility";
 import { Users } from "lucide-react";
@@ -237,6 +238,7 @@ export default function App() {
       fetchHistoryFromCloud();
       fetchFavoritesFromCloud();
       fetchWatchedFromCloud();
+      void fetchHqProgressFromCloud(auth.currentUser.uid, activeProfile.id);
     }
   }, [activeProfile.id]);
 
@@ -1235,6 +1237,7 @@ export default function App() {
         clearLocalPlaybackHistoryState();
         clearLocalWatchedEpisodesState();
         clearLocalFavoritesState();
+        clearLocalHqProgressSyncState();
         clearLocalProfilesState();
         setActiveProfile(getActiveProfile());
         setUserDisplayName("");
@@ -1259,6 +1262,7 @@ export default function App() {
           fetchHistoryFromCloud(); // Baixa histórico e mescla no login
           fetchFavoritesFromCloud(); // Baixa favoritos da nuvem
           fetchWatchedFromCloud(); // Baixa episódios assistidos
+          void fetchHqProgressFromCloud(); // Continuar lendo HQ/mangá
         });
         fetchReadNotificationsFromCloud(); // Baixa notificações lidas
       } else if (
@@ -1287,6 +1291,7 @@ export default function App() {
         clearLocalPlaybackHistoryState();
         clearLocalWatchedEpisodesState();
         clearLocalFavoritesState();
+        clearLocalHqProgressSyncState();
         clearLocalProfilesState();
         setActiveProfile(getActiveProfile());
       }
@@ -1439,6 +1444,7 @@ export default function App() {
         clearLocalPlaybackHistoryState();
         clearLocalWatchedEpisodesState();
         clearLocalFavoritesState();
+        clearLocalHqProgressSyncState();
         clearLocalProfilesState();
         
         // Derruba Live+VOD+cast e volta p/ login ANTES do signOut:
@@ -1508,6 +1514,15 @@ export default function App() {
         }
       }
 
+      // Continuar lendo HQ/mangá em tempo real, do mesmo snapshot
+      // (zero leitura extra): merge por updatedAt/tombstone; escrita
+      // própria pendente é ignorada e o push-back só agenda quando o
+      // local difere da nuvem (converge, sem loop). Sem campo HQ na
+      // nuvem, o progresso local antigo sobe (migração pré-sync).
+      if (isSubscribed && !snap.metadata?.hasPendingWrites) {
+        applyRemoteHqProgress(data, currentUser.uid);
+      }
+
       // Sincroniza notificações lidas POR PERFIL (principal legado +
       // readNotificationsPorPerfil), sem vazar leitura entre perfis.
       if (isSubscribed && applyRemoteReadNotifications(data)) {
@@ -1562,22 +1577,27 @@ export default function App() {
       return;
     }
 
-    const updatePresence = async () => {
+    let lastPresenceAt = 0;
+    const updatePresence = async (force = false) => {
       if (viewStateTypeRef.current === 'admin') {
         return;
       }
       // Quota estourada: presença não martela escrita a cada 3min.
       if (firestoreQuotaBackoffRemainingMs() > 0) return;
+      const playing = typeof document !== "undefined" && Array.from(document.querySelectorAll("video")).some(
+        (v) => !v.paused && !v.ended && v.readyState > 2,
+      );
       // Aba oculta sem vídeo tocando não está "assistindo agora": pular
       // economiza escrita no Firestore (e o onSnapshot que ela dispara
       // em todos os aparelhos da conta). PiP/áudio em segundo plano
       // continua contando; ao voltar pra tela, atualiza na hora abaixo.
-      if (typeof document !== "undefined" && document.hidden) {
-        const playing = Array.from(document.querySelectorAll("video")).some(
-          (v) => !v.paused && !v.ended && v.readyState > 2,
-        );
-        if (!playing) return;
-      }
+      if (typeof document !== "undefined" && document.hidden && !playing) return;
+      // Navegando sem assistir: presença a cada 10min basta (era 3min
+      // = escrita + entrega aos listeners do doc em cada aba/aparelho,
+      // 20/h por aba aberta). Tocando, mantém 3min ("assistindo
+      // agora" do painel usa janela de 5min). Auditoria 2026-12-27.
+      if (!force && !playing && Date.now() - lastPresenceAt < 10 * 60000) return;
+      lastPresenceAt = Date.now();
       // Presença + sessão do aparelho numa escrita só (antes eram dois
       // updateDoc no mesmo documento a cada 3 min = dobro de writes e
       // de snapshots propagados).
@@ -1600,7 +1620,7 @@ export default function App() {
     };
     updatePresence();
     const interval = setInterval(updatePresence, 3 * 60000); // A cada 3 minutos
-    const onVisible = () => { if (!document.hidden) void updatePresence(); };
+    const onVisible = () => { if (!document.hidden) void updatePresence(true); };
     document.addEventListener("visibilitychange", onVisible);
     return () => {
       clearInterval(interval);

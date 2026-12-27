@@ -1,7 +1,5 @@
 import React, { useState, useEffect } from "react";
 import { Send, Bell, Users, Loader2, MessageSquare, ChevronDown, BellRing, BellOff, Smartphone, HeartHandshake, Clock } from "lucide-react";
-import { collection, getDocs } from "firebase/firestore";
-import { db } from "../services/firebase";
 import { adminFetch } from "../services/adminApi";
 import { ConfirmModal } from "./ConfirmModal";
 
@@ -73,22 +71,16 @@ export function AdminPushNotifications() {
     void fetchNotifStats();
   }, []);
 
+  // Lista p/ push específico vem do notif-stats (já traz email+nome):
+  // antes era um getDocs da coleção inteira a mais a cada abertura
+  // da aba (quota, auditoria 2026-12-27).
   useEffect(() => {
-    const fetchUsers = async () => {
-      try {
-        const snap = await getDocs(collection(db, "usuarios"));
-        const userMap = new Map();
-        snap.forEach(doc => {
-           const d = doc.data();
-           if (d.email) userMap.set(d.email, { email: d.email, name: d.nome || d.name || "Usuário" });
-        });
-        setUsersList(Array.from(userMap.values()).sort((a,b) => a.name.localeCompare(b.name)));
-      } catch(e) {
-        console.error("Erro ao carregar usuários para push:", e);
-      }
-    };
-    fetchUsers();
-  }, []);
+    const userMap = new Map<string, { email: string; name: string }>();
+    for (const u of notifUsers) {
+      if (u.email) userMap.set(u.email, { email: u.email, name: u.name || "Usuário" });
+    }
+    setUsersList(Array.from(userMap.values()).sort((a, b) => a.name.localeCompare(b.name)));
+  }, [notifUsers]);
 
   const handleTemplateSelect = (idx: number) => {
     const t = TEMPLATES[idx];

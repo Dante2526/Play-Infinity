@@ -136,7 +136,9 @@ export async function checkDunningUsers(): Promise<void> {
     }
 
     const now = Date.now();
-    const snapshot = await db.collection("usuarios").get();
+    // Só quem aceitou push é público: filtro indexado em vez de varrer
+    // a coleção inteira 2x/dia (quota de leitura, auditoria 2026-12-27).
+    const snapshot = await db.collection("usuarios").where("notifPermission", "==", "granted").get();
 
     const candidates: DunningCandidate[] = [];
     for (const docSnap of snapshot.docs) {

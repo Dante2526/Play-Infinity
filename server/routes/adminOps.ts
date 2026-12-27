@@ -1727,14 +1727,35 @@ adminOpsRouter.post("/delete-bug-image", (req: Request, res: Response) => {
  *  - Lista por usuário: email, nome, status (4 valores), devices,
  *    lastDunningPushAt, isAdminDevice, notifPromptCount, notifDecidedAt.
  */
-adminOpsRouter.get("/notif-stats", async (_req: Request, res: Response) => {
+// Cache do notif-stats (quota, auditoria 2026-12-27): cada abertura
+// da aba varria a coleção inteira (N leituras); 5min de TTL por
+// processo + stale-if-error (quota estourada serve o último bom em
+// vez de martelar/500). ?refresh=1 fura o cache (botão manual).
+const NOTIF_STATS_TTL_MS = 5 * 60 * 1000;
+let notifStatsCache: { at: number; payload: any } | null = null;
+
+adminOpsRouter.get("/notif-stats", async (req: Request, res: Response) => {
   try {
     const db = getAdminDb();
     if (!db) {
       return res.status(500).json({ success: false, error: "Firebase Firestore não inicializado" });
     }
+    if (req.query.refresh !== "1" && notifStatsCache && Date.now() - notifStatsCache.at < NOTIF_STATS_TTL_MS) {
+      return res.json(notifStatsCache.payload);
+    }
 
-    const snapshot = await db.collection("usuarios").get();
+    // select enxuto: doc do usuário carrega histórico/favoritos
+    // grandes; stats só precisam destes campos (leituras = N igual,
+    // mas sem baixar o doc inteiro por usuário).
+    const snapshot = await db.collection("usuarios").select(
+      "email", "nome", "name", "fcmToken", "fcmTokens", "notifPermission",
+      "lastDunningPushAt", "isAdminDevice", "notifPromptCount", "notifDecidedAt",
+      "tipoAcesso", "accessType", "testarAte", "testarAteEm", "testeExpiracao",
+      "trialUntil", "hqTrialUntil", "subscription", "assinatura", "dataExpiracao",
+      "expirationDate", "plano", "asaasPaymentId", "asaasPaymentDate",
+      "subscriptionId", "firstSubscribedAt", "primeiraAssinaturaEm",
+      "subscriptionHistory", "dataPagamento", "paymentDate", "criadoPorAdmin",
+    ).get();
     const now = Date.now();
 
     let granted = 0;          // notifPermission === 'granted' (decisão aceita)
@@ -1788,7 +1809,7 @@ adminOpsRouter.get("/notif-stats", async (_req: Request, res: Response) => {
     const order = { granted: 0, dismissed: 1, denied: 2, not_asked: 3 } as const;
     users.sort((a, b) => order[a.status] - order[b.status] || a.name.localeCompare(b.name));
 
-    res.json({
+    const payload = {
       success: true,
       stats: {
         total: snapshot.size,
@@ -1801,8 +1822,17 @@ adminOpsRouter.get("/notif-stats", async (_req: Request, res: Response) => {
         delinquent,
       },
       users: users.slice(0, 400), // topo ordenado; base de usuários atual é pequena
-    });
+    };
+    notifStatsCache = { at: Date.now(), payload };
+    res.json(payload);
   } catch (error: any) {
+    // Stale-if-error: quota/rede fora serve o último bom (idade
+    // declarada) em vez de erro — e não martela de novo no próximo
+    // clique dentro do TTL a partir da falha.
+    if (notifStatsCache) {
+      notifStatsCache.at = Date.now();
+      return res.json({ ...notifStatsCache.payload, stale: true });
+    }
     console.error("[adminOps] Erro ao coletar stats de notificações:", error);
     res.status(500).json({ success: false, error: error.message });
   }

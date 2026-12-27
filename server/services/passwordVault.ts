@@ -181,11 +181,14 @@ export interface DecryptedPasswords {
  * Falha por registro (chave errada/adulteração) vira erro daquele
  * cliente, sem derrubar a lista inteira.
  */
-// Cache curto da leitura completa: o painel recarrega a lista de
-// clientes periodicamente e cada carga lia a coleção credenciais
-// inteira (N leituras). 60s + invalidação em storeUserPassword.
+// Cache da leitura completa: o painel recarrega a lista de clientes
+// a cada 5min e cada carga lia a coleção credenciais inteira (N
+// leituras; com usuarios = 2N/5min de painel aberto). TTL de 10min
+// faz recargas alternadas acertarem o cache (metade do dreno);
+// escrita pelo mesmo processo invalida na hora, outro worker vê a
+// senha nova em ≤10min na lista. Auditoria de quota 2026-12-27.
 const decryptedCache = new WeakMap<object, { at: number; value: DecryptedPasswords }>();
-const DECRYPTED_CACHE_MS = 60_000;
+const DECRYPTED_CACHE_MS = 10 * 60_000;
 
 export function invalidateDecryptedPasswordsCache(db: any): void {
   if (db && (typeof db === "object" || typeof db === "function")) decryptedCache.delete(db);

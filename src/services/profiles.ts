@@ -1,4 +1,5 @@
 import { db, auth } from "./firebase";
+import { fetchUserDocShared } from "./userDocCloudFetch";
 import { isAdminEmail, readCachedSubscription } from "../utils/subscriptionStatus";
 import { doc, getDoc, setDoc } from "firebase/firestore";
 import { firestoreQuotaBackoffRemainingMs, noteFirestoreError, noteFirestoreSuccess } from "./firestoreQuotaBackoff";
@@ -501,11 +502,9 @@ export async function fetchProfilesFromCloud(): Promise<void> {
   if (firestoreQuotaBackoffRemainingMs() > 0) return;
   const capturedUid = user.uid;
   try {
-    let snap = await getDoc(doc(db, "usuarios", user.uid));
-    if (auth?.currentUser?.uid !== capturedUid) return;
-    if (!snap.exists()) snap = await getDoc(doc(db, "users", user.uid));
-    if (auth?.currentUser?.uid !== capturedUid || !snap.exists()) return;
-    const data = snap.data() || {};
+    const snap = await fetchUserDocShared(user.uid);
+    if (auth?.currentUser?.uid !== capturedUid || !snap.exists) return;
+    const data = snap.data || {};
     if (data.perfis) {
       applyRemoteProfiles(data.perfis);
     } else if (getProfilesStore().profiles.length > 1) {

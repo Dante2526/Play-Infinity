@@ -775,6 +775,31 @@ export function createHqRouter(deps: HqRouterDeps = {}): Router {
     });
   });
 
+  // Série HQ Now sem cache com upstream fora voltava 502 a cada clique
+  // (log 2026-12-27, ids 3229/2219). Com o título conhecido (lista já
+  // servida neste processo ou ?name= do card clicado), a mesma série
+  // no Jon segura o detalhe — capítulos Jon leem pelo ticket normal.
+  // Título só casa exato (canônico, ano ignorado): série errada nunca.
+  const jonSeriesFallback = async (req: Request, id: number) => {
+    if (!jonEnabledOf(req)) return null;
+    const known = typeof service.getKnownSeriesName === "function"
+      ? service.getKnownSeriesName(id)
+      : null;
+    const hinted = typeof req.query.name === "string" ? req.query.name.slice(0, 160).trim() : "";
+    const title = known || hinted;
+    if (!title) return null;
+    const stripYear = (name: string) => name.replace(/\(\d{4}\)\s*$/, "").trim();
+    const wanted = canonicalHqTitleKey(stripYear(title));
+    if (!wanted) return null;
+    const search = await providers.jonSearch(stripYear(title), "comics").catch(() => null);
+    const candidate = search?.items.find(
+      (item) => canonicalHqTitleKey(stripYear(item.name)) === wanted,
+    );
+    if (!candidate) return null;
+    const slug = String(candidate.id).replace(/^jon:/, "");
+    return providers.getJonSeries(slug).catch(() => null);
+  };
+
   router.get("/api/hq/series/:id", async (req: Request, res: Response) => {
     const id = parseSeriesId(req.params.id);
     if (id === null) {
@@ -805,6 +830,20 @@ export function createHqRouter(deps: HqRouterDeps = {}): Router {
       metadataCacheHeader(res, stale);
       res.json({ success: true, series, ...(stale ? { stale: true } : {}) });
     } catch (err) {
+      if (typeof id === "number" && err instanceof HqUpstreamError) {
+        const fallback = await jonSeriesFallback(req, id);
+        if (fallback) {
+          metadataCacheHeader(res, fallback.stale);
+          res.json({
+            success: true,
+            series: fallback.series,
+            degraded: true,
+            fallback: { from: "hqnow", to: "jon" },
+            ...(fallback.stale ? { stale: true } : {}),
+          });
+          return;
+        }
+      }
       handleError(res, err);
     }
   });
