@@ -8,6 +8,7 @@ import {
 import { decideRemoteKey, isSmartTvDevice, shouldDedupeBack } from '../utils/smartTvKeys';
 import { isEditableTarget } from '../utils/playerKeyboardShortcuts';
 import { getPlayerShellState } from '../utils/playerShellState';
+import { scrollWithinContainer } from '../utils/scrollWithinContainer';
 
 /**
  * Hook global de navegação para Smart TV e controles remotos físicos.
@@ -130,6 +131,15 @@ export function useSmartTV(options: UseSmartTVOptions = {}) {
       el.focus({ preventScroll: true });
     } catch (e) {
       el.focus();
+    }
+
+    // Dentro de diálogo/player, focar nunca rola a janela: rolar o
+    // documento em fullscreen deslocava o palco e sobrava faixa preta
+    // embaixo (drawer de episódios, Near 2026-12-26). Só a lista
+    // rolável do overlay se move.
+    if (el.closest('[role="dialog"], [data-player-open="true"], [data-live-player="true"]')) {
+      scrollWithinContainer(el, { block: 'nearest', inline: 'center', behavior: 'smooth' });
+      return;
     }
 
     const rect = el.getBoundingClientRect();

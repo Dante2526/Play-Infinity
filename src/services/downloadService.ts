@@ -203,7 +203,31 @@ export function planDownloadRetry(input: {
     const sourceSuspect = !authorizationNetwork &&
       (name === "DownloadNetworkError" || name === "AbortError" ||
         (name === "DownloadStallError" && !(Number(input.bytesReceived) > 0)));
-    if (sourceSuspect && candidates.length > 1 && attempt < candidates.length - 1) {
+    // Reset COM parcial reusável não é fonte morta: ela já entregou
+    // bytes desta cópia. Rotacionar aqui jogava o parcial fora e o
+    // ping-pong MixDrop↔StreamTape nunca completava episódio grande
+    // (Harry Potter E2 preso em "conexão interrompida" pós-v1.5.150:
+    // 1 reset entre os segmentos paralelos derrubava a transferência
+    // inteira). Fica na cópia reusando segmentos por até 2 retries
+    // sem progresso (mesmo contador do HTTP com parcial; progresso
+    // novo zera no scheduleRetry); persistindo, aí rotaciona.
+    const reusable = input.reusableBytes === undefined
+      ? Number(input.bytesReceived)
+      : Number(input.reusableBytes);
+    if (sourceSuspect && reusable > 0 && (Number(input.partialHttpRetries) || 0) < 2) {
+      return {
+        url: input.currentUrl,
+        delayMs: Math.min(30_000, 5_000 * 2 ** (Number(input.partialHttpRetries) || 0)),
+        label: "Conexão interrompida — retomando de onde parou…",
+        rotated: false,
+        partialHttpRetry: true,
+      };
+    }
+    // Holds segurando o parcial consomem `attempt` sem rotacionar:
+    // desconta eles da volta de rotação, senão esgotar os holds
+    // prendia na mesma cópia em backoff longo sem tentar a outra.
+    const rotationAttempt = attempt - (Number(input.partialHttpRetries) || 0);
+    if (sourceSuspect && candidates.length > 1 && rotationAttempt < candidates.length - 1) {
       const currentIndex = Math.max(0, candidates.indexOf(input.currentUrl));
       const nextUrl = candidates[(currentIndex + 1) % candidates.length];
       if (nextUrl && nextUrl !== input.currentUrl) {
@@ -1137,12 +1161,30 @@ export async function fetchDownloadBody(input: {
   const fetchFn = input.fetchFn || fetch;
   const startedAt = Date.now();
   let newBytes = 0;
-  const probe = await fetchDownloadRange({
-    fetchFn,
-    url: input.url,
-    signal: input.signal,
-    range: "bytes=0-0",
-  });
+  // Sonda resetada 1x não condena a cópia: deploy/restart da VPS e
+  // reset transitório no byte 0 viravam rotação imediata e, com as
+  // duas cópias resetando uma vez cada, espera longa em "conexão
+  // interrompida" sem nunca baixar. Um retry curto da sonda (só
+  // reset de rede; servidor mudo de 30s e HTTP sobem direto).
+  let probe: Response;
+  try {
+    probe = await fetchDownloadRange({
+      fetchFn,
+      url: input.url,
+      signal: input.signal,
+      range: "bytes=0-0",
+    });
+  } catch (err) {
+    if ((err as any)?.name !== "DownloadNetworkError" || input.signal.aborted) throw err;
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    if (input.signal.aborted) throw err;
+    probe = await fetchDownloadRange({
+      fetchFn,
+      url: input.url,
+      signal: input.signal,
+      range: "bytes=0-0",
+    });
+  }
   if (!probe.ok && probe.status !== 206) {
     try { await probe.body?.cancel(); } catch {}
     throw downloadHttpError(probe.status);
@@ -1346,13 +1388,19 @@ export async function fetchDownloadBody(input: {
         });
       } catch (err) {
         lastError = err;
-        // Reset/mismatch do corpo (TypeError) e servidor mudo
-        // (AbortError) são suspeita da FONTE: repetir o segmento na
-        // mesma cópia 4x só atrasa a rotação que resolve. Sobe já
-        // p/ o plano externo trocar de fonte. Stall/truncamento
-        // limpo e HTTP transitório retomam o segmento aqui dentro.
-        const sourceSuspect = (err as any)?.name === "DownloadNetworkError" ||
-          (err as any)?.name === "AbortError" ||
+        // Reset de UM segmento não prova fonte morta: com 4 conexões
+        // paralelas pela VPS, um reset transitório é comum e matar a
+        // transferência inteira (abortando os irmãos e rotacionando,
+        // perdendo o parcial) fazia episódio grande nunca completar
+        // — Harry Potter E2 em "conexão interrompida" pós-v1.5.150.
+        // O segmento retoma do byte onde parou aqui dentro (teto de
+        // 4 tentativas do loop); fonte que reseta sempre esgota o
+        // teto e aí o plano externo rotaciona. Servidor MUDO
+        // (AbortError = 30s sem headers) sem nenhum byte novo nesta
+        // transferência continua suspeita da fonte: sobe já p/
+        // rotacionar sem pagar 4 timeouts. 401 sobe p/ renovar ticket.
+        const sourceSuspect =
+          ((err as any)?.name === "AbortError" && newBytes === 0) ||
           ((err as any)?.name === "DownloadHttpError" && (err as any)?.status === 401);
         if (input.signal.aborted || failureController.signal.aborted ||
             sourceSuspect || !isRetryableDownloadError(err) || attempt >= 3) throw err;

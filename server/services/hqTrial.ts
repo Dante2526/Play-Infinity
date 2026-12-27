@@ -27,7 +27,14 @@
  *    como verificar o perfil ativo, só a conta.
  *
  * Falha ao confirmar plano/conta = 503 próprio (nunca "sem direito"
- * pra quem talvez tenha, nunca libera no escuro).
+ * pra quem talvez tenha, nunca libera no escuro). Exceções provadas,
+ * iguais às do download (quota do Firestore estourada em 2026-12-26
+ * travava até o dono em "Não foi possível confirmar seu acesso"):
+ * admin verificado decide SEM ler o Firestore; acesso já provado
+ * neste processo (Plus/vitalício/teste vigente) usa o último doc bom
+ * por até 24h se a leitura falhar, rederivando os vencimentos a cada
+ * pedido. Ativar janela nova NUNCA usa doc velho — sem gravar a
+ * janela em transação, não há ativação (503 honesto).
  */
 import { deriveStatus, isAdminEmail, parseTrialTimestamp } from "../../src/utils/subscriptionStatus";
 import { isShortTrialPlan } from "../../src/utils/subscriptionHistory";
@@ -251,6 +258,58 @@ function toResult(uid: string, d: HqAccessDecision, activatedNow = false): HqAut
   };
 }
 
+/** Doc bom reaproveitado sem reler (status/ticket repetidos). */
+export const HQ_PLAN_CACHE_TTL_MS = 5 * 60 * 1000;
+/** Último doc bom ainda prova acesso se o Firestore cair/quota. */
+export const HQ_PLAN_STALE_MS = 24 * 60 * 60 * 1000;
+/** Após erro de leitura, não martela o Firestore a cada retry. */
+export const HQ_PLAN_ERROR_BACKOFF_MS = 5 * 60 * 1000;
+
+interface HqPlanCacheEntry {
+  data: Record<string, unknown>;
+  collection: "usuarios" | "users";
+  at: number;
+  errorAt: number;
+}
+const hqPlanCache = new Map<string, HqPlanCacheEntry>();
+
+function rememberHqPlan(
+  uid: string,
+  data: Record<string, unknown>,
+  collection: "usuarios" | "users",
+  at: number,
+): void {
+  if (!hqPlanCache.has(uid) && hqPlanCache.size >= 5000) {
+    const oldest = hqPlanCache.keys().next().value;
+    if (oldest) hqPlanCache.delete(oldest);
+  }
+  hqPlanCache.set(uid, { data, collection, at, errorAt: 0 });
+}
+
+/**
+ * Decisão pelo último doc bom, só quando ela LIBERA leitura agora
+ * (vencimentos rederivados com `now`: janela/Plus que venceu no meio
+ * não continua liberando pelo cache). Negado/canActivate pelo doc
+ * velho nunca decide — quem chama relê ou fecha com 503.
+ */
+function allowedFromCachedPlan(
+  uid: string,
+  entry: HqPlanCacheEntry,
+  decideOpts: Parameters<typeof decideHqAccess>[1],
+): HqAuthResult | null {
+  const d = decideHqAccess(entry.data, decideOpts);
+  return d.allowed ? toResult(uid, d) : null;
+}
+
+const authUnavailable = (uid: string): HqAuthResult => ({
+  ok: false,
+  uid,
+  canActivate: false,
+  status: 503,
+  code: "HQ_AUTH_UNAVAILABLE",
+  error: "Não foi possível confirmar seu acesso agora. Tente de novo em instantes.",
+});
+
 /**
  * Autoriza leitura de HQ pelo Bearer Firebase.
  * mode "peek": só decide (status/vitrine e pré-checagem do ticket —
@@ -280,57 +339,101 @@ export async function authorizeHqRead(
     now,
     trialEnabled: opts.trialEnabled,
   };
+  // Dono/admin verificado: a regra já decide sem doc. Ler o Firestore
+  // antes só fazia a quota estourada travar quem tem direito vitalício
+  // (mesmo furo do download corrigido na v1.5.150). Admin NÃO
+  // verificado não ganha atalho nenhum.
+  if (user.emailVerified === true && isAdminEmail(user.email)) {
+    return toResult(user.uid, decision("vitalicio", true, false, null));
+  }
+  const cached = hqPlanCache.get(user.uid);
+  // Atalho fresco só pro acesso já liberado: negado/canActivate relê
+  // (upgrade/ativação recém-feita não fica preso no cache).
+  if (cached && now - cached.at < HQ_PLAN_CACHE_TTL_MS) {
+    const fresh = allowedFromCachedPlan(user.uid, cached, decideOpts);
+    if (fresh) return fresh;
+  }
+  // Erro recente (quota): não martela o Firestore a cada status/
+  // ticket — serve o último acesso provado ou fecha com 503.
+  if (cached?.errorAt && now - cached.errorAt < HQ_PLAN_ERROR_BACKOFF_MS) {
+    if (now - cached.at <= HQ_PLAN_STALE_MS) {
+      const stale = allowedFromCachedPlan(user.uid, cached, decideOpts);
+      if (stale) return stale;
+    }
+    return authUnavailable(user.uid);
+  }
   try {
     const db = deps.db ?? getAdminDb();
     if (!db) throw new Error("Firestore indisponível");
     // O doc mora em `usuarios`, ou `users` legado (mesma regra do
     // trial geral/download): a janela grava no doc que o cliente lê.
-    let userRef = db.collection("usuarios").doc(user.uid);
-    if (!(await userRef.get()).exists) {
-      const legacyRef = db.collection("users").doc(user.uid);
-      if ((await legacyRef.get()).exists) {
-        userRef = legacyRef;
-      } else {
-        // Sem doc: só admin verificado lê (vitalício); conta órfã não
-        // ganha janela nem ressuscita.
-        return toResult(user.uid, decideHqAccess(null, decideOpts));
-      }
-    }
+    // Coleção já conhecida pelo cache pula a leitura de descoberta.
+    let collection: "usuarios" | "users" = cached?.collection ?? "usuarios";
+    let userRef = db.collection(collection).doc(user.uid);
 
     if (opts.mode === "peek") {
-      const snap = await userRef.get();
-      return toResult(user.uid, decideHqAccess(snap.exists ? snap.data() : null, decideOpts));
+      let snap = await userRef.get();
+      if (!snap.exists && !cached) {
+        const legacyRef = db.collection("users").doc(user.uid);
+        const legacySnap = await legacyRef.get();
+        if (legacySnap.exists) {
+          collection = "users";
+          snap = legacySnap;
+        }
+      }
+      const data = snap.exists ? snap.data() : null;
+      if (data) rememberHqPlan(user.uid, data, collection, now);
+      else hqPlanCache.delete(user.uid); // doc sumiu: cache não ressuscita
+      return toResult(user.uid, decideHqAccess(data, decideOpts));
+    }
+
+    if (!cached) {
+      if (!(await userRef.get()).exists) {
+        const legacyRef = db.collection("users").doc(user.uid);
+        if ((await legacyRef.get()).exists) {
+          collection = "users";
+          userRef = legacyRef;
+        } else {
+          // Sem doc: conta órfã não ganha janela nem ressuscita
+          // (admin verificado já saiu pelo atalho acima).
+          return toResult(user.uid, decideHqAccess(null, decideOpts));
+        }
+      }
     }
 
     const outcome = await db.runTransaction(async (transaction: any) => {
       const snap = await transaction.get(userRef);
       const data = snap.exists ? snap.data() : null;
       const d = decideHqAccess(data, decideOpts);
-      if (!d.canActivate) return { decision: d, activatedNow: false };
+      if (!d.canActivate) return { decision: d, activatedNow: false, data };
       const untilMs = now + HQ_TRIAL_DURATION_MS;
-      transaction.set(
-        userRef,
-        {
-          hqTrialUntil: new Date(untilMs).toISOString(),
-          hqTrialUsedAt: new Date(now).toISOString(),
-        },
-        { merge: true },
-      );
+      const fields = {
+        hqTrialUntil: new Date(untilMs).toISOString(),
+        hqTrialUsedAt: new Date(now).toISOString(),
+      };
+      transaction.set(userRef, fields, { merge: true });
       return {
         decision: decision("hq-trial", true, false, untilMs),
         activatedNow: true,
+        data: { ...(data || {}), ...fields },
       };
     });
+    if (outcome.data) rememberHqPlan(user.uid, outcome.data, collection, now);
+    else hqPlanCache.delete(user.uid);
     return toResult(user.uid, outcome.decision, outcome.activatedNow);
   } catch (err) {
     console.warn("[hqTrial] Falha ao confirmar acesso HQ:", (err as any)?.message || err);
-    return {
-      ok: false,
-      uid: user.uid,
-      canActivate: false,
-      status: 503,
-      code: "HQ_AUTH_UNAVAILABLE",
-      error: "Não foi possível confirmar seu acesso agora. Tente de novo em instantes.",
-    };
+    // Quota/Firestore fora: acesso já provado neste processo segue
+    // valendo pelo último doc bom (≤24h, vencimento rederivado);
+    // sem prova anterior, ou só com janela por ativar, 503 honesto —
+    // ativar sem gravar repetiria a janela a cada pedido.
+    if (cached) {
+      cached.errorAt = now;
+      if (now - cached.at <= HQ_PLAN_STALE_MS) {
+        const stale = allowedFromCachedPlan(user.uid, cached, decideOpts);
+        if (stale) return stale;
+      }
+    }
+    return authUnavailable(user.uid);
   }
 }

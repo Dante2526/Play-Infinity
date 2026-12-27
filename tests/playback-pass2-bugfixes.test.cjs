@@ -64,7 +64,7 @@ test('Bug 5 (Pass 2): NetflixPlayerSkin trata seek reverso via seekOriginTimeRef
   assert.match(skin, /const seekForward = seekTarget >= seekOrigin;/);
   assert.match(skin, /!seekForward && incomingTime <= seekTarget \+ 1\.5 && incomingTime < seekOrigin - 0\.5/);
   assert.match(skin, /if \(prev\.muted && next > 0\) \{\s*sendCommand\(\{ type: "SET_MUTED", muted: false \}\);/);
-  assert.match(skin, /activeDrawerEpisodeRef\.current\?\.scrollIntoView\(\{ block: 'center' \}\)/);
+  assert.match(read('src/components/player/EpisodeDrawer.tsx'), /scrollWithinContainer\(activeDrawerEpisodeRef\.current, \{ block: \"center\" \}\)/);
 
   // Novo modelo (auditoria 10): SET_VOLUME manual define
   // muted = (vol === 0) atrás de !preserveMuted — volume 0 muta,

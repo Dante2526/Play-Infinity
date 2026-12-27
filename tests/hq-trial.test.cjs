@@ -268,9 +268,60 @@ test('authorize: sem token 401, db fora 503, sem doc 403', async () => {
   assert.equal(semDoc.status, 403);
   assert.equal(semDoc.kind, 'no-doc');
   const quebrado = { collection: () => { throw new Error('firestore fora'); } };
-  const fora = await api.authorizeHqRead(reqWith('base1'), { mode: 'peek' }, depsFor(quebrado));
+  // uid nunca provado neste processo: sem doc bom, db fora = 503.
+  const fora = await api.authorizeHqRead(reqWith('sem-prova1'), { mode: 'peek' }, depsFor(quebrado));
   assert.equal(fora.status, 503);
   assert.equal(fora.code, 'HQ_AUTH_UNAVAILABLE');
+});
+
+test('authorize: quota não trava admin verificado nem acesso já provado (igual download)', async () => {
+  const quota = { collection: () => { throw new Error('8 RESOURCE_EXHAUSTED: Quota exceeded.'); } };
+  const adminDeps = (at = now, emailVerified = true) => ({
+    db: quota,
+    now: () => at,
+    verifyToken: async () => ({ uid: 'dono1', email: 'naylanmoreira350@gmail.com', emailVerified }),
+  });
+  // Admin verificado decide sem ler o Firestore, peek e activate.
+  for (const mode of ['peek', 'activate']) {
+    const dono = await api.authorizeHqRead(reqWith('dono1'), { mode }, adminDeps());
+    assert.equal(dono.ok, true, `admin verificado lê com quota estourada (${mode})`);
+    assert.equal(dono.kind, 'vitalicio');
+  }
+  // Admin NÃO verificado não ganha atalho: cai na leitura e no 503.
+  const naoVerificado = await api.authorizeHqRead(reqWith('dono1'), { mode: 'peek' }, adminDeps(now, false));
+  assert.equal(naoVerificado.status, 503);
+
+  // Plus já provado neste processo: leitura seguinte sob quota usa o
+  // último doc bom mesmo passado o TTL fresco, sem reler no backoff.
+  const db = fakeDb({ usuarios: { plus1: { plano: 'plus', assinatura: 'ATIVA', dataExpiracao: iso(now + 30 * 24 * 60 * MIN) } } });
+  const provado = await api.authorizeHqRead(reqWith('plus1'), { mode: 'peek' }, depsFor(db));
+  assert.equal(provado.ok, true);
+  assert.equal(provado.kind, 'plus');
+  const sobQuota = await api.authorizeHqRead(reqWith('plus1'), { mode: 'peek' }, depsFor(quota, now + 10 * MIN));
+  assert.equal(sobQuota.ok, true, 'Plus provado não trava na quota');
+  assert.equal(sobQuota.kind, 'plus');
+  const noBackoff = await api.authorizeHqRead(reqWith('plus1'), { mode: 'activate' }, depsFor(quota, now + 11 * MIN));
+  assert.equal(noBackoff.ok, true, 'backoff serve o provado sem martelar o Firestore');
+
+  // Janela HQ vigente provada idem; vencida no doc bom não libera.
+  const dbJanela = fakeDb({ usuarios: { janela1: { plano: 'standard', assinatura: 'ATIVA', hqTrialUntil: iso(now + 20 * MIN), hqTrialUsedAt: iso(now - 10 * MIN) } } });
+  assert.equal((await api.authorizeHqRead(reqWith('janela1'), { mode: 'peek' }, depsFor(dbJanela))).ok, true);
+  const janelaQuota = await api.authorizeHqRead(reqWith('janela1'), { mode: 'peek' }, depsFor(quota, now + 10 * MIN));
+  assert.equal(janelaQuota.ok, true);
+  assert.equal(janelaQuota.accessUntil, now + 20 * MIN);
+  const janelaVencida = await api.authorizeHqRead(reqWith('janela1'), { mode: 'peek' }, depsFor(quota, now + 21 * MIN));
+  assert.equal(janelaVencida.ok, false, 'janela vencida não libera pelo cache');
+  assert.equal(janelaVencida.status, 503);
+
+  // Só elegível a ativar (sem acesso provado): quota = 503 honesto,
+  // nunca ativa janela sem gravar (repetiria a cada pedido).
+  const dbBase = fakeDb({ usuarios: { basequota1: { plano: 'standard', assinatura: 'ATIVA', dataExpiracao: iso(now + 10 * 24 * 60 * MIN) } } });
+  const elegivel = await api.authorizeHqRead(reqWith('basequota1'), { mode: 'peek' }, depsFor(dbBase));
+  assert.equal(elegivel.canActivate, true);
+  const ativarQuota = await api.authorizeHqRead(reqWith('basequota1'), { mode: 'activate' }, depsFor(quota, now + 10 * MIN));
+  assert.equal(ativarQuota.ok, false);
+  assert.equal(ativarQuota.status, 503);
+  assert.equal(dbBase.writes.length, 0, 'nenhuma janela gravada/ativada no escuro');
 });
 
 // ---------- rotas ----------
@@ -290,7 +341,8 @@ async function withHqServer(deps, fn) {
 }
 
 test('rotas: status não ativa, activate ativa uma vez, trialEnabled do admin chega na decisão', async () => {
-  const db = fakeDb({ usuarios: { base1: { plano: 'standard', assinatura: 'ATIVA' } } });
+  // uid próprio: o cache de plano é estado do processo (base1 já provou janela acima)
+  const db = fakeDb({ usuarios: { rota1: { plano: 'standard', assinatura: 'ATIVA' } } });
   const seenTrialEnabled = [];
   const authorizeHq = (req, opts) => {
     seenTrialEnabled.push(opts.trialEnabled);
@@ -298,7 +350,7 @@ test('rotas: status não ativa, activate ativa uma vez, trialEnabled do admin ch
   };
   const service = { getChapter: async () => { throw new Error('não devia buscar capítulo'); } };
   await withHqServer({ service, authorizeHq, getSettings: async () => ({ enabled: true, trialEnabled: true }) }, async (base) => {
-    const headers = { authorization: 'Bearer token-base1' };
+    const headers = { authorization: 'Bearer token-rota1' };
     const status = await (await nativeFetch(base + '/api/hq/trial/status', { headers })).json();
     assert.equal(status.kind, 'hq-trial-available');
     assert.equal(status.canActivate, true);
@@ -320,13 +372,13 @@ test('rotas: status não ativa, activate ativa uma vez, trialEnabled do admin ch
   assert.ok(seenTrialEnabled.every((v) => v === true));
 
   // Admin desligou o teste: status diz trial-disabled, sem ativar.
-  const db2 = fakeDb({ usuarios: { base1: { plano: 'standard', assinatura: 'ATIVA' } } });
+  const db2 = fakeDb({ usuarios: { rota2: { plano: 'standard', assinatura: 'ATIVA' } } });
   await withHqServer({
     service,
     authorizeHq: (req, opts) => api.authorizeHqRead(req, opts, depsFor(db2)),
     getSettings: async () => ({ enabled: true, trialEnabled: false }),
   }, async (base) => {
-    const headers = { authorization: 'Bearer token-base1' };
+    const headers = { authorization: 'Bearer token-rota2' };
     const status = await (await nativeFetch(base + '/api/hq/trial/status', { headers })).json();
     assert.equal(status.trialEnabled, false);
     assert.equal(status.kind, 'trial-disabled');
@@ -337,7 +389,7 @@ test('rotas: status não ativa, activate ativa uma vez, trialEnabled do admin ch
 });
 
 test('rotas: ticket ativa só com capítulo confirmado e expira no fim da janela', async () => {
-  const db = fakeDb({ usuarios: { base1: { plano: 'standard', assinatura: 'ATIVA' } } });
+  const db = fakeDb({ usuarios: { rota3: { plano: 'standard', assinatura: 'ATIVA' } } });
   const authorizeHq = (req, opts) => api.authorizeHqRead(req, opts, depsFor(db));
   let chapterOk = false;
   const issued = [];
@@ -355,7 +407,7 @@ test('rotas: ticket ativa só com capítulo confirmado e expira no fim da janela
     },
   };
   await withHqServer({ service, authorizeHq, getSettings: async () => ({ enabled: true }) }, async (base) => {
-    const headers = { authorization: 'Bearer token-base1' };
+    const headers = { authorization: 'Bearer token-rota3' };
     const falho = await nativeFetch(base + '/api/hq/chapter/100/ticket', { method: 'POST', headers });
     assert.equal(falho.status, 404);
     assert.equal(db.writes.length, 0, 'capítulo indisponível não queima a janela');

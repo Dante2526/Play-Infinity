@@ -11,6 +11,7 @@ import {
   getSeasonWatchedCount,
 } from "../../services/watchedEpisodes";
 import { nextAvailableEpisodeNumber } from "../../utils/playerIntegration";
+import { scrollWithinContainer } from "../../utils/scrollWithinContainer";
 import type { TMDBDetails } from "../../services/tmdb";
 
 // Seletor rápido de temporada/episódio do VideoPlayerModal (apenas séries,
@@ -79,7 +80,7 @@ export const ModalSeasonEpisodePicker = memo(function ModalSeasonEpisodePicker({
                 return (
                   <button
                     key={s}
-                    onFocus={(e) => e.currentTarget.scrollIntoView({ block: "nearest", inline: "nearest" })}
+                    onFocus={(e) => scrollWithinContainer(e.currentTarget, { inline: "nearest" })}
                     onClick={() => handleSeasonChange(s)}
                     className={`relative min-h-[44px] min-w-[44px] px-2.5 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 focus-visible:ring-offset-2 focus-visible:ring-offset-black flex items-center gap-1 shrink-0 ${isCurrent
                         ? "bg-gradient-to-r from-orange-600 to-amber-600 text-white shadow-md shadow-orange-600/30 font-extrabold"
@@ -165,7 +166,7 @@ export const ModalSeasonEpisodePicker = memo(function ModalSeasonEpisodePicker({
                     <button
                       key={ep}
                       ref={isCurrent ? activeEpisodeBtnRef : null}
-                      onFocus={(e) => e.currentTarget.scrollIntoView({ block: "nearest", inline: "nearest" })}
+                      onFocus={(e) => scrollWithinContainer(e.currentTarget, { inline: "nearest" })}
                       onClick={() => handleEpisodeChange(ep)}
                       aria-label={watched ? `Episódio ${ep}, assistido` : `Episódio ${ep}`}
                       aria-current={isCurrent ? "true" : undefined}

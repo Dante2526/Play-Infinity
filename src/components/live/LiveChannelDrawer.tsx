@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useBackInterceptor } from '../../hooks/useBackInterceptor';
 import { Search, Tv, X } from 'lucide-react';
 import { liveChannelMatchesSearch, type LiveChannel } from '../../data/liveChannels';
+import { scrollWithinContainer } from '../../utils/scrollWithinContainer';
 
 // Gaveta lateral de canais do player ao vivo (presentacional: só props/callbacks).
 // Extraída de LivePlayerModal.tsx (Fase 2 da refatoração, sem mudança de comportamento).
@@ -54,7 +55,7 @@ export const LiveChannelDrawer: React.FC<LiveChannelDrawerProps> = ({
   useEffect(() => {
     const button = currentButtonRef.current;
     if (button) {
-      button.scrollIntoView({ block: 'center' });
+      scrollWithinContainer(button, { block: 'center' });
       button.focus({ preventScroll: true });
     }
     // Só na abertura da gaveta.

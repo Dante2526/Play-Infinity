@@ -46,6 +46,7 @@ import { SkinVerticalSliders } from "./player/SkinVerticalSliders";
 import { SkinCenterControls } from "./player/SkinCenterControls";
 import { SpeedMenu } from "./player/SpeedMenu";
 import { EpisodeDrawer } from "./player/EpisodeDrawer";
+import { scrollWithinContainer } from "../utils/scrollWithinContainer";
 import { AudioSubtitleModal } from "./player/AudioSubtitleModal";
 import { NextEpisodePrompt } from "./player/NextEpisodePrompt";
 import { ScrubPreviewCard } from "./player/ScrubPreviewCard";
@@ -770,19 +771,15 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     const rafId = requestAnimationFrame(() => {
       if (selectedServerBtnRef.current) {
         serversScrolledForOpenRef.current = true;
-        selectedServerBtnRef.current.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+        scrollWithinContainer(selectedServerBtnRef.current, { block: 'nearest', behavior: 'smooth' });
       }
     });
     return () => cancelAnimationFrame(rafId);
   }, [showAudioSubtitleModal, serversLoading, serversList]);
 
-  useEffect(() => {
-    if (!showEpisodeDrawer) return;
-    const rafId = requestAnimationFrame(() => {
-      activeDrawerEpisodeRef.current?.scrollIntoView({ block: 'center' });
-    });
-    return () => cancelAnimationFrame(rafId);
-  }, [showEpisodeDrawer, episode, season, mediaId]);
+  // Scroll do drawer até o episódio atual mora no EpisodeDrawer
+  // (só a lista rola; scrollIntoView aqui rolava o documento em
+  // fullscreen e o palco subia deixando faixa preta embaixo).
 
   // Preferências selecionadas no modal de áudio/legendas (derivado do servidor)
   const selectedAudio = ["srv_saimo", "srv_saimo_hls", "srv_saimo_mp4"].includes(activeServerKey) ? "saimo" : activeServerKey === "srv_vip" ? "vip" : activeServerKey === "srv_mixdrop" ? "mixdrop" : activeServerKey === "srv_byse" ? "byse" : activeServerKey === "srv_streamtape" ? "streamtape" : activeServerKey === "srv_vidara" ? "vidara" : activeServerKey === "srv_lulu" ? "lulu" : activeServerKey === "srv_watchplay" ? "watchplay" : "en-US";

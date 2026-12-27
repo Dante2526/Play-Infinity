@@ -2,6 +2,7 @@ import { preparePlaybackStartup, createStartupMediaClock, startupMediaLimit, sta
 import { triggerBysePrewarm } from "../services/bysePrewarm";
 import { buildRenewalUrl, buildResumeTelemetry, decideResumeWatchdog, isLongPause, resumeDeadlineMs, resumeProfileFor, shouldRenewWhilePaused, renewalResponseProvesSource, type ResumeOutcome } from "../services/resumeAfterPause";
 import { getApiBaseUrl } from "../utils/apiBaseUrl";
+import { scrollWithinContainer } from "../utils/scrollWithinContainer";
 import { isSmartTvUserAgent } from "../utils/smartTvKeys";
 import { prewarmProviderForServerKey, triggerNextEpisodePrewarm } from "../services/nextEpisodePrewarm";
 import { buildTransitionTelemetry, canConsumePrepared, decideNextEpisodePreload, remainingSeconds, shouldAttemptPrepare, PREPARE_RENEW_MS, resolveTransitionResumeSeconds, shouldDiscardPrepared, shouldStartCountdown, nextSeekBackStreak, isSeekBackConfirmed, shouldFreezeCountdown, countdownSecondsForRemaining, shouldRearmDismissedCountdown, isInCredits, decideNextEpisodeInteraction, shouldAcceptEnded, transitionCoverLabel, COUNTDOWN_LEAD_SECONDS, TRANSITION_TELEMETRY_EVENT, type PreparedNextStartup, type TransitionOutcome, type TransitionTrigger } from "../services/nextEpisodeTransition";
@@ -1451,9 +1452,8 @@ export function VideoPlayerModal({
   // Auto-scroll do botão do episódio ativo
   useEffect(() => {
     if (activeEpisodeBtnRef.current) {
-      activeEpisodeBtnRef.current.scrollIntoView({
+      scrollWithinContainer(activeEpisodeBtnRef.current, {
         behavior: 'smooth',
-        block: 'nearest',
         inline: 'center'
       });
     }
@@ -6170,7 +6170,7 @@ export function VideoPlayerModal({
           id="player-stage-container"
           onMouseMove={handleStageMouseMove}
           onMouseLeave={handleStageMouseLeave}
-          className={`relative w-full bg-black flex items-center justify-center overflow-hidden group select-none ${isExpanded || isNativePiP ? "w-full h-full flex-1 fixed inset-0 z-[999999]" : "aspect-video"
+          className={`w-full bg-black flex items-center justify-center overflow-hidden group select-none ${isExpanded || isNativePiP ? "w-full h-full flex-1 fixed inset-0 z-[999999]" : "relative aspect-video"
             }`}
         >
           {/* Inner Viewport Rotacionável para modo Paisagem (Widescreen Deitado) no Celular */}

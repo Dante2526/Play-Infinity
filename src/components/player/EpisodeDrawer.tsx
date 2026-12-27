@@ -8,6 +8,7 @@ import { findHistoryEntry, isResumeCompleted } from "../ContinueWatchingRow";
 import type { NetflixPlayerSkinProps } from "../NetflixPlayerSkin";
 import { getSeasonDetails } from "../../services/tmdb";
 import { getOfflineEpisodeIndex } from "../../services/downloadService";
+import { scrollWithinContainer } from "../../utils/scrollWithinContainer";
 import {
   browseToSeason,
   initialBrowseSeason,
@@ -121,6 +122,17 @@ export const EpisodeDrawer = React.memo(function EpisodeDrawer({
     // retry manual entra pelo nonce.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [showEpisodeDrawer, playingSeason, browseSeason, tmdbId, browseRetryNonce]);
+  // Abrir (ou trocar o episódio tocando com a gaveta aberta): centra o
+  // episódio atual rolando SÓ a lista. scrollIntoView rolava todos os
+  // ancestrais incl. o documento em fullscreen — palco subia e sobrava
+  // faixa preta embaixo dos controles (Near, 2026-12-26).
+  useEffect(() => {
+    if (!showEpisodeDrawer || browseSeason !== playingSeason) return;
+    const rafId = requestAnimationFrame(() => {
+      scrollWithinContainer(activeDrawerEpisodeRef.current, { block: "center" });
+    });
+    return () => cancelAnimationFrame(rafId);
+  }, [showEpisodeDrawer, browseSeason, playingSeason, episode, activeDrawerEpisodeRef]);
   useFocusTrap(dialogRef, {
     active: showEpisodeDrawer,
     initialFocus: activeDrawerEpisodeRef.current ?? undefined,

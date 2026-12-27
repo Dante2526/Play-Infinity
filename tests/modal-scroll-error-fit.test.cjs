@@ -17,7 +17,7 @@ test('fileiras horizontais declaram pan-x (html/body só têm pan-y)', () => {
 test('picker: fileiras encolhem (min-w-0) e foco D-pad rola o botão pra vista', () => {
   const src = read('src/components/player/ModalSeasonEpisodePicker.tsx');
   assert.equal((src.match(/min-w-0 max-w-full/g) || []).length, 2);
-  assert.equal((src.match(/scrollIntoView\(\{ block: "nearest", inline: "nearest" \}\)/g) || []).length, 2);
+  assert.equal((src.match(/scrollWithinContainer\(e\.currentTarget, \{ inline: "nearest" \}\)/g) || []).length, 2);
   assert.match(src, /overflow-x-auto season-scrollbar/);
 });
 

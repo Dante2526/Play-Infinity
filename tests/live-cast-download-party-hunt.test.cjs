@@ -150,7 +150,7 @@ test('6/14/18: categoria kids reseta, busca varre todos, favoritos por perfil', 
 
 test('13: gaveta foca/rola canal atual, busca em lista grande, janela limitada', () => {
   const drawer = read('src/components/live/LiveChannelDrawer.tsx');
-  assert.match(drawer, /scrollIntoView\(\{ block: 'center' \}\)/);
+  assert.match(drawer, /scrollWithinContainer\(button, \{ block: 'center' \}\)/);
   assert.match(drawer, /button\.focus\(\{ preventScroll: true \}\)/);
   assert.match(drawer, /allChannels\.length > 12/);
   assert.match(drawer, /DRAWER_WINDOW = 80/);

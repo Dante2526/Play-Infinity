@@ -164,7 +164,7 @@ test('episode advancement remains available independently of the removed Vizer p
     // pra evidência de um episódio não vazar pro próximo.
     assertStrict.match(modalSrc, /const mergedHints=demoteDeniedWarm\(identity,startupHintsRef\.current\.identity===identity\?mergeServerHintsPreservingWarm\(startupHintsRef\.current\.hints,result\.hints\):result\.hints\);\s*startupHintsRef\.current=\{identity,hints:mergedHints\};setStartupHints\(startupHintsRef\.current\);/);
     assertStrict.match(modalSrc, /normalizeVisibleServerKey\(selectedServerKey,\s*serversRef\.current\)/);
-    assertStrict.match(skinSrc, /selectedServerBtnRef\.current\.scrollIntoView/);
+    assertStrict.match(skinSrc, /scrollWithinContainer\(selectedServerBtnRef\.current/);
   });
 
   nodeTest('seletor segura skeleton até verificação concluir, sem lista completa nem fallback', () => {
