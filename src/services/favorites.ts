@@ -3,6 +3,7 @@ import { CatalogItem, getAvailabilitySnapshotVersion, isMediaAvailable } from ".
 import { getDetails, formatImageUrl, formatResponsiveBackdropUrl, TMDBDetails, FALLBACK_POSTER_IMAGE, FALLBACK_BACKDROP_IMAGE } from "./tmdb";
 import { db, auth } from "./firebase";
 import { doc, getDoc, setDoc } from "firebase/firestore";
+import { firestoreQuotaBackoffRemainingMs, noteFirestoreError, noteFirestoreSuccess } from "./firestoreQuotaBackoff";
 import { DEFAULT_PROFILE_ID, extractTmdbCertification, readActiveProfileId, sanitizeProfileId, scopedStorageKey } from "./profileScope";
 import {
   scheduleCacheSignature as buildScheduleCacheSignature,
@@ -372,6 +373,7 @@ function syncFavoritesToCloud(ids: number[], profileId: string = readActiveProfi
     syncTimeouts.delete(pid);
     const user = auth.currentUser;
     if (!user || user.uid !== capturedUid) return; // Só sincroniza logado, na mesma conta
+    if (firestoreQuotaBackoffRemainingMs() > 0) return; // quota: próximo toggle/login reenvia
 
     try {
       // Estado fresco no disparo (não o capturado): toggle rápido
@@ -401,7 +403,9 @@ function syncFavoritesToCloud(ids: number[], profileId: string = readActiveProfi
           favoritosTodosPerfis: allProfiles,
         }, { merge: true });
       }
+      noteFirestoreSuccess();
     } catch (e) {
+      noteFirestoreError(e);
       console.warn("[Firestore Sync] Falha ao sincronizar favoritos:", e);
     }
   }, 5000);
@@ -411,6 +415,7 @@ function syncFavoritesToCloud(ids: number[], profileId: string = readActiveProfi
 export async function fetchFavoritesFromCloud(): Promise<void> {
   const user = auth.currentUser;
   if (!user) return;
+  if (firestoreQuotaBackoffRemainingMs() > 0) return;
   const capturedUid = user.uid;
 
   try {
@@ -497,6 +502,7 @@ export async function fetchFavoritesFromCloud(): Promise<void> {
       getFavoriteIds(activeProfileId);
     }
   } catch (e) {
+    noteFirestoreError(e);
     console.warn("[Firestore Fetch] Erro ao baixar favoritos:", e);
   }
 }

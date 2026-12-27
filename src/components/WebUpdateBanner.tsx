@@ -2,11 +2,14 @@ import React, { useEffect, useRef, useState } from "react";
 import { RefreshCw, X } from "lucide-react";
 import {
   INITIAL_RELEASE_WATCH,
+  UPDATE_CONFIRM_RECHECK_MS,
+  UPDATE_POLL_MS,
   advanceReleaseWatch,
   fetchServerRelease,
   shouldSilentReloadForUpdate,
   type ReleaseWatchState,
 } from "../services/appUpdateCheck";
+import { getActiveDownloads, isDownloadInFlight } from "../services/downloadService";
 import { safeSessionStorage } from "../utils/safeStorage";
 
 /**
@@ -14,19 +17,34 @@ import { safeSessionStorage } from "../utils/safeStorage";
  * Capacitor, que carrega a URL de produção): sem isto, aba/app abertos
  * antes do deploy seguem no bundle antigo até fechar e reabrir.
  *
- * - Poll de 5 min + leitura ao voltar para primeiro plano.
+ * - Poll de 1 min + confirmação 15s após a primeira leitura
+ *   diferente + leitura ao voltar para primeiro plano/foco/online.
+ *   (Antes: poll de 5 min e confirmação só no poll seguinte — até
+ *   ~10 min de bundle velho após o deploy; no app Android o
+ *   download preso seguiu no código antigo esse tempo todo,
+ *   2026-12-26.)
  * - Release nova confirmada: banner discreto com "Atualizar" (reload
- *   busca index.html no-store + assets com hash novos).
- * - Se o usuário ignorar e mandar o app para segundo plano sem player
- *   aberto (pausado conta como aberto), recarrega em silêncio: ao
- *   voltar, já está na versão nova. Aba do admin e aba do filme no
- *   mesmo navegador são independentes: recarregar uma não derruba a
- *   outra.
+ *   busca index.html no-store + assets com hash novos). Com
+ *   download em andamento, o banner avisa que atualizar interrompe
+ *   a transferência (parcial em RAM; volta como interrompido p/
+ *   baixar de novo já na versão nova).
+ * - Se o usuário ignorar e mandar o app para segundo plano sem
+ *   player aberto (pausado conta como aberto) e sem download vivo,
+ *   recarrega em silêncio: ao voltar, já está na versão nova. Aba
+ *   do admin e aba do filme no mesmo navegador são independentes:
+ *   recarregar uma não derruba a outra.
  * - Dispensar vale só para aquela release, nesta sessão.
  */
 
-const POLL_MS = 5 * 60 * 1000;
 const DISMISS_KEY = "playinfinity_dismiss_web_update_release";
+
+function hasDownloadInFlight(): boolean {
+  try {
+    return getActiveDownloads().some((d) => isDownloadInFlight(d.status));
+  } catch {
+    return true;
+  }
+}
 
 function hasOpenPlayer(): boolean {
   try {
@@ -70,13 +88,25 @@ export function WebUpdateBanner() {
   const [dismissedRelease, setDismissedRelease] = useState<string | null>(() =>
     safeSessionStorage.getItem(DISMISS_KEY)
   );
+  const [downloadInFlight, setDownloadInFlight] = useState<boolean>(() =>
+    hasDownloadInFlight()
+  );
   const watchRef = useRef<ReleaseWatchState>(INITIAL_RELEASE_WATCH);
   const confirmedRef = useRef<string | null>(null);
   const dismissedRef = useRef<string | null>(dismissedRelease);
   const checkingRef = useRef(false);
 
   useEffect(() => {
+    const syncDownload = () => setDownloadInFlight(hasDownloadInFlight());
+    syncDownload();
+    window.addEventListener("playinfinity:active_download_update", syncDownload);
+    return () =>
+      window.removeEventListener("playinfinity:active_download_update", syncDownload);
+  }, []);
+
+  useEffect(() => {
     let cancelled = false;
+    let confirmTimer: ReturnType<typeof setTimeout> | null = null;
 
     const check = async () => {
       // Sem trava, poll + visibilitychange disparam duas leituras da mesma
@@ -96,6 +126,14 @@ export function WebUpdateBanner() {
         confirmedRef.current = confirmed;
         setConfirmedRelease(confirmed);
       }
+      // Candidata vista 1x: confirma em 15s, não no próximo poll —
+      // bundle velho (e download preso nele) não espera minutos.
+      if (watchRef.current.candidate && !confirmTimer) {
+        confirmTimer = setTimeout(() => {
+          confirmTimer = null;
+          check();
+        }, UPDATE_CONFIRM_RECHECK_MS);
+      }
     };
 
     const onVisibility = () => {
@@ -107,21 +145,32 @@ export function WebUpdateBanner() {
         playerOpen: hasOpenPlayer(),
         videoPlaying: hasPlayingVideo(),
         playerIframePresent: hasPlayerIframe(),
+        downloadInFlight: hasDownloadInFlight(),
       })) {
-        // Segundo plano sem player aberto: troca o bundle sem
-        // interromper nada. Com filme aberto (mesmo pausado), nunca:
-        // quem recarrega é só a aba que o dono recarregou (admin).
+        // Segundo plano sem player aberto e sem download vivo: troca
+        // o bundle sem interromper nada. Com filme aberto (mesmo
+        // pausado) ou download em andamento, nunca: quem recarrega
+        // é só a aba que o dono recarregou (admin), e download vivo
+        // só interrompe pelo botão, com aviso.
         window.location.reload();
       }
     };
+    const onWake = () => check();
 
     check();
-    const interval = setInterval(check, POLL_MS);
+    const interval = setInterval(check, UPDATE_POLL_MS);
     document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("focus", onWake);
+    window.addEventListener("pageshow", onWake);
+    window.addEventListener("online", onWake);
     return () => {
       cancelled = true;
       clearInterval(interval);
+      if (confirmTimer) clearTimeout(confirmTimer);
       document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("focus", onWake);
+      window.removeEventListener("pageshow", onWake);
+      window.removeEventListener("online", onWake);
     };
   }, []);
 
@@ -140,7 +189,9 @@ export function WebUpdateBanner() {
     >
       <RefreshCw className="h-5 w-5 shrink-0 text-orange-500" />
       <p className="min-w-0 flex-1 text-sm text-zinc-100">
-        Nova versão do Play Infinity disponível.
+        {downloadInFlight
+          ? "Nova versão disponível. Atualizar interrompe o download em andamento — depois é só baixar de novo."
+          : "Nova versão do Play Infinity disponível."}
       </p>
       <button
         type="button"

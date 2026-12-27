@@ -77,6 +77,7 @@ import { reconcileSubscription } from "./services/subscriptionReconcile";
 import { onAuthStateChanged, User, signOut } from "firebase/auth";
 import { doc, onSnapshot, updateDoc } from "firebase/firestore";
 import { auth, db } from "./services/firebase";
+import { firestoreQuotaBackoffRemainingMs, isFirestoreQuotaError, noteFirestoreError } from "./services/firestoreQuotaBackoff";
 import { isAiStudioOrDevEnvironment } from "./utils/envUtils";
 import { safeSessionStorage, safeLocalStorage, clearLocalUserData, LAST_UID_STORAGE_KEY, shouldPreserveLocalOnAuthNull, shouldClearLocalForIncomingUser } from "./utils/safeStorage";
 import { useSmartTV } from "./hooks/useSmartTV";
@@ -1514,6 +1515,16 @@ export default function App() {
       }
     }, (err) => {
       console.warn("[Auth] Listener do documento do usuário:", err);
+      // Quota estourada: reinscrever na hora só martela BatchGet
+      // (log 2026-12-27). Espera a janela do disjuntor fechar.
+      if (isFirestoreQuotaError(err)) {
+        const wait = noteFirestoreError(err);
+        const timer = setTimeout(() => {
+          if (isSubscribed) setUserDocEpoch((v) => v + 1);
+        }, wait);
+        void timer;
+        return;
+      }
       // Um onSnapshot que dispara erro MORRE (não se recupera sozinho). Se a causa
       // for token expirado, forçar o refresh e rescrever o listener restaura a
       // sessão — limitado a 2 tentativas para nunca entrar em loop.
@@ -1555,6 +1566,8 @@ export default function App() {
       if (viewStateTypeRef.current === 'admin') {
         return;
       }
+      // Quota estourada: presença não martela escrita a cada 3min.
+      if (firestoreQuotaBackoffRemainingMs() > 0) return;
       // Aba oculta sem vídeo tocando não está "assistindo agora": pular
       // economiza escrita no Firestore (e o onSnapshot que ela dispara
       // em todos os aparelhos da conta). PiP/áudio em segundo plano
@@ -1579,9 +1592,10 @@ export default function App() {
         // Usa updateDoc para não recriar documento se ele tiver sido excluído
         await updateDoc(doc(db, "usuarios", currentUser.uid), payload);
       } catch (err) {
+        if (isFirestoreQuotaError(err)) { noteFirestoreError(err); return; }
         try {
           await updateDoc(doc(db, "users", currentUser.uid), payload);
-        } catch(e){console.warn("Silenced error:", e);}
+        } catch(e){ noteFirestoreError(e); console.warn("Silenced error:", e);}
       }
     };
     updatePresence();

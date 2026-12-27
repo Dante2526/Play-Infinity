@@ -303,3 +303,217 @@ export async function detectBalloonsInImage(
     return null;
   }
 }
+
+/** Máscara alfa do balão em si (não do retângulo da página). */
+export interface BalloonShapeMask {
+  /** Recorte justo da máscara, em pixels do recorte analisado. */
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  /** Alfa 0/255 por pixel do recorte justo (linha a linha). */
+  alpha: Uint8ClampedArray;
+}
+
+function dilateMask(mask: Uint8Array, width: number, height: number, radius: number): Uint8Array {
+  if (radius <= 0) return mask;
+  const horizontal = new Uint8Array(mask.length);
+  const prefix = new Int32Array(Math.max(width, height) + 1);
+  for (let y = 0; y < height; y += 1) {
+    prefix[0] = 0;
+    for (let x = 0; x < width; x += 1) prefix[x + 1] = prefix[x] + mask[y * width + x];
+    for (let x = 0; x < width; x += 1) {
+      const from = Math.max(0, x - radius);
+      const to = Math.min(width, x + radius + 1);
+      horizontal[y * width + x] = prefix[to] - prefix[from] > 0 ? 1 : 0;
+    }
+  }
+  const out = new Uint8Array(mask.length);
+  for (let x = 0; x < width; x += 1) {
+    prefix[0] = 0;
+    for (let y = 0; y < height; y += 1) prefix[y + 1] = prefix[y] + horizontal[y * width + x];
+    for (let y = 0; y < height; y += 1) {
+      const from = Math.max(0, y - radius);
+      const to = Math.min(height, y + radius + 1);
+      out[y * width + x] = prefix[to] - prefix[from] > 0 ? 1 : 0;
+    }
+  }
+  return out;
+}
+
+function erodeMask(mask: Uint8Array, width: number, height: number, radius: number): Uint8Array {
+  if (radius <= 0) return mask;
+  // Erosão = dilatar o complemento; fora do recorte conta como dentro
+  // pra pontinha cortada na borda não encolher.
+  const complement = new Uint8Array(mask.length);
+  for (let i = 0; i < mask.length; i += 1) complement[i] = mask[i] ? 0 : 1;
+  const dilated = dilateMask(complement, width, height, radius);
+  const out = new Uint8Array(mask.length);
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      const index = y * width + x;
+      const nearEdge = x < radius || y < radius || x >= width - radius || y >= height - radius;
+      out[index] = nearEdge && mask[index] ? 1 : dilated[index] ? 0 : 1;
+    }
+  }
+  return out;
+}
+
+/**
+ * Extrai a forma do balão dos pixels de um recorte em volta dele:
+ * interior claro conectado (lóbulos vizinhos entram, balão vizinho
+ * cortado na borda não), fechamento morfológico pra cobrir texto e
+ * o contorno preto, preenchimento de furos e recorte justo.
+ * Fora do balão = alfa 0: nada de fundo da página no zoom.
+ * Null = nenhum interior claro convincente (quem chama usa elipse).
+ */
+export function balloonMaskFromPixels(
+  data: Uint8ClampedArray | number[],
+  width: number,
+  height: number,
+): BalloonShapeMask | null {
+  if (width < 24 || height < 16 || data.length < width * height * 4) return null;
+  const total = width * height;
+  const light = new Uint8Array(total);
+  for (let i = 0; i < total; i += 1) {
+    const r = data[i * 4];
+    const g = data[i * 4 + 1];
+    const b = data[i * 4 + 2];
+    const max = Math.max(r, g, b);
+    const min = Math.min(r, g, b);
+    if (min >= 185 && max - min <= 60) light[i] = 1;
+  }
+
+  interface Component {
+    pixels: number[];
+    minX: number; maxX: number; minY: number; maxY: number;
+    touchesEdge: boolean;
+  }
+  const seen = new Uint8Array(total);
+  const components: Component[] = [];
+  const stack: number[] = [];
+  for (let start = 0; start < total; start += 1) {
+    if (!light[start] || seen[start]) continue;
+    const component: Component = {
+      pixels: [], minX: width, maxX: 0, minY: height, maxY: 0, touchesEdge: false,
+    };
+    stack.length = 0;
+    stack.push(start);
+    seen[start] = 1;
+    while (stack.length > 0) {
+      const index = stack.pop() as number;
+      const px = index % width;
+      const py = (index / width) | 0;
+      component.pixels.push(index);
+      if (px < component.minX) component.minX = px;
+      if (px > component.maxX) component.maxX = px;
+      if (py < component.minY) component.minY = py;
+      if (py > component.maxY) component.maxY = py;
+      if (px <= 1 || py <= 1 || px >= width - 2 || py >= height - 2) component.touchesEdge = true;
+      if (px > 0 && light[index - 1] && !seen[index - 1]) { seen[index - 1] = 1; stack.push(index - 1); }
+      if (px < width - 1 && light[index + 1] && !seen[index + 1]) { seen[index + 1] = 1; stack.push(index + 1); }
+      if (py > 0 && light[index - width] && !seen[index - width]) { seen[index - width] = 1; stack.push(index - width); }
+      if (py < height - 1 && light[index + width] && !seen[index + width]) { seen[index + width] = 1; stack.push(index + width); }
+    }
+    if (component.pixels.length >= total * 0.01) components.push(component);
+  }
+  if (components.length === 0) return null;
+
+  // O balão é o componente grande perto do centro do recorte;
+  // vizinho cortado na borda e brilho de pele/fundo perdem.
+  const centerX = width / 2;
+  const centerY = height / 2;
+  const score = (component: Component) => {
+    const cx = (component.minX + component.maxX) / 2;
+    const cy = (component.minY + component.maxY) / 2;
+    const distance = Math.hypot((cx - centerX) / width, (cy - centerY) / height);
+    return component.pixels.length * (component.touchesEdge ? 0.25 : 1) / (1 + distance * 6);
+  };
+  const primary = [...components].sort((a, b) => score(b) - score(a))[0];
+  if (primary.pixels.length < total * 0.03) return null;
+
+  const seed = new Uint8Array(total);
+  const paint = (component: Component) => {
+    for (const index of component.pixels) seed[index] = 1;
+  };
+  paint(primary);
+  // Lóbulo irmão (o "MMM." colado no balão principal, separado só
+  // pelo arco do contorno): grande, sem encostar na borda e com a
+  // caixa encostando na do principal entra na mesma forma.
+  const joinPadX = width * 0.08;
+  const joinPadY = height * 0.12;
+  for (const component of components) {
+    if (component === primary || component.touchesEdge) continue;
+    if (component.pixels.length < primary.pixels.length * 0.06) continue;
+    const overlaps =
+      component.minX <= primary.maxX + joinPadX && component.maxX >= primary.minX - joinPadX &&
+      component.minY <= primary.maxY + joinPadY && component.maxY >= primary.minY - joinPadY;
+    if (overlaps) paint(component);
+  }
+
+  // Fechamento cobre o texto e pontes finas; a dilatação final
+  // inclui o contorno preto inteiro na forma.
+  const closeRadius = Math.min(7, Math.max(2, Math.round(width * 0.012)));
+  const outlineRadius = Math.min(5, Math.max(2, Math.round(width * 0.008)));
+  const closed = erodeMask(dilateMask(seed, width, height, closeRadius), width, height, closeRadius);
+  let mask = dilateMask(closed, width, height, outlineRadius);
+  // A dilatação final só pode comer contorno (escuro/cinza), nunca
+  // fundo colorido do quadro: sem franja azul/amarela em volta.
+  const nearClosed = dilateMask(closed, width, height, 1);
+  for (let i = 0; i < total; i += 1) {
+    if (!mask[i] || closed[i] || nearClosed[i]) continue;
+    const r = data[i * 4];
+    const g = data[i * 4 + 1];
+    const b = data[i * 4 + 2];
+    const max = Math.max(r, g, b);
+    const min = Math.min(r, g, b);
+    if (max > 175 && max - min > 70) mask[i] = 0;
+  }
+
+  // Furos internos (texto grosso, arco entre lóbulos) viram forma:
+  // só o exterior alcançável a partir das bordas fica transparente.
+  const exterior = new Uint8Array(total);
+  stack.length = 0;
+  const pushExterior = (index: number) => {
+    if (!mask[index] && !exterior[index]) { exterior[index] = 1; stack.push(index); }
+  };
+  for (let x = 0; x < width; x += 1) { pushExterior(x); pushExterior((height - 1) * width + x); }
+  for (let y = 0; y < height; y += 1) { pushExterior(y * width); pushExterior(y * width + width - 1); }
+  while (stack.length > 0) {
+    const index = stack.pop() as number;
+    const px = index % width;
+    const py = (index / width) | 0;
+    if (px > 0) pushExterior(index - 1);
+    if (px < width - 1) pushExterior(index + 1);
+    if (py > 0) pushExterior(index - width);
+    if (py < height - 1) pushExterior(index + width);
+  }
+  let minX = width;
+  let maxX = -1;
+  let minY = height;
+  let maxY = -1;
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      const index = y * width + x;
+      if (!exterior[index]) {
+        mask[index] = 1;
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+    }
+  }
+  if (maxX < minX || maxY < minY) return null;
+  const trimWidth = maxX - minX + 1;
+  const trimHeight = maxY - minY + 1;
+  // Forma que cobre quase o recorte inteiro não é balão, é fundo.
+  if (trimWidth > width * 0.98 && trimHeight > height * 0.98) return null;
+  const alpha = new Uint8ClampedArray(trimWidth * trimHeight);
+  for (let y = 0; y < trimHeight; y += 1) {
+    for (let x = 0; x < trimWidth; x += 1) {
+      alpha[y * trimWidth + x] = mask[(minY + y) * width + minX + x] ? 255 : 0;
+    }
+  }
+  return { x: minX, y: minY, width: trimWidth, height: trimHeight, alpha };
+}

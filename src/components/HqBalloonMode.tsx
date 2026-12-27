@@ -1,10 +1,93 @@
 import React from "react";
 import { ChevronLeft, ChevronRight, X } from "lucide-react";
-import { balloonTapZone, type HqBalloon } from "../services/hqBalloonMode";
+import { balloonMaskFromPixels, balloonTapZone, type HqBalloon } from "../services/hqBalloonMode";
 
-/** Recorte ampliado do balão: a página inteira deslocada/escalada
- *  dentro de uma caixa com a proporção do balão (zoom de verdade no
- *  balão, sem OCR nem imagem nova). */
+interface BalloonShapeImage {
+  dataUrl: string;
+  width: number;
+  height: number;
+}
+
+/** Formas já extraídas (página+caixa): voltar num balão não re-segmenta. */
+const balloonShapeCache = new Map<string, Promise<BalloonShapeImage | null>>();
+
+function balloonShapeKey(src: string, balloon: HqBalloon): string {
+  const box = [balloon.x, balloon.y, balloon.w, balloon.h]
+    .map((value) => value.toFixed(4))
+    .join(",");
+  return `${src}|${box}`;
+}
+
+/**
+ * Extrai só o balão em si da página: recorta em volta da caixa,
+ * segmenta a forma (interior + contorno + pontinha) e devolve um
+ * PNG transparente fora dela. Null = não deu pra segmentar.
+ */
+function extractBalloonShape(src: string, balloon: HqBalloon): Promise<BalloonShapeImage | null> {
+  const key = balloonShapeKey(src, balloon);
+  const cached = balloonShapeCache.get(key);
+  if (cached) return cached;
+  const promise = (async (): Promise<BalloonShapeImage | null> => {
+    const image = new Image();
+    image.referrerPolicy = "no-referrer";
+    await new Promise<void>((resolve, reject) => {
+      image.onload = () => resolve();
+      image.onerror = () => reject(new Error("page image failed"));
+      image.src = src;
+    });
+    if (!image.naturalWidth || !image.naturalHeight) return null;
+    // Folga em volta da caixa pra pontinha do balão não ficar cortada;
+    // a máscara depois recorta justo na forma.
+    const expandX = balloon.w * 0.1;
+    const expandY = balloon.h * 0.16;
+    const cropX = Math.max(0, balloon.x - expandX);
+    const cropY = Math.max(0, balloon.y - expandY);
+    const cropRight = Math.min(1, balloon.x + balloon.w + expandX);
+    const cropBottom = Math.min(1, balloon.y + balloon.h + expandY);
+    const sourceX = cropX * image.naturalWidth;
+    const sourceY = cropY * image.naturalHeight;
+    const sourceW = (cropRight - cropX) * image.naturalWidth;
+    const sourceH = (cropBottom - cropY) * image.naturalHeight;
+    if (sourceW < 24 || sourceH < 16) return null;
+    const scale = Math.min(1, 1400 / sourceW, 1400 / sourceH);
+    const width = Math.max(24, Math.round(sourceW * scale));
+    const height = Math.max(16, Math.round(sourceH * scale));
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const context = canvas.getContext("2d", { willReadFrequently: true });
+    if (!context) return null;
+    context.drawImage(image, sourceX, sourceY, sourceW, sourceH, 0, 0, width, height);
+    const pixels = context.getImageData(0, 0, width, height);
+    const mask = balloonMaskFromPixels(pixels.data, width, height);
+    if (!mask) return null;
+    const output = document.createElement("canvas");
+    output.width = mask.width;
+    output.height = mask.height;
+    const outputContext = output.getContext("2d");
+    if (!outputContext) return null;
+    outputContext.drawImage(canvas, mask.x, mask.y, mask.width, mask.height, 0, 0, mask.width, mask.height);
+    const shaped = outputContext.getImageData(0, 0, mask.width, mask.height);
+    for (let i = 0; i < mask.alpha.length; i += 1) {
+      shaped.data[i * 4 + 3] = Math.round((shaped.data[i * 4 + 3] * mask.alpha[i]) / 255);
+    }
+    outputContext.putImageData(shaped, 0, 0);
+    return { dataUrl: output.toDataURL("image/png"), width: mask.width, height: mask.height };
+  })().catch(() => null);
+  if (balloonShapeCache.size >= 16) {
+    const oldest = balloonShapeCache.keys().next().value;
+    if (oldest) balloonShapeCache.delete(oldest);
+  }
+  balloonShapeCache.set(key, promise);
+  return promise;
+}
+
+/**
+ * Balão ampliado: só a forma do balão (branco, contorno preto e
+ * pontinha) com fundo transparente — nunca o recorte retangular
+ * da página (pedido do Near). Enquanto segmenta ou se falhar,
+ * elipse recortada, também sem retângulo.
+ */
 export function BalloonCrop({
   src,
   balloon,
@@ -14,10 +97,38 @@ export function BalloonCrop({
   balloon: HqBalloon;
   className?: string;
 }) {
+  const shapeKey = balloonShapeKey(src, balloon);
+  const [ready, setReady] = React.useState<{ key: string; shape: BalloonShapeImage | null } | null>(null);
+  React.useEffect(() => {
+    let alive = true;
+    void extractBalloonShape(src, balloon).then((result) => {
+      if (alive) setReady({ key: shapeKey, shape: result });
+    });
+    return () => { alive = false; };
+  }, [src, balloon, shapeKey]);
+  // Forma de outro balão nunca pisca no lugar do atual.
+  const shape = ready?.key === shapeKey ? ready.shape : null;
+  const failed = ready?.key === shapeKey && ready.shape === null;
+
+  if (shape) {
+    return (
+      <img
+        src={shape.dataUrl}
+        alt=""
+        draggable={false}
+        aria-hidden="true"
+        className={`select-none object-contain drop-shadow-[0_18px_28px_rgba(0,0,0,0.55)] ${className}`}
+        style={{ aspectRatio: `${shape.width} / ${shape.height}` }}
+      />
+    );
+  }
   return (
     <div
-      className={`relative overflow-hidden bg-white ${className}`}
-      style={{ aspectRatio: `${Math.max(0.2, balloon.w)} / ${Math.max(0.08, balloon.h * 1.5)}` }}
+      className={`relative overflow-hidden bg-white [border-radius:50%] ${className}`}
+      style={{
+        aspectRatio: `${Math.max(0.2, balloon.w)} / ${Math.max(0.08, balloon.h * 1.5)}`,
+        opacity: failed ? 1 : 0.001,
+      }}
       aria-hidden="true"
     >
       <img
@@ -76,11 +187,13 @@ export function HqBalloonFocus({
     >
       {balloon ? (
         <>
-          {/* Balão original branco com contorno preto, sem moldura
-              laranja (Near corrigiu: não botar borda laranja). */}
-          <div className="w-full max-w-3xl overflow-hidden rounded-2xl shadow-2xl">
-            <BalloonCrop src={src} balloon={balloon} className="max-h-[62dvh] w-full" />
-          </div>
+          {/* Só o balão em si, na forma dele, sem moldura nem fundo
+              da página (Near: não é o recorte da página). */}
+          <BalloonCrop
+            src={src}
+            balloon={balloon}
+            className="max-h-[62dvh] w-full max-w-3xl"
+          />
           <p className="text-sm font-black text-white" aria-live="polite">
             Balão {index + 1} de {balloons.length}
             <span className="font-bold text-neutral-400"> · página {page + 1} de {pageCount}</span>
@@ -147,7 +260,7 @@ export function HqBalloonReorder({
               aria-label={`Balão ${itemIndex + 1}`}
               className="block w-full cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-300"
             >
-              <BalloonCrop src={src} balloon={balloon} className="h-16 w-full" />
+              <span className="flex h-16 w-full items-center justify-center bg-neutral-900 p-1"><BalloonCrop src={src} balloon={balloon} className="h-full w-full" /></span>
             </button>
             <span className="absolute left-1 top-1 flex h-6 w-6 items-center justify-center rounded-full bg-red-600 text-xs font-black text-white shadow">
               {itemIndex + 1}

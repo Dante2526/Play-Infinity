@@ -7,6 +7,7 @@ import { doc, getDoc, setDoc, updateDoc, runTransaction, serverTimestamp, delete
 // importava isCompletedPosition/CompletedPositionOptions deste módulo.
 import { isCompletedPosition } from "../hooks/playerProgressGuards";
 import { DEFAULT_PROFILE_ID, readActiveProfileId, sanitizeProfileId, scopedStorageKey } from "./profileScope";
+import { firestoreQuotaBackoffRemainingMs, isFirestoreQuotaError, noteFirestoreError, noteFirestoreSuccess } from "./firestoreQuotaBackoff";
 export { isCompletedPosition };
 export type { CompletedPositionOptions } from "../hooks/playerProgressGuards";
 const CHAIR_PHOTO_ID = "photo-1489599849927-2ee91cede3ba";
@@ -1109,7 +1110,9 @@ function persistDirtyFlag() {
 
 function scheduleHistoryCloudSync(delayMs?: number) {
   if (syncTimer || syncInFlight || !dirtyUid) return;
-  const delay = delayMs ?? Math.max(0, dirtySince + PLAYBACK_CLOUD_SYNC_MAX_WAIT_MS - Date.now());
+  // Quota estourada: agenda só pra depois da janela do disjuntor.
+  const quotaWait = firestoreQuotaBackoffRemainingMs();
+  const delay = Math.max(delayMs ?? Math.max(0, dirtySince + PLAYBACK_CLOUD_SYNC_MAX_WAIT_MS - Date.now()), quotaWait);
   syncTimer = setTimeout(() => {
     syncTimer = null;
     void flushHistoryCloud(false);
@@ -1542,6 +1545,10 @@ async function flushHistoryCloud(immediate: boolean, manual: boolean = false): P
   // Só envia para a conta que sujou o histórico; sem usuário ou conta
   // trocada, a flag suja fica persistida para o fetch/flush certo.
   if (!user || !dirtyUid || !shouldSyncForUid(dirtyUid, user.uid)) return;
+  // Disjuntor de quota: flush imediato (pagehide/fechar player) NÃO
+  // fura a janela — era o BatchGet a cada ~1s no log de 2026-12-27.
+  // Flag suja persiste e o timer reenvia quando a janela fechar.
+  if (!manual && firestoreQuotaBackoffRemainingMs() > 0) { scheduleHistoryCloudSync(); return; }
   if (permanentBlock && permanentBlock.profileId === dirtyProfileId &&
       !shouldRetryAfterPermanentBlock(
         permanentBlock,
@@ -1561,6 +1568,7 @@ async function flushHistoryCloud(immediate: boolean, manual: boolean = false): P
   syncInFlight = (async () => {
     try {
       const merged = await pushHistoryToCloud(capturedUid, getStore(capturedProfileId), getDeletedStore(capturedProfileId), immediate, capturedProfileId);
+      noteFirestoreSuccess();
       retryAttempt = 0;
       permanentBlock = null;
       if (shouldSyncForUid(capturedUid, auth?.currentUser?.uid)) {
@@ -1599,6 +1607,14 @@ async function flushHistoryCloud(immediate: boolean, manual: boolean = false): P
           hash: signatureAtStart.hash,
         };
         console.warn("[Firestore Sync] Escrita do histórico recusada (sem retry até encolher/manual):", e);
+      } else if (isFirestoreQuotaError(e)) {
+        // Quota diária: janela longa compartilhada, sem martelar.
+        const wait = noteFirestoreError(e);
+        retryAttempt++;
+        console.warn(`[Firestore Sync] Quota do Firestore estourada — histórico aguarda ${Math.ceil(wait / 60000)}min sem tentar.`);
+        if (dirtyUid === capturedUid && dirtyProfileId === capturedProfileId) {
+          scheduleHistoryCloudSync(wait);
+        }
       } else {
         // Offline/erro transitório: continua sujo e tenta de novo com
         // backoff; o evento `online` também força o reenvio.
@@ -1769,6 +1785,7 @@ export function applyRemoteHistory(
 export async function fetchHistoryFromCloud(): Promise<void> {
   const user = auth?.currentUser;
   if (!user) return;
+  if (firestoreQuotaBackoffRemainingMs() > 0) return; // quota: local vale
   const capturedUid = user.uid;
   // Fetch lento + troca de conta: o histórico da conta anterior não pode
   // entrar no localStorage (nem ser re-sincronizado na conta nova).
@@ -1870,6 +1887,7 @@ export async function fetchHistoryFromCloud(): Promise<void> {
       }
     }
   } catch (e) {
+    noteFirestoreError(e);
     // Offline no fetch: mantém local + flag suja; `online` reenvia.
     console.warn("[Firestore Fetch] Erro ao baixar histórico:", e);
   }

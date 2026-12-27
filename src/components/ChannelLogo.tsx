@@ -55,7 +55,9 @@ export const ChannelLogo: React.FC<ChannelLogoProps> = ({
           src={resolvedSrc}
           alt={channel.name}
           referrerPolicy="no-referrer"
-          crossOrigin={resolvedSrc.startsWith('data:') ? undefined : "anonymous"}
+          // Sem crossOrigin: <img> comum não precisa de CORS (não lemos
+          // pixels); "anonymous" forçava CORS e derrubava logo de CDN
+          // sem Access-Control-Allow-Origin (pixcdn, log 2026-12-27).
           className={`max-h-full max-w-full object-contain filter drop-shadow-md transition-all duration-300 ${imageClassName}`}
           onError={() => {
             // Se falhou o src atual e não era o fallback resolvido, tenta resolver novamente

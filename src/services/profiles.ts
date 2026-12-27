@@ -1,6 +1,7 @@
 import { db, auth } from "./firebase";
 import { isAdminEmail, readCachedSubscription } from "../utils/subscriptionStatus";
 import { doc, getDoc, setDoc } from "firebase/firestore";
+import { firestoreQuotaBackoffRemainingMs, noteFirestoreError, noteFirestoreSuccess } from "./firestoreQuotaBackoff";
 import {
   DEFAULT_PROFILE_ID,
   PROFILES_STORAGE_KEY,
@@ -468,10 +469,13 @@ function syncProfilesToCloud(store: ProfilesStore): void {
     syncTimer = null;
     const user = auth?.currentUser;
     if (!user) return;
+    if (firestoreQuotaBackoffRemainingMs() > 0) return;
     try {
       const { activeId: _activeId, ...cloudStore } = store;
       await setDoc(doc(db, "usuarios", user.uid), { perfis: cloudStore }, { merge: true });
+      noteFirestoreSuccess();
     } catch (e) {
+      noteFirestoreError(e);
       console.warn("[Firestore Sync] Falha ao sincronizar perfis:", e);
     }
   }, 800);
@@ -494,6 +498,7 @@ export function applyRemoteProfiles(remoteRaw: unknown): boolean {
 export async function fetchProfilesFromCloud(): Promise<void> {
   const user = auth?.currentUser;
   if (!user) return;
+  if (firestoreQuotaBackoffRemainingMs() > 0) return;
   const capturedUid = user.uid;
   try {
     let snap = await getDoc(doc(db, "usuarios", user.uid));
@@ -509,6 +514,7 @@ export async function fetchProfilesFromCloud(): Promise<void> {
       syncProfilesToCloud(getProfilesStore());
     }
   } catch (e) {
+    noteFirestoreError(e);
     console.warn("[Firestore Fetch] Erro ao baixar perfis:", e);
   }
 }

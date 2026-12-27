@@ -5,6 +5,7 @@ import { DEFAULT_PROFILE_ID, isAllowedForKids, readActiveProfileId, sanitizeProf
 import { isKidsSafe, type CatalogItem } from "../utils/mediaUtils";
 import { db, auth } from "./firebase";
 import { doc, getDoc, setDoc } from "firebase/firestore";
+import { firestoreQuotaBackoffRemainingMs, noteFirestoreError, noteFirestoreSuccess } from "./firestoreQuotaBackoff";
 
 export interface EpisodeNotification {
   id: string;
@@ -165,6 +166,7 @@ function syncReadNotificationsToCloud(ids: string[], profileId: string = readAct
     syncReadTimeouts.delete(pid);
     const user = auth.currentUser;
     if (!user || user.uid !== capturedUid) return; // mesma conta do agendamento
+    if (firestoreQuotaBackoffRemainingMs() > 0) return;
 
     try {
       const current = getReadNotificationIds(pid);
@@ -174,7 +176,9 @@ function syncReadNotificationsToCloud(ids: string[], profileId: string = readAct
       } else {
         await setDoc(userRef, { readNotificationsPorPerfil: { [pid]: current } }, { merge: true });
       }
+      noteFirestoreSuccess();
     } catch (e) {
+      noteFirestoreError(e);
       console.warn("[Firestore Sync] Falha ao sincronizar notificações lidas:", e);
     }
   }, 5000);
@@ -211,6 +215,7 @@ export function applyRemoteReadNotifications(data: any): boolean {
 export async function fetchReadNotificationsFromCloud(): Promise<void> {
   const user = auth.currentUser;
   if (!user) return;
+  if (firestoreQuotaBackoffRemainingMs() > 0) return;
   const capturedUid = user.uid;
 
   try {
@@ -222,6 +227,7 @@ export async function fetchReadNotificationsFromCloud(): Promise<void> {
       window.dispatchEvent(new CustomEvent("playinfinity:notifications_updated"));
     }
   } catch (e) {
+    noteFirestoreError(e);
     console.warn("[Firestore Fetch] Erro ao baixar notificações lidas:", e);
   }
 }

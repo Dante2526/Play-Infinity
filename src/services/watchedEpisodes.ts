@@ -1,6 +1,7 @@
 import { db, auth } from "./firebase";
 import { doc, getDoc, setDoc, updateDoc, runTransaction, serverTimestamp, deleteField, FieldPath } from "firebase/firestore";
 import { DEFAULT_PROFILE_ID, readActiveProfileId, sanitizeProfileId, scopedStorageKey } from "./profileScope";
+import { firestoreQuotaBackoffRemainingMs, isFirestoreQuotaError, noteFirestoreError, noteFirestoreSuccess } from "./firestoreQuotaBackoff";
 
 /**
  * Episódios assistidos (Frente A — retrocompatível local + Firestore):
@@ -344,7 +345,8 @@ function persistDirtyFlag() {
 
 function scheduleWatchedCloudSync(delayMs?: number) {
   if (syncTimer || syncInFlight || !dirtyUid) return;
-  const delay = delayMs ?? Math.max(0, dirtySince + CLOUD_SYNC_MAX_WAIT_MS - Date.now());
+  const quotaWait = firestoreQuotaBackoffRemainingMs();
+  const delay = Math.max(delayMs ?? Math.max(0, dirtySince + CLOUD_SYNC_MAX_WAIT_MS - Date.now()), quotaWait);
   syncTimer = setTimeout(() => {
     syncTimer = null;
     void flushWatchedCloud(false);
@@ -612,6 +614,7 @@ async function flushWatchedCloud(immediate: boolean, manual: boolean = false): P
   }
   const user = auth?.currentUser;
   if (!user || !dirtyUid || dirtyUid !== user.uid) return;
+  if (!manual && firestoreQuotaBackoffRemainingMs() > 0) { scheduleWatchedCloudSync(); return; }
   if (permanentBlock && permanentBlock.profileId === dirtyProfileId &&
       !shouldRetryAfterPermanentWatchedBlock(
         permanentBlock, watchedPayloadSignature(getStore(dirtyProfileId)), manual)) return;
@@ -627,6 +630,7 @@ async function flushWatchedCloud(immediate: boolean, manual: boolean = false): P
   syncInFlight = (async () => {
     try {
       const merged = await pushWatchedToCloud(capturedUid, getStore(capturedProfileId), immediate, capturedProfileId);
+      noteFirestoreSuccess();
       retryAttempt = 0;
       permanentBlock = null;
       if (auth?.currentUser?.uid === capturedUid) {
@@ -664,6 +668,13 @@ async function flushWatchedCloud(immediate: boolean, manual: boolean = false): P
           hash: signatureAtStart.hash,
         };
         console.warn("[Firestore Sync] Escrita de assistidos recusada (sem retry até encolher/manual):", e);
+      } else if (isFirestoreQuotaError(e)) {
+        const wait = noteFirestoreError(e);
+        retryAttempt++;
+        console.warn(`[Firestore Sync] Quota do Firestore estourada — episódios aguardam ${Math.ceil(wait / 60000)}min sem tentar.`);
+        if (dirtyUid === capturedUid && dirtyProfileId === capturedProfileId) {
+          scheduleWatchedCloudSync(wait);
+        }
       } else {
         retryAttempt++;
         console.warn("[Firestore Sync] Falha ao sincronizar episódios (retry agendado):", e);
@@ -732,6 +743,7 @@ if (typeof window !== "undefined") {
 export async function fetchWatchedFromCloud(): Promise<void> {
   const user = auth?.currentUser;
   if (!user) return;
+  if (firestoreQuotaBackoffRemainingMs() > 0) return;
   const capturedUid = user.uid;
   const stillSameUser = () => auth?.currentUser?.uid === capturedUid;
 
@@ -807,6 +819,7 @@ export async function fetchWatchedFromCloud(): Promise<void> {
       ));
     }
   } catch (e) {
+    noteFirestoreError(e);
     console.warn("[Firestore Fetch] Erro ao baixar episódios:", e);
   }
 }

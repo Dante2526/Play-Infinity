@@ -73,7 +73,26 @@ export interface SilentReloadSignals {
   videoPlaying: boolean;
   /** Iframe de player presente (skin VOD toca dentro de iframe). */
   playerIframePresent: boolean;
+  /**
+   * Download em andamento nesta sessão (fila/retry/transferindo).
+   * O parcial vive em RAM: reload silencioso matava a transferência
+   * sem aviso — e o bundle antigo seguia preso no retry do download
+   * até o banner aparecer (Harry Potter E2 no app Android,
+   * 2026-12-26: deploy da v1.5.151 às 23:51, print às 23:54 ainda
+   * no código anterior). Quem atualiza com download vivo é o dono,
+   * pelo botão, sabendo que interrompe.
+   */
+  downloadInFlight?: boolean;
 }
+
+/**
+ * Ritmo da detecção: poll de 1min + confirmação 15s após a primeira
+ * leitura diferente. Antes era poll de 5min e a confirmação esperava
+ * o poll seguinte — até ~10min de bundle velho após o deploy, com o
+ * download preso no comportamento antigo esse tempo todo.
+ */
+export const UPDATE_POLL_MS = 60_000;
+export const UPDATE_CONFIRM_RECHECK_MS = 15_000;
 
 /**
  * Reload silencioso ao ir p/ segundo plano só sem sessão de
@@ -88,6 +107,7 @@ export function shouldSilentReloadForUpdate(signals: SilentReloadSignals): boole
   if (signals.playerOpen) return false;
   if (signals.videoPlaying) return false;
   if (signals.playerIframePresent) return false;
+  if (signals.downloadInFlight) return false;
   return true;
 }
 

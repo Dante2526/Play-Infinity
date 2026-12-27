@@ -137,6 +137,83 @@ test('fiação: zonas sem botões no zoom, reorganizar nas configurações', () 
   assert.match(focus, /Esquerda volta · meio fecha · direita avança/, 'zoom ensina as zonas');
   assert.match(focus, /Balão \{index \+ 1\} de \{balloons\.length\}/, 'contador do zoom');
   assert.doesNotMatch(focus, /border-orange|ring-orange/, 'ampliado sem borda laranja: balão original branco com contorno preto');
-  assert.match(focus, /max-w-3xl overflow-hidden rounded-2xl shadow-2xl/, 'ampliado sem moldura, só o recorte original');
+  assert.doesNotMatch(focus, /rounded-2xl|overflow-hidden/, 'ampliado sem caixa retangular');
+  assert.match(component, /balloonMaskFromPixels\(pixels\.data, width, height\)/, 'forma segmentada dos pixels');
+  assert.match(component, /shaped\.data\[i \* 4 \+ 3\].*mask\.alpha\[i\]/, 'alfa da máscara aplicado: fora do balão transparente');
+  assert.match(component, /drop-shadow-/, 'sombra segue a forma do balão');
+  assert.match(component, /\[border-radius:50%\]/, 'fallback elipse, nunca retângulo da página');
   assert.match(component, /Ordem dos balões/, 'painel reorganizar');
+});
+
+
+test('máscara: só o balão em si, sem fundo retangular da página', async () => {
+  const balloon = await loadBalloon();
+  // Recorte em volta do balão: fundo azul + ombro amarelo (o print do
+  // Near), balão branco de dois lóbulos com contorno, texto e pontinha,
+  // e um balão vizinho cortado na borda inferior.
+  const W = 360;
+  const H = 240;
+  const data = new Uint8ClampedArray(W * H * 4);
+  const set = (x, y, r, g, b) => {
+    if (x < 0 || y < 0 || x >= W || y >= H) return;
+    const i = (y * W + x) * 4;
+    data[i] = r; data[i + 1] = g; data[i + 2] = b; data[i + 3] = 255;
+  };
+  for (let y = 0; y < H; y += 1) {
+    for (let x = 0; x < W; x += 1) {
+      if (x > 240 && y < 90) set(x, y, 225, 165, 40); // ombro amarelo
+      else set(x, y, 45, 105, 165); // fundo azul do quadro
+    }
+  }
+  const ellipse = (cx, cy, rx, ry) => {
+    for (let y = cy - ry - 3; y <= cy + ry + 3; y += 1) {
+      for (let x = cx - rx - 3; x <= cx + rx + 3; x += 1) {
+        const outer = ((x - cx) / (rx + 3)) ** 2 + ((y - cy) / (ry + 3)) ** 2;
+        const inner = ((x - cx) / rx) ** 2 + ((y - cy) / ry) ** 2;
+        if (outer <= 1 && inner > 1) set(x, y, 10, 10, 10);
+        else if (inner <= 1) set(x, y, 252, 252, 250);
+      }
+    }
+  };
+  ellipse(105, 62, 52, 30);   // lóbulo "MMM."
+  ellipse(185, 140, 130, 62); // balão principal
+  ellipse(185, 262, 120, 55); // vizinho cortado na borda de baixo
+  // Pontinha pra esquerda, interior branco com contorno.
+  for (let x = 18; x <= 78; x += 1) {
+    const spread = Math.round(((x - 18) / 60) * 13);
+    for (let y = 92 - spread; y <= 92 + spread; y += 1) {
+      const edge = Math.abs(y - 92) >= spread - 2;
+      if (edge) set(x, y, 10, 10, 10);
+      else set(x, y, 252, 252, 250);
+    }
+  }
+  // Texto escuro dentro do principal.
+  for (let y = 128; y <= 152; y += 6) {
+    for (let x = 110; x <= 260; x += 1) set(x, y, 20, 20, 20);
+  }
+
+  const mask = balloon.balloonMaskFromPixels(data, W, H);
+  assert.ok(mask, 'máscara extraída');
+  const alphaAt = (x, y) => {
+    const mx = x - mask.x;
+    const my = y - mask.y;
+    if (mx < 0 || my < 0 || mx >= mask.width || my >= mask.height) return 0;
+    return mask.alpha[my * mask.width + mx];
+  };
+  assert.equal(alphaAt(185, 140), 255, 'centro do balão visível');
+  assert.equal(alphaAt(105, 62), 255, 'lóbulo irmão visível');
+  assert.equal(alphaAt(185, 140 - 63), 255, 'contorno preto entra na forma');
+  assert.equal(alphaAt(185, 140), 255, 'texto não fura a forma');
+  assert.ok(alphaAt(45, 92) > 0, 'pontinha entra na forma');
+  assert.equal(alphaAt(4, 4), 0, 'canto do recorte transparente');
+  assert.equal(alphaAt(330, 30), 0, 'ombro amarelo fora da forma');
+  assert.equal(alphaAt(330, 220), 0, 'fundo azul fora da forma');
+  assert.equal(alphaAt(185, 232), 0, 'balão vizinho cortado não entra');
+  assert.equal(alphaAt(185, 140 - 67), 0, 'sem franja do fundo fora do contorno');
+  assert.ok(mask.x > 0 && mask.y > 0, 'recorte justo, sem margem retangular');
+  assert.ok(mask.width < W && mask.height < H, 'forma menor que o recorte da página');
+  // Sem interior claro convincente: null (componente cai pra elipse).
+  const blank = new Uint8ClampedArray(W * H * 4);
+  for (let i = 0; i < W * H; i += 1) { blank[i * 4 + 2] = 160; blank[i * 4 + 3] = 255; }
+  assert.equal(balloon.balloonMaskFromPixels(blank, W, H), null, 'sem balão = null');
 });
