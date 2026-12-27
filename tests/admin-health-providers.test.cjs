@@ -79,11 +79,16 @@ async function mockFetch(url, options = {}) {
     Object.defineProperty(response, 'url', { value: 'https://encontrei.me/' });
     return response;
   }
-  if (href.startsWith('https://www.vizer.guru')) {
+  if (/^https:\/\/(www\.)?vizer\./.test(href)) {
     // O checkVizerHealth valida a listagem real: precisa de um link
-    // /series/online/<slug>-<id>/ no HTML da página.
+    // /series/online/<slug>-<id>/ no HTML da página. Mocka TODOS os
+    // domínios configurados (futbol é o primário; só guru mockado fazia
+    // os demais caírem em "URL não mockada"). Delay de 12ms/chunk: a
+    // sonda para ao provar com >=16KB (~4 chunks) e o speedKbps exige
+    // >=25ms de corpo — com 4ms/chunk o total ficava ~16-20ms e a
+    // métrica sumia em runner rápido (flake do gate, v1.5.157/158/160).
     return new Response(
-      delayedBody(120 * 1024, 24, 4, '<html><body><a href="/series/online/serie-teste-123/">s</a>'),
+      delayedBody(120 * 1024, 24, 12, '<html><body><a href="/series/online/serie-teste-123/">s</a>'),
       { status: 200, headers: { 'content-type': 'text/html' } }
     );
   }
@@ -340,7 +345,7 @@ test('catálogos carregam stats locais e o Vizer valida a listagem real antes de
   assert.deepEqual(byName['Catálogo Encontrei.me'].catalog, { movies: 44, episodes: 55, series: 66 });
   assert.deepEqual(byName['Catálogo Vizer'].catalog, { movies: 11, episodes: 22, series: 33 });
   // O mock do vizer.date/host devolve HTML de listagem com link /series/online/<slug>-<id>/
-  assert.ok(fetchLog.some(u => u.startsWith('https://www.vizer.guru/series/online/')), 'deveria ter probado a listagem do Vizer');
+  assert.ok(fetchLog.some(u => /^https:\/\/(www\.)?vizer\.[a-z]+\/series\/online\//.test(u)), 'deveria ter probado a listagem do Vizer');
 });
 
 test('provedor de vídeo individual fora do ar aparece OFFLINE sem quebrar os demais', async () => {
