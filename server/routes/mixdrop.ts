@@ -2579,6 +2579,7 @@ const router = Router();
           contentRange: upstream.headers.get("content-range"),
           contentEncoding: upstream.headers.get("content-encoding"),
           requestedRange: typeof req.headers.range === "string" ? req.headers.range : null,
+          tolerateFullContentLength: true, // download corta no span
         });
         if (!framing.ok || !upstream.body) {
           try { await upstream.body?.cancel(); } catch {}
@@ -2637,6 +2638,7 @@ const router = Router();
               contentRange: retryUpstream.headers.get("content-range"),
               contentEncoding: retryUpstream.headers.get("content-encoding"),
               requestedRange: typeof req.headers.range === "string" ? req.headers.range : null,
+              tolerateFullContentLength: true,
             }) : null;
             if (retryFraming?.ok && retryUpstream.body) {
               upstream = retryUpstream;

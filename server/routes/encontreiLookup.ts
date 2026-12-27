@@ -810,7 +810,14 @@ router.get("/api/encontrei-lookup", async (req, res) => {
       const merged: any[] = [];
       const seenSource = new Set<string>();
       const pushSource = (provider: string, fileId: any, source: string, audio: any) => {
-        const clean = cleanCatalogFileId(fileId);
+        // Saimo: fileId é o alvo namespaced (saimo:<tmdb>:...:<audio>) —
+        // cleanCatalogFileId rejeita ':' e descartava a terceira fonte
+        // de download sempre que MixDrop/StreamTape existiam (web 502
+        // nas duas cópias sem Saimo pra rotacionar, 2026-12-27).
+        const clean = provider === "saimo"
+          ? (/^saimo:\d{1,10}:(?:movie:(?:dub|leg)|tv:\d{1,3}:\d{1,4}:(?:dub|leg))$/.test(String(fileId || "").trim())
+              ? String(fileId).trim() : null)
+          : cleanCatalogFileId(fileId);
         if (!clean || seenSource.has(`${provider}:${clean}`)) return;
         seenSource.add(`${provider}:${clean}`);
         merged.push({ provider, fileId: clean, source, audio: audio || "" });

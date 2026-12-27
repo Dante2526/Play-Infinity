@@ -35,8 +35,8 @@ test('bug1: download_sources só-Saimo não esconde MixDrop/StreamTape soltos', 
   // servidor funde campos soltos e cliente manda name ao lookup
   assert.match(read('server/routes/encontreiLookup.ts'), /pushSource\("mixdrop", result\.mixdrop/);
   const svc = read('src/services/downloadService.ts');
-  assert.match(svc, /findMovieByTmdbId\(tmdbId, false, title\)/);
-  assert.match(svc, /findEpisode\(tmdbId, season, episode, false, seriesTitle\)/);
+  assert.match(svc, /findMovieByTmdbId\(tmdbId, opts\?\.refresh === true, title\)/);
+  assert.match(svc, /findEpisode\(tmdbId, season, episode, opts\?\.refresh === true, seriesTitle\)/);
 });
 
 test('bug2: DetailsPage/Downloads/smart passam áudio, anime e classificação', () => {
@@ -78,7 +78,7 @@ test('bug4: sonda web só clica em mídia; anexo só após validar upstream', ()
   assert.equal(dl.isWebDownloadProbeOk(502, 'video/mp4'), false);
   assert.equal(dl.isWebDownloadProbeOk(200, 'text/html'), false);
   const svc = read('src/services/downloadService.ts');
-  assert.match(svc, /for \(const candidate of candidates\)/);
+  assert.match(svc, /await probeCandidates\(candidates\)/);
   for (const rel of ['server/routes/mixdrop.ts', 'server/routes/streamtapeRoutes.ts', 'server/routes/saimoRoutes.ts']) {
     const src = read(rel);
     // nenhum preset de anexo antes da validação nas rotas de download

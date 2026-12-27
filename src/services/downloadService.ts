@@ -2061,10 +2061,10 @@ function availabilityFromLookup(
 export async function checkMovieDownloadAvailability(
   tmdbId: number,
   title: string,
-  opts?: { audio?: "dub" | "leg" | "unknown"; quality?: string },
+  opts?: { audio?: "dub" | "leg" | "unknown"; quality?: string; refresh?: boolean },
 ): Promise<DownloadAvailability> {
   try {
-    const data = await findMovieByTmdbId(tmdbId, false, title);
+    const data = await findMovieByTmdbId(tmdbId, opts?.refresh === true, title);
     return availabilityFromLookup(data, sanitizeDownloadFileName(title, undefined, undefined, opts));
   } catch (err) {
     console.warn("[DownloadService] Erro ao verificar disponibilidade de filme:", err);
@@ -2080,10 +2080,10 @@ export async function checkEpisodeDownloadAvailability(
   season: number,
   episode: number,
   seriesTitle: string,
-  opts?: { audio?: "dub" | "leg" | "unknown"; quality?: string },
+  opts?: { audio?: "dub" | "leg" | "unknown"; quality?: string; refresh?: boolean },
 ): Promise<DownloadAvailability> {
   try {
-    const data = await findEpisode(tmdbId, season, episode, false, seriesTitle);
+    const data = await findEpisode(tmdbId, season, episode, opts?.refresh === true, seriesTitle);
     return availabilityFromLookup(data, sanitizeDownloadFileName(seriesTitle, season, episode, opts));
   } catch (err) {
     console.warn("[DownloadService] Erro ao verificar disponibilidade de episódio:", err);
@@ -2550,18 +2550,39 @@ export function triggerDirectDownload(
       const candidates = [...new Set([url, ...(meta?.downloadUrls || [])].filter(Boolean))];
       let authorized: DownloadAuthorization | null = null;
       let chosenUrl = url;
-      for (const candidate of candidates) {
-        const attempt = await authorizeDownloadUrl(candidate, { automatic: meta?.automatic });
-        if (attempt.ok === false) { authorized = attempt; break; }
-        try {
-          const probe = await fetch(attempt.url, { headers: { Range: "bytes=0-0" } });
-          const ok = isWebDownloadProbeOk(probe.status, probe.headers.get("Content-Type"));
-          try { await probe.body?.cancel(); } catch {}
-          if (ok) { authorized = attempt; chosenUrl = candidate; break; }
-          console.warn(`[downloadService] Cópia web respondeu ${probe.status}, tentando outra fonte…`);
-        } catch {
-          console.warn("[downloadService] Sonda web falhou, tentando outra fonte…");
+      const probeCandidates = async (list: string[]) => {
+        for (const candidate of list) {
+          const attempt = await authorizeDownloadUrl(candidate, { automatic: meta?.automatic });
+          if (attempt.ok === false) { authorized = attempt; return; }
+          try {
+            const probe = await fetch(attempt.url, { headers: { Range: "bytes=0-0" } });
+            const ok = isWebDownloadProbeOk(probe.status, probe.headers.get("Content-Type"));
+            try { await probe.body?.cancel(); } catch {}
+            if (ok) { authorized = attempt; chosenUrl = candidate; return; }
+            console.warn(`[downloadService] Cópia web respondeu ${probe.status}, tentando outra fonte…`);
+          } catch {
+            console.warn("[downloadService] Sonda web falhou, tentando outra fonte…");
+          }
         }
+      };
+      await probeCandidates(candidates);
+      // Todas as cópias do catálogo 502: fileId pode ter morrido/
+      // rotacionado desde o snapshot. Busca fresca (refresh live +
+      // Saimo) 1x e sonda só o que ainda não foi tentado — antes
+      // desistia com cópia viva fora da lista (2026-12-27).
+      if (!authorized && meta?.tmdbId && meta?.title) {
+        try {
+          const fresh = meta.type === "movie"
+            ? await checkMovieDownloadAvailability(meta.tmdbId, meta.title, { refresh: true })
+            : await checkEpisodeDownloadAvailability(meta.tmdbId, meta.season || 1, meta.episode || 1, meta.title, { refresh: true });
+          const tried = new Set(candidates);
+          const freshUrls = (fresh.downloadUrls || []).filter((u) => !tried.has(u));
+          if (freshUrls.length) {
+            meta.downloadUrls = [...candidates, ...freshUrls];
+            meta.downloadCandidateAudios = { ...(meta.downloadCandidateAudios || {}), ...(fresh.downloadCandidateAudios || {}) };
+            await probeCandidates(freshUrls);
+          }
+        } catch { /* segue pro erro honesto abaixo */ }
       }
       if (!authorized || authorized.ok === false) {
         if (authorized?.ok === false) {

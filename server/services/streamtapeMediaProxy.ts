@@ -80,6 +80,9 @@ export async function proxyStreamtapeMedia(req: Request, res: Response, options:
         contentRange: upstream.headers.get('content-range'),
         contentEncoding: upstream.headers.get('content-encoding'),
         requestedRange: req.headers.range ? String(req.headers.range) : null,
+        // Download corta no span (expectedBytes): CL=total da CDN na
+        // sonda não vira 502. Streaming segue estrito.
+        tolerateFullContentLength: Boolean(options.downloadFilename),
       }) : null;
       const framingInvalid = !!upstream && upstream.ok && !rejectedMedia &&
         (!framing?.ok || !upstream.body);

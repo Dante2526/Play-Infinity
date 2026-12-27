@@ -77,6 +77,12 @@ export function proxyMediaFraming(input: {
   contentRange?: string | null;
   contentEncoding?: string | null;
   requestedRange?: string | null;
+  /** Download: CDN que responde 206 com CL = total (bug clássico na
+   *  sonda de 1 byte) não precisa virar 502 — o CL servido é
+   *  sintetizado do span do CR e o pipe corta o excedente. Só quem
+   *  corta por expectedBytes pode ligar (download MixDrop/StreamTape);
+   *  streaming segue rejeitando, como antes. */
+  tolerateFullContentLength?: boolean;
 }): ProxyMediaFraming {
   const { status } = input;
   if (status !== 200 && status !== 206) {
@@ -112,7 +118,8 @@ export function proxyMediaFraming(input: {
     return { ok: false, reason: "content-range fora do arquivo" };
   }
   const span = end - start + 1;
-  if (contentLength !== null && contentLength !== span) {
+  if (contentLength !== null && contentLength !== span &&
+      !(input.tolerateFullContentLength && total !== null && contentLength === total)) {
     return { ok: false, reason: `content-length ${contentLength} != span do range ${span}` };
   }
   const requested = String(input.requestedRange || "").trim();
