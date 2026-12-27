@@ -19,7 +19,7 @@
 //   PUBLICMETADB_API_KEY; sem chave a fonte fica desligada em silêncio.
 //
 // Contrato das rotas (skipMarkerRoutes.ts): sempre 200 com
-// {segments:[{type:'intro'|'recap'|'credits',startMs,endMs}]} — sem
+// {segments:[{type:'intro'|'recap'|'credits',startMs,endMs}],transient?} — sem
 // match, sem rede, sem chave ou upstream fora = segments vazio. Marcador
 // é enfeite de UX: nunca vira erro visível nem bloqueia playback. A
 // sanidade final contra a duração real e o consenso entre fontes são do
@@ -27,8 +27,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import { isPrivateOrLocalHost } from "../utils/helpers";
-import { fetchWithValidatedRedirects, readJsonWithCap } from "../utils/httpSecurity";
+import { readJsonWithCap } from "../utils/httpSecurity";
 
 export type SkipSegmentType = "intro" | "recap" | "credits" | "preview";
 
@@ -235,11 +234,26 @@ export function buildAnimeListIndex(data: unknown): Map<string, AnimeListEntry> 
   for (const item of data) {
     const malId = positiveInt(item?.mal_id);
     if (!malId) continue;
+    // Filme não tem episódio p/ AniSkip e o id dele mora em outro
+    // namespace do TMDB: indexar como TV colidia com série de mesmo
+    // id numérico. Especial/OVA sem temporada explícita também não
+    // pode virar "temporada 1" por default.
+    const type = String(item?.type || "").trim().toUpperCase();
+    if (type === "MOVIE") continue;
     const tmdbRaw = item?.themoviedb_id;
     const tmdbTvId =
       tmdbRaw && typeof tmdbRaw === "object" ? positiveInt(tmdbRaw.tv) : positiveInt(tmdbRaw);
     if (!tmdbTvId) continue;
-    const season = positiveInt(item?.season?.tmdb) ?? 1;
+    // Número simples (formato antigo) só é TV se o tipo confirmar:
+    // sem isso, filme/OVA antigo entrava no namespace de TV.
+    if (!(tmdbRaw && typeof tmdbRaw === "object") && type && type !== "TV" && type !== "ONA") continue;
+    // season.tmdb=0 é especial/OVA no dataset: positiveInt(0)=null e
+    // o ?? 1 sequestrava a T1 (primeira entrada vence). Temporada
+    // explícita inválida descarta; ausente só vale p/ TV/ONA/sem tipo.
+    const rawSeason = item?.season?.tmdb;
+    if (rawSeason != null && !positiveInt(rawSeason)) continue;
+    if (rawSeason == null && type && type !== "TV" && type !== "ONA") continue;
+    const season = positiveInt(rawSeason) ?? 1;
     const offsetRaw = Number(item?.episode_offset?.tmdb);
     const episodeOffset = Number.isInteger(offsetRaw) ? offsetRaw : 0;
     const key = `${tmdbTvId}:${season}`;
@@ -251,53 +265,29 @@ export function buildAnimeListIndex(data: unknown): Map<string, AnimeListEntry> 
 
 interface ResultCacheEntry {
   segments: NormalizedSkipSegment[];
-  transient: boolean;
   expiresAt: number;
-}
-
-export interface SkipMarkerFetchResult {
-  segments: NormalizedSkipSegment[];
-  /** true = falha transitória (timeout/429/5xx): rota HTTP não deve gravar max-age longo. */
   transient: boolean;
 }
 
-function defaultPersistentAnimeListsCachePath(cwd: string = process.cwd()): string {
-  // Em produção na VPS Oracle (cwd = /home/ubuntu/play-infinity/releases/<sha>),
-  // persiste o índice (~350 KB) em shared-data fora da release para não rebaixar
-  // nem re-parsear 22 MB de anime-list-full.json a cada deploy.
-  const deployRoot = path.resolve(cwd, "..", "..");
-  try {
-    if (path.basename(path.resolve(cwd, "..")) === "releases" && fs.existsSync(deployRoot)) {
-      return path.join(deployRoot, "shared-data", "anime-lists-index.json");
-    }
-  } catch {
-    // Fallback local abaixo.
-  }
-  return path.join(cwd, "data", "anime-lists-index.json");
+export interface SkipMarkerResult {
+  segments: NormalizedSkipSegment[];
+  /** true = falha transitória: NÃO é ausência definitiva. */
+  transient: boolean;
+}
+
+/** Corpo de erro/404 não lido prende o socket keep-alive: cancela. */
+async function cancelBody(res: Response): Promise<void> {
+  try { await res.body?.cancel(); } catch { /* já fechado */ }
 }
 
 export function createSkipMarkerSources(deps: SkipMarkerSourcesDeps = {}) {
-  const customFetch = deps.fetchFn;
-  const safeFetch = async (url: string, init: { timeoutMs: number; headers: Record<string, string> }): Promise<Response> => {
-    if (customFetch) {
-      return customFetch(url, {
-        signal: AbortSignal.timeout(init.timeoutMs),
-        headers: init.headers,
-      });
-    }
-    return fetchWithValidatedRedirects(url, {
-      headers: init.headers,
-      timeoutMs: init.timeoutMs,
-      maxRedirects: 3,
-      checkPrivateHost: isPrivateOrLocalHost,
-      validateUrl: (u) => u.protocol === "https:",
-    });
-  };
+  const fetchFn: FetchFn = deps.fetchFn ?? fetch;
   const now = deps.now ?? Date.now;
   const env = deps.env ?? process.env;
   const cacheFile =
     deps.animeListsCacheFile === undefined
-      ? env.SKIP_MARKER_ANIME_LISTS_CACHE?.trim() || defaultPersistentAnimeListsCachePath()
+      ? env.SKIP_MARKER_ANIME_LISTS_CACHE?.trim() ||
+        path.join(process.cwd(), "data", "anime-lists-index.json")
       : deps.animeListsCacheFile;
 
   let animeIndex: Map<string, AnimeListEntry> | null = null;
@@ -306,13 +296,15 @@ export function createSkipMarkerSources(deps: SkipMarkerSourcesDeps = {}) {
   let animeIndexRetryAfter = 0;
 
   const resultCache = new Map<string, ResultCacheEntry>();
-  const resultInflight = new Map<string, Promise<SkipMarkerFetchResult>>();
+  const resultInflight = new Map<string, Promise<SkipMarkerResult>>();
 
   function readDiskIndex(): { index: Map<string, AnimeListEntry>; fetchedAt: number } | null {
     if (!cacheFile) return null;
     try {
       const parsed = JSON.parse(fs.readFileSync(cacheFile, "utf8"));
-      if (!parsed || !Array.isArray(parsed.entries) || !Number.isFinite(parsed.fetchedAt)) return null;
+      // version 2: índice gravado antes do filtro season=0/filme pode
+      // ter MAL errado na T1 — não serve, baixa de novo.
+      if (!parsed || parsed.version !== 2 || !Array.isArray(parsed.entries) || !Number.isFinite(parsed.fetchedAt)) return null;
       const index = new Map<string, AnimeListEntry>();
       for (const [key, malId, episodeOffset] of parsed.entries) {
         if (typeof key === "string" && positiveInt(malId)) {
@@ -333,6 +325,7 @@ export function createSkipMarkerSources(deps: SkipMarkerSourcesDeps = {}) {
       fs.writeFileSync(
         tmp,
         JSON.stringify({
+          version: 2,
           fetchedAt,
           entries: [...index.entries()].map(([key, e]) => [key, e.malId, e.episodeOffset]),
         }),
@@ -366,10 +359,11 @@ export function createSkipMarkerSources(deps: SkipMarkerSourcesDeps = {}) {
       animeIndexInflight = (async () => {
         try {
           const url = env.SKIP_MARKER_ANIME_LISTS_URL?.trim() || ANIME_LISTS_DEFAULT_URL;
-          const res = await safeFetch(url, {
-            timeoutMs: ANIME_LISTS_TIMEOUT_MS,
+          const res = await fetchFn(url, {
+            signal: AbortSignal.timeout(ANIME_LISTS_TIMEOUT_MS),
             headers: { accept: "application/json" },
           });
+          if (!res.ok) await cancelBody(res);
           const data = res.ok ? await readJsonWithCap(res, ANIME_LISTS_MAX_BYTES) : null;
           const index = buildAnimeListIndex(data);
           if (!index.size) throw new Error("anime-lists vazio/ilegível");
@@ -392,20 +386,20 @@ export function createSkipMarkerSources(deps: SkipMarkerSourcesDeps = {}) {
   async function cachedResult(
     key: string,
     load: () => Promise<{ segments: NormalizedSkipSegment[]; definitive: boolean }>,
-  ): Promise<SkipMarkerFetchResult> {
+  ): Promise<SkipMarkerResult> {
     const hit = resultCache.get(key);
     if (hit && hit.expiresAt > now()) return { segments: hit.segments, transient: hit.transient };
     if (hit) resultCache.delete(key);
     let promise = resultInflight.get(key);
     if (!promise) {
-      promise = (async () => {
+      promise = (async (): Promise<SkipMarkerResult> => {
         let segments: NormalizedSkipSegment[] = [];
         let transient = true;
         let ttl = RESULT_TRANSIENT_TTL_MS;
         try {
           const result = await load();
           segments = result.segments;
-          transient = !segments.length && !result.definitive;
+          transient = !result.definitive && segments.length === 0;
           ttl = segments.length
             ? RESULT_POSITIVE_TTL_MS
             : result.definitive
@@ -418,7 +412,7 @@ export function createSkipMarkerSources(deps: SkipMarkerSourcesDeps = {}) {
         if (resultCache.size >= RESULT_CACHE_MAX && !resultCache.has(key)) {
           resultCache.delete(resultCache.keys().next().value!);
         }
-        resultCache.set(key, { segments, transient, expiresAt: now() + ttl });
+        resultCache.set(key, { segments, expiresAt: now() + ttl, transient });
         return { segments, transient };
       })();
       resultInflight.set(key, promise);
@@ -430,7 +424,7 @@ export function createSkipMarkerSources(deps: SkipMarkerSourcesDeps = {}) {
     }
   }
 
-  async function fetchAniSkipResult(query: SkipMarkerQuery): Promise<SkipMarkerFetchResult> {
+  async function fetchAniSkipSegments(query: SkipMarkerQuery): Promise<SkipMarkerResult> {
     const durationKey =
       query.durationSec && Number.isFinite(query.durationSec) && query.durationSec > 0
         ? Math.round(query.durationSec)
@@ -450,13 +444,13 @@ export function createSkipMarkerSources(deps: SkipMarkerSourcesDeps = {}) {
           params.append("types[]", type);
         }
         params.set("episodeLength", String(durationKey));
-        const res = await safeFetch(
+        const res = await fetchFn(
           `https://api.aniskip.com/v2/skip-times/${entry.malId}/${malEpisode}?${params.toString()}`,
-          { timeoutMs: UPSTREAM_TIMEOUT_MS, headers: { accept: "application/json" } },
+          { signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS), headers: { accept: "application/json" } },
         );
         // 404 = ninguém marcou este episódio: ausência definitiva.
-        if (res.status === 404) return { segments: [], definitive: true };
-        if (!res.ok) return { segments: [], definitive: false };
+        if (res.status === 404) { await cancelBody(res); return { segments: [], definitive: true }; }
+        if (!res.ok) { await cancelBody(res); return { segments: [], definitive: false }; }
         const data = await readJsonWithCap(res, 1024 * 1024);
         if (!data) return { segments: [], definitive: false };
         return { segments: parseAniSkipSegments(data), definitive: true };
@@ -464,11 +458,13 @@ export function createSkipMarkerSources(deps: SkipMarkerSourcesDeps = {}) {
     );
   }
 
-  async function fetchPublicMetaDbResult(query: SkipMarkerQuery): Promise<SkipMarkerFetchResult> {
+  async function fetchPublicMetaDbSegments(query: SkipMarkerQuery): Promise<SkipMarkerResult> {
     const apiKey = env.PUBLICMETADB_API_KEY?.trim();
     // Sem chave: fonte desligada, sem fetch e sem erro (o cliente já
     // sofreu com o 401+CORS quando isto era consultado do navegador).
-    if (!apiKey) return { segments: [], transient: false };
+    // Sem chave é configuração, não ausência do episódio: transitório
+    // p/ ativar a chave depois não ficar preso no negativo de 7d.
+    if (!apiKey) return { segments: [], transient: true };
     return cachedResult(
       `publicmetadb:${query.tmdbId}:${query.season}:${query.episode}`,
       async () => {
@@ -480,14 +476,14 @@ export function createSkipMarkerSources(deps: SkipMarkerSourcesDeps = {}) {
           episode: String(query.episode),
           perPage: "30",
         });
-        const res = await safeFetch(`${base}/api/external/skips?${params.toString()}`, {
-          timeoutMs: UPSTREAM_TIMEOUT_MS,
+        const res = await fetchFn(`${base}/api/external/skips?${params.toString()}`, {
+          signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
           headers: { accept: "application/json", authorization: `Bearer ${apiKey}` },
         });
-        if (res.status === 404) return { segments: [], definitive: true };
+        if (res.status === 404) { await cancelBody(res); return { segments: [], definitive: true }; }
         // 401/403 (chave inválida) e 429: transitório — se a chave for
         // corrigida no env, volta a contribuir sem esperar o negativo.
-        if (!res.ok) return { segments: [], definitive: false };
+        if (!res.ok) { await cancelBody(res); return { segments: [], definitive: false }; }
         const data = await readJsonWithCap(res, 1024 * 1024);
         if (!data) return { segments: [], definitive: false };
         return { segments: parsePublicMetaDbSegments(data), definitive: true };
@@ -495,11 +491,11 @@ export function createSkipMarkerSources(deps: SkipMarkerSourcesDeps = {}) {
     );
   }
 
-  async function fetchIntroHaterResult(query: {
+  async function fetchIntroHaterSegments(query: {
     imdbId: string;
     season: number;
     episode: number;
-  }): Promise<SkipMarkerFetchResult> {
+  }): Promise<SkipMarkerResult> {
     const imdbId = String(query.imdbId || "").trim();
     if (!/^tt\d+$/.test(imdbId)) return { segments: [], transient: false };
     return cachedResult(
@@ -511,13 +507,13 @@ export function createSkipMarkerSources(deps: SkipMarkerSourcesDeps = {}) {
         // leitura; sem chave a leitura aberta já funciona.
         const apiKey = env.INTROHATER_API_KEY?.trim();
         if (apiKey) headers["x-api-key"] = apiKey;
-        const res = await safeFetch(
+        const res = await fetchFn(
           `${base}/api/v1/segments/${imdbId}:${query.season}:${query.episode}`,
-          { timeoutMs: UPSTREAM_TIMEOUT_MS, headers },
+          { signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS), headers },
         );
-        if (res.status === 404) return { segments: [], definitive: true };
+        if (res.status === 404) { await cancelBody(res); return { segments: [], definitive: true }; }
         // 429 (limite por IP) e 5xx: transitório, negativo curto.
-        if (!res.ok) return { segments: [], definitive: false };
+        if (!res.ok) { await cancelBody(res); return { segments: [], definitive: false }; }
         const data = await readJsonWithCap(res, 1024 * 1024);
         if (!data) return { segments: [], definitive: false };
         return { segments: parseIntroHaterSegments(data), definitive: true };
@@ -525,31 +521,7 @@ export function createSkipMarkerSources(deps: SkipMarkerSourcesDeps = {}) {
     );
   }
 
-  async function fetchAniSkipSegments(query: SkipMarkerQuery): Promise<NormalizedSkipSegment[]> {
-    return (await fetchAniSkipResult(query)).segments;
-  }
-
-  async function fetchPublicMetaDbSegments(query: SkipMarkerQuery): Promise<NormalizedSkipSegment[]> {
-    return (await fetchPublicMetaDbResult(query)).segments;
-  }
-
-  async function fetchIntroHaterSegments(query: {
-    imdbId: string;
-    season: number;
-    episode: number;
-  }): Promise<NormalizedSkipSegment[]> {
-    return (await fetchIntroHaterResult(query)).segments;
-  }
-
-  return {
-    fetchAniSkipSegments,
-    fetchPublicMetaDbSegments,
-    fetchIntroHaterSegments,
-    fetchAniSkipResult,
-    fetchPublicMetaDbResult,
-    fetchIntroHaterResult,
-    loadAnimeIndex,
-  };
+  return { fetchAniSkipSegments, fetchPublicMetaDbSegments, fetchIntroHaterSegments, loadAnimeIndex };
 }
 
 export type SkipMarkerSources = ReturnType<typeof createSkipMarkerSources>;

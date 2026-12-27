@@ -95,7 +95,7 @@ test('fiação: chamadores passam candidatos; re-download busca cópias atuais',
 test('servidor: StreamTape atrás do ticket e MixDrop renova em 429/5xx', () => {
   const tape = read('server/routes/streamtapeRoutes.ts');
   assert.match(tape, /streamtapeRouter\.get\("\/api\/download"/);
-  assert.match(tape, /authorizeDownloadRequest\(req, rawUrl\)/);
+  assert.match(tape, /authorizeDownloadRequest\(req, rawUrl, identityKey\)/, 'ticket confere identidade assinada');
   assert.match(tape, /downloadFilename: safeFilename/); // anexo só após validar mídia no proxy
   const mix = read('server/routes/mixdrop.ts');
   assert.match(mix, /claimId: rawUrl/);

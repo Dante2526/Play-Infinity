@@ -24,7 +24,6 @@ async function migrateLegacyThrottled(db: any): Promise<void> {
     try {
       const result = await migrateLegacyPasswords(db);
     nextMigrationAt = Date.now() + (result.skippedNoKey ? 60 * 60 * 1000 : 24 * 60 * 60 * 1000);
-      nextMigrationAt = Date.now() + (result.skippedNoKey ? 60 * 60 * 1000 : 24 * 60 * 60 * 1000);
       if (result.migrated > 0 || result.cleaned > 0) invalidateDecryptedPasswordsCache(db);
     } catch (err) {
       nextMigrationAt = Date.now() + 60 * 60 * 1000;

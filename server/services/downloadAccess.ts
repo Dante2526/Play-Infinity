@@ -90,6 +90,28 @@ export interface DownloadTicketClaims {
   uid: string;
   fileId: string;
   expiresAt: number;
+  /** Identidade canônica do título (fallback de cópia morta) ou "". */
+  identityKey?: string;
+}
+
+/**
+ * Identidade canônica assinada no ticket. Sem assinar, quem tinha um
+ * ticket de fileId morto trocava tmdbId/s/e/name na query e a rota
+ * selecionava cópia de QUALQUER título com o mesmo ticket (auditoria
+ * 2026-12-27). O nome entra porque ele alimenta a busca de cópias.
+ */
+export function downloadIdentityKey(identity: {
+  tmdbId: number;
+  type: "movie" | "tv";
+  season?: number;
+  episode?: number;
+  name?: string;
+} | null | undefined): string {
+  if (!identity) return "";
+  const name = encodeURIComponent(String(identity.name || "").slice(0, 160));
+  return identity.type === "tv"
+    ? `tv:${identity.tmdbId}:${identity.season}:${identity.episode}:${name}`
+    : `movie:${identity.tmdbId}:${name}`;
 }
 
 /**
@@ -99,7 +121,7 @@ export interface DownloadTicketClaims {
  * e vice-versa.
  */
 export function downloadTicketPayload(claims: DownloadTicketClaims): string {
-  return `download-ticket:v1:${claims.uid}:${claims.fileId}:${claims.expiresAt}`;
+  return `download-ticket:v2:${claims.uid}:${claims.fileId}:${claims.identityKey || ""}:${claims.expiresAt}`;
 }
 
 /**
@@ -112,9 +134,10 @@ export function issueDownloadTicket(
   uid: string,
   fileId: string,
   now: number = Date.now(),
+  identityKey = "",
 ): { ticket: string; expiresAt: number } {
   const expiresAt = now + DOWNLOAD_TICKET_TTL_MS;
-  const sig = signProxyUrl(downloadTicketPayload({ uid, fileId, expiresAt }));
+  const sig = signProxyUrl(downloadTicketPayload({ uid, fileId, expiresAt, identityKey }));
   const uidPart = Buffer.from(uid, "utf8").toString("base64url");
   return { ticket: `${expiresAt}.${uidPart}.${sig}`, expiresAt };
 }
@@ -130,6 +153,7 @@ export function verifyDownloadTicket(
   ticket: string,
   fileId: string,
   now: number = Date.now(),
+  identityKey = "",
 ): DownloadTicketClaims | null {
   const match = /^(\d{10,16})\.([A-Za-z0-9_-]{1,256})\.([0-9a-f]{64})$/.exec(
     String(ticket || "").trim(),
@@ -145,10 +169,10 @@ export function verifyDownloadTicket(
   }
   if (!uid) return null;
   const ok = verifyProxySignature(
-    downloadTicketPayload({ uid, fileId, expiresAt }),
+    downloadTicketPayload({ uid, fileId, expiresAt, identityKey }),
     match[3],
   );
-  return ok ? { uid, fileId, expiresAt } : null;
+  return ok ? { uid, fileId, expiresAt, identityKey } : null;
 }
 
 export type DownloadAuthResult =
@@ -301,10 +325,11 @@ export async function authorizeDownloadTicketIssue(req: any): Promise<DownloadAu
 export async function authorizeDownloadRequest(
   req: any,
   fileId: string,
+  identityKey = "",
 ): Promise<DownloadAuthResult> {
   const ticket = typeof req?.query?.ticket === "string" ? req.query.ticket : "";
   if (ticket) {
-    const claims = verifyDownloadTicket(ticket, fileId);
+    const claims = verifyDownloadTicket(ticket, fileId, Date.now(), identityKey);
     if (claims) return { ok: true, uid: claims.uid, via: "ticket", reason: "ticket" };
     if (!bearerTokenOf(req)) {
       return {

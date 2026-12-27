@@ -21,6 +21,13 @@ before(async () => {
           req.query.ticket === 'test-ticket' && claimId === String(req.query.url || '')
             ? { ok:true, uid:'fixture', via:'ticket', reason:'ticket' }
             : { ok:false, status:401, code:'AUTH_REQUIRED', error:'login' };
+        export const downloadIdentityKey = (identity) => {
+          if (!identity) return '';
+          const name = encodeURIComponent(String(identity.name || '').slice(0, 160));
+          return identity.type === 'tv'
+            ? 'tv:' + identity.tmdbId + ':' + identity.season + ':' + identity.episode + ':' + name
+            : 'movie:' + identity.tmdbId + ':' + name;
+        };
       ` }));
     } }],
   });

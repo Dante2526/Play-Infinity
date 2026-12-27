@@ -86,12 +86,12 @@ test('fetch IntroHater no servidor: URL imdb:s:e, cache, 429 transitório, imdb 
     fetchFn: async (url) => { calls.push(String(url)); return jsonRes(INTROHATER_BB); },
     env: {}, animeListsCacheFile: null, now: () => 1_000_000,
   });
-  const segments = await sources.fetchIntroHaterSegments({ imdbId: 'tt0903747', season: 1, episode: 1 });
+  const { segments } = await sources.fetchIntroHaterSegments({ imdbId: 'tt0903747', season: 1, episode: 1 });
   assert.equal(segments.length, 2);
   assert.ok(calls[0].includes('/api/v1/segments/tt0903747:1:1'), calls[0]);
   await sources.fetchIntroHaterSegments({ imdbId: 'tt0903747', season: 1, episode: 1 });
   assert.equal(calls.length, 1, '2ª consulta vem do cache do servidor');
-  assert.deepEqual(await sources.fetchIntroHaterSegments({ imdbId: 'lixo', season: 1, episode: 1 }), []);
+  assert.deepEqual(await sources.fetchIntroHaterSegments({ imdbId: 'lixo', season: 1, episode: 1 }), { segments: [], transient: false });
   assert.equal(calls.length, 1, 'imdb inválido não gera fetch');
 
   let attempts = 0;
@@ -99,7 +99,7 @@ test('fetch IntroHater no servidor: URL imdb:s:e, cache, 429 transitório, imdb 
     fetchFn: async () => { attempts++; return jsonRes({}, attempts === 1 ? 429 : 200); },
     env: {}, animeListsCacheFile: null, now: () => 2_000_000,
   });
-  assert.deepEqual(await limited.fetchIntroHaterSegments({ imdbId: 'tt0903747', season: 1, episode: 2 }), []);
+  assert.deepEqual(await limited.fetchIntroHaterSegments({ imdbId: 'tt0903747', season: 1, episode: 2 }), { segments: [], transient: true }, '429 = transitório');
   assert.equal(attempts, 1, '429 não vira ausência definitiva (negativo curto)');
 });
 

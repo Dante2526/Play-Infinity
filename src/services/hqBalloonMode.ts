@@ -18,9 +18,14 @@ export interface HqBalloon {
   h: number;
   /** true = criado/ajustado pelo toque do leitor. */
   manual?: boolean;
+  /** Lóbulo de cluster ligado: faixa da página a que a forma fica
+   *  restrita no zoom (senão o cluster inteiro volta ampliado). */
+  clip?: { x0: number; y0: number; x1: number; y1: number };
 }
 
-export const BALLOON_STORAGE_PREFIX = "pi:hq-balloons:v2:";
+// v3: detecção nova (lóbulos por pico, caixas amarelas/rosa
+// pequenas) — lista salva na v2 escondia balões da página.
+export const BALLOON_STORAGE_PREFIX = "pi:hq-balloons:v3:";
 
 export function balloonStorageKey(
   uid: string | null,
@@ -54,10 +59,19 @@ export function normalizeBalloon(raw: Partial<HqBalloon> | null | undefined, fal
   const x = Math.min(clamp01(Number(raw.x)), 1 - w);
   const y = Math.min(clamp01(Number(raw.y)), 1 - h);
   if (![x, y].every(Number.isFinite)) return null;
+  const clipRaw = raw.clip;
+  const clip = clipRaw && [clipRaw.x0, clipRaw.y0, clipRaw.x1, clipRaw.y1].every(Number.isFinite) &&
+    clipRaw.x1 > clipRaw.x0 && clipRaw.y1 > clipRaw.y0
+    ? {
+        x0: clamp01(clipRaw.x0), y0: clamp01(clipRaw.y0),
+        x1: clamp01(clipRaw.x1), y1: clamp01(clipRaw.y1),
+      }
+    : undefined;
   return {
     id: typeof raw.id === "string" && raw.id ? raw.id : fallbackId,
     x, y, w, h,
     manual: raw.manual === true || undefined,
+    clip,
   };
 }
 
@@ -149,17 +163,16 @@ export function balloonIndexAt(balloons: HqBalloon[], fx: number, fy: number): n
 /**
  * Detecção por pixels: componente conexo de pixels claros e pouco
  * saturados (interior do balão), cercado por contorno escuro.
- * Exclui o que encosta na borda da página (calhas/margens brancas),
- * regiões enormes (fundo) e faixas finas (calha entre quadros).
+ * Caixas de narração amarelas e rosa/vermelhas entram por máscaras
+ * próprias com erosão curta (são retângulos pequenos: a erosão
+ * grande dos balões apagava a caixa amarela de cima e a vermelha
+ * de baixo da página do Near, 2026-12-27).
  *
- * Página real de HQ liga os lóbulos do mesmo balão (e às vezes
- * balões vizinhos) por pontinhas/canais brancos finos: sem separar,
- * o conjunto vira um componente gigante de preenchimento baixo e
- * era descartado inteiro — página com uma dúzia de balões rendia
- * só 3 (print do Near, 2026-12-27). Por isso: fechamento
- * morfológico cobre o texto e depois uma erosão corta os canais
- * finos, separando cada lóbulo como balão próprio. Caixa de
- * narração amarela entra pelo mesmo caminho.
+ * Lóbulos ligados: erosão não separa lóbulo sobreposto (canal
+ * largo, sem pescoço) — o cluster de 3 balões brancos virava 1.
+ * Quem separa é o pico de distância: cada lóbulo tem um centro
+ * longe da borda; cluster com 2+ picos fortes vira um balão por
+ * pico, com clip na faixa do lóbulo pro zoom não trazer o cluster.
  */
 export function detectBalloonsFromPixels(
   data: Uint8ClampedArray | number[],
@@ -171,7 +184,8 @@ export function detectBalloonsFromPixels(
   const total = width * height;
   const light = new Uint8Array(total);
   const caption = new Uint8Array(total);
-  const dark = new Uint8Array(total);
+  const captionPink = new Uint8Array(total);
+  const border = new Uint8Array(total);
   for (let i = 0; i < total; i += 1) {
     const r = data[i * 4];
     const g = data[i * 4 + 1];
@@ -181,28 +195,37 @@ export function detectBalloonsFromPixels(
     if (min >= 198 && max - min <= 48) light[i] = 1;
     // Caixa de narração amarela: quente, saturada, com contorno.
     if (r >= 185 && g >= 145 && b <= 115 && r - b >= 90 && g - b >= 55) caption[i] = 1;
-    if (max <= 140) dark[i] = 1;
+    // Caixa rosa/vermelha clara (narração do vilão etc.).
+    if (r >= 205 && g >= 150 && b >= 150 && r - g >= 14 && r - b >= 14 && max - min <= 100) captionPink[i] = 1;
+    // Contorno: preto/cinza escuro ou vermelho saturado da caixa rosa.
+    if (max <= 140 || (r >= 120 && r - g >= 60 && r - b >= 60)) border[i] = 1;
   }
 
   const closeRadius = Math.min(6, Math.max(2, Math.round(width * 0.004)));
   const severRadius = Math.min(14, Math.max(3, Math.round(width * 0.011)));
-  interface Candidate { balloon: HqBalloon; areaFrac: number }
-  const scanMask = (rawMask: Uint8Array, kind: "balloon" | "caption", sever: number): Candidate[] => {
+  const captionSever = Math.min(6, Math.max(2, Math.round(severRadius * 0.4)));
+  const closeMask = (mask: Uint8Array) =>
+    erodeMask(dilateMask(mask, width, height, closeRadius), width, height, closeRadius);
+  const closedLight = closeMask(light);
+
+  interface Candidate { balloon: HqBalloon; areaFrac: number; kind: string }
+  interface ScanOpts { minFill?: number; minRing?: number; minAspect?: number }
+  const scanMask = (
+    closed: Uint8Array,
+    kind: "balloon" | "caption" | "caption-pink" | "small",
+    sever: number,
+    opts: ScanOpts = {},
+  ): Candidate[] => {
     const found: Candidate[] = [];
-    // Fecha o texto (senão o lóbulo fragmenta entre as linhas) e
-    // erode pra cortar pontinha/canal fino que liga os lóbulos.
-    const closed = erodeMask(dilateMask(rawMask, width, height, closeRadius), width, height, closeRadius);
     const core = erodeMask(closed, width, height, sever);
     const seen = new Uint8Array(total);
     const stack: number[] = [];
     for (let start = 0; start < total; start += 1) {
       if (!core[start] || seen[start]) continue;
-      let area = 0;
       let minX = width;
       let maxX = 0;
       let minY = height;
       let maxY = 0;
-      let touchesEdge = false;
       const boundary: number[] = [];
       stack.length = 0;
       stack.push(start);
@@ -211,12 +234,10 @@ export function detectBalloonsFromPixels(
         const index = stack.pop() as number;
         const px = index % width;
         const py = (index / width) | 0;
-        area += 1;
         if (px < minX) minX = px;
         if (px > maxX) maxX = px;
         if (py < minY) minY = py;
         if (py > maxY) maxY = py;
-        if (px <= 1 || py <= 1 || px >= width - 2 || py >= height - 2) touchesEdge = true;
         if ((px > 0 && !core[index - 1]) || (px < width - 1 && !core[index + 1]) ||
             (py > 0 && !core[index - width]) || (py < height - 1 && !core[index + width])) {
           boundary.push(index);
@@ -226,10 +247,6 @@ export function detectBalloonsFromPixels(
         if (py > 0 && core[index - width] && !seen[index - width]) { seen[index - width] = 1; stack.push(index - width); }
         if (py < height - 1 && core[index + width] && !seen[index + width]) { seen[index + width] = 1; stack.push(index + width); }
       }
-      // Encostar na borda não descarta sozinho: balão do quadro de
-      // cima pode vazar pra margem branca por um fio. Calha/margem
-      // de verdade cai nos limites de tamanho/preenchimento abaixo.
-      void touchesEdge;
       // Devolve a erosão: a caixa volta ao tamanho do interior real.
       minX = Math.max(0, minX - sever);
       minY = Math.max(0, minY - sever);
@@ -237,19 +254,28 @@ export function detectBalloonsFromPixels(
       maxY = Math.min(height - 1, maxY + sever);
       const boxW = maxX - minX + 1;
       const boxH = maxY - minY + 1;
-      const areaFrac = area / total;
+      // Preenchimento/área medem o interior fechado, não o núcleo
+      // erodido: com o núcleo, caixa pequena e fina caía no fill
+      // mesmo sendo retângulo cheio.
+      let closedArea = 0;
+      for (let y = minY; y <= maxY; y += 1) {
+        const row = y * width;
+        for (let x = minX; x <= maxX; x += 1) if (closed[row + x]) closedArea += 1;
+      }
+      const areaFrac = closedArea / total;
       const wFrac = boxW / width;
       const hFrac = boxH / height;
-      const fill = area / (boxW * boxH);
+      const fill = closedArea / (boxW * boxH);
       if (areaFrac < 0.00045 || areaFrac > 0.09) continue;
       if (wFrac < 0.045 || wFrac > 0.74 || hFrac < 0.018 || hFrac > 0.36) continue;
-      if (fill < (kind === "caption" ? 0.45 : 0.3)) continue;
-      if (boxW / boxH < 0.38 || boxW / boxH > 8.5) continue;
+      const minFill = opts.minFill ?? (kind === "balloon" ? 0.3 : 0.45);
+      if (fill < minFill) continue;
+      if (boxW / boxH < (opts.minAspect ?? 0.38) || boxW / boxH > 8.5) continue;
 
-      // Contorno escuro em volta do núcleo (a erosão afastou a
-      // borda do contorno, então a busca alcança mais longe e
-      // também nas diagonais). Roupa branca/céu claro encostam em
-      // cor, não em contorno.
+      // Contorno em volta do núcleo (a erosão afastou a borda do
+      // contorno, então a busca alcança mais longe e também nas
+      // diagonais). Roupa branca/céu claro encostam em cor, não
+      // em contorno.
       let ringTotal = 0;
       let ringDark = 0;
       const reach = sever + Math.max(3, Math.round(width * 0.006));
@@ -259,22 +285,22 @@ export function detectBalloonsFromPixels(
         const px = index % width;
         const py = (index / width) | 0;
         ringTotal += 1;
-        let nearDark = false;
-        for (let d = 1; d <= reach && !nearDark; d += 1) {
+        let nearBorder = false;
+        for (let d = 1; d <= reach && !nearBorder; d += 1) {
           const probes: Array<[number, number]> = [
             [px - d, py], [px + d, py], [px, py - d], [px, py + d],
             [px - d, py - d], [px + d, py - d], [px - d, py + d], [px + d, py + d],
           ];
           for (const [qx, qy] of probes) {
-            if (qx >= 0 && qx < width && qy >= 0 && qy < height && dark[qy * width + qx]) {
-              nearDark = true;
+            if (qx >= 0 && qx < width && qy >= 0 && qy < height && border[qy * width + qx]) {
+              nearBorder = true;
               break;
             }
           }
         }
-        if (nearDark) ringDark += 1;
+        if (nearBorder) ringDark += 1;
       }
-      if (ringTotal === 0 || ringDark / ringTotal < 0.52) continue;
+      if (ringTotal === 0 || ringDark / ringTotal < (opts.minRing ?? 0.52)) continue;
 
       const padX = boxW * 0.07;
       const padY = boxH * 0.12;
@@ -285,33 +311,194 @@ export function detectBalloonsFromPixels(
         w: (boxW + padX * 2) / width,
         h: (boxH + padY * 2) / height,
       }, `auto-${found.length}`);
-      if (balloon) found.push({ balloon, areaFrac });
+      if (balloon) found.push({ balloon, areaFrac, kind });
     }
     return found;
   };
 
-  const base = [...scanMask(light, "balloon", severRadius), ...scanMask(caption, "caption", severRadius)];
-  // Segunda passada com erosão profunda: cluster que resistiu à
-  // primeira (canal largo entre lóbulos) só é trocado pelos
-  // sub-lóbulos se eles forem fortes de verdade — fragmento de
-  // texto dentro de balão normal não substitui o balão.
-  const deep = scanMask(light, "balloon", severRadius * 2);
-  const found: HqBalloon[] = [];
-  for (const candidate of base) {
+  /**
+   * Divide cluster de lóbulos ligados pelos picos de distância do
+   * interior: cada lóbulo tem um centro longe da borda. Balão
+   * único tem 1 pico e volta intacto.
+   */
+  const splitLobes = (candidate: Candidate): HqBalloon[] => {
     const box = candidate.balloon;
-    const subs = deep.filter((sub) => {
-      const cx = sub.balloon.x + sub.balloon.w / 2;
-      const cy = sub.balloon.y + sub.balloon.h / 2;
-      return cx > box.x && cx < box.x + box.w && cy > box.y && cy < box.y + box.h &&
-        sub.areaFrac >= 0.001 && sub.balloon.w >= 0.08 && sub.balloon.h >= 0.025 &&
-        sub.balloon.w < box.w * 0.92;
-    });
-    const subsArea = subs.reduce((sum, sub) => sum + sub.areaFrac, 0);
-    if (subs.length >= 2 && subsArea >= candidate.areaFrac * 0.3) {
-      found.push(...subs.map((sub) => sub.balloon));
-    } else {
-      found.push(box);
+    if (candidate.kind !== "balloon") return [box];
+    // Caixa sem o pad de exibição, em pixels.
+    const innerW = box.w / 1.14;
+    const innerH = box.h / 1.24;
+    const innerX0 = Math.round((box.x + (box.w - innerW) / 2) * width);
+    const innerY0 = Math.round((box.y + (box.h - innerH) / 2) * height);
+    const innerX1 = Math.round((box.x + (box.w + innerW) / 2) * width);
+    const innerY1 = Math.round((box.y + (box.h + innerH) / 2) * height);
+    // Região expandida pra distância enxergar fora da caixa: sem
+    // isso, pixel na borda da caixa vira pico falso gigante.
+    const regionPad = Math.round(width * 0.04);
+    const x0 = Math.max(0, innerX0 - regionPad);
+    const y0 = Math.max(0, innerY0 - regionPad);
+    const x1 = Math.min(width - 1, innerX1 + regionPad);
+    const y1 = Math.min(height - 1, innerY1 + regionPad);
+    const bw = x1 - x0 + 1;
+    const bh = y1 - y0 + 1;
+    if (bw < 60 || bh < 48) return [box];
+    // Distância chamfer até fora do interior, só dentro da caixa.
+    const dist = new Float32Array(bw * bh);
+    const INF = 1e6;
+    for (let y = 0; y < bh; y += 1) {
+      for (let x = 0; x < bw; x += 1) {
+        dist[y * bw + x] = closedLight[(y0 + y) * width + x0 + x] ? INF : 0;
+      }
     }
+    for (let y = 0; y < bh; y += 1) {
+      for (let x = 0; x < bw; x += 1) {
+        const i = y * bw + x;
+        if (!dist[i]) continue;
+        let best = dist[i];
+        if (x > 0) best = Math.min(best, dist[i - 1] + 1);
+        if (y > 0) best = Math.min(best, dist[i - bw] + 1);
+        if (x > 0 && y > 0) best = Math.min(best, dist[i - bw - 1] + 1.414);
+        if (x < bw - 1 && y > 0) best = Math.min(best, dist[i - bw + 1] + 1.414);
+        dist[i] = best;
+      }
+    }
+    for (let y = bh - 1; y >= 0; y -= 1) {
+      for (let x = bw - 1; x >= 0; x -= 1) {
+        const i = y * bw + x;
+        if (!dist[i]) continue;
+        let best = dist[i];
+        if (x < bw - 1) best = Math.min(best, dist[i + 1] + 1);
+        if (y < bh - 1) best = Math.min(best, dist[i + bw] + 1);
+        if (x < bw - 1 && y < bh - 1) best = Math.min(best, dist[i + bw + 1] + 1.414);
+        if (x > 0 && y < bh - 1) best = Math.min(best, dist[i + bw - 1] + 1.414);
+        dist[i] = best;
+      }
+    }
+    let maxDist = 0;
+    for (let i = 0; i < dist.length; i += 1) if (dist[i] > maxDist) maxDist = dist[i];
+    const peakFloor = Math.max(width * 0.016, maxDist * 0.5);
+    const peaks: Array<{ x: number; y: number; d: number }> = [];
+    const order = Array.from(dist.keys()).sort((a, b) => dist[b] - dist[a]);
+    for (const i of order) {
+      if (dist[i] < peakFloor || peaks.length >= 6) break;
+      const px = i % bw;
+      const py = (i / bw) | 0;
+      // Pico só dentro da caixa do candidato (a região expandida
+      // é só pra distância não mentir na borda).
+      if (x0 + px < innerX0 || x0 + px > innerX1 || y0 + py < innerY0 || y0 + py > innerY1) continue;
+      const tooClose = peaks.some((peak) => {
+        const sep = Math.hypot(peak.x - px, peak.y - py);
+        if (sep < Math.max(width * 0.035, Math.min(peak.d, dist[i]) * 1.6)) return true;
+        // Pico falso dentro do mesmo lóbulo: o caminho entre eles
+        // não desce (sem pescoço). Lóbulo de verdade tem sela.
+        let saddle = Infinity;
+        for (let step = 1; step < 40; step += 1) {
+          const t = step / 40;
+          const sx = Math.round(peak.x + (px - peak.x) * t);
+          const sy = Math.round(peak.y + (py - peak.y) * t);
+          saddle = Math.min(saddle, dist[sy * bw + sx]);
+        }
+        return saddle > Math.min(peak.d, dist[i]) * 0.93 && sep < Math.min(peak.d, dist[i]) * 2.2;
+      });
+      if (tooClose) continue;
+      // Ombro do mesmo lóbulo: perto dele a distância continua
+      // subindo pro centro de verdade. Pico de lóbulo é máximo
+      // local num raio do tamanho do próprio raio.
+      const localR = Math.round(dist[i] * 0.95);
+      let shoulder = false;
+      for (let dy = -localR; dy <= localR && !shoulder; dy += 2) {
+        for (let dx = -localR; dx <= localR; dx += 2) {
+          if (dx * dx + dy * dy > localR * localR) continue;
+          const qx = px + dx;
+          const qy = py + dy;
+          if (qx < 0 || qy < 0 || qx >= bw || qy >= bh) continue;
+          if (dist[qy * bw + qx] > dist[i] * 1.08) { shoulder = true; break; }
+        }
+      }
+      if (shoulder) continue;
+      peaks.push({ x: px, y: py, d: dist[i] });
+    }
+    if (peaks.length < 2) return [box];
+    // Cada pixel do interior vai pro pico mais perto; a caixa de
+    // cada lóbulo é o alcance dos pixels dele.
+    const boxes = peaks.map(() => ({ minX: bw, maxX: -1, minY: bh, maxY: -1, count: 0 }));
+    for (let y = 0; y < bh; y += 1) {
+      for (let x = 0; x < bw; x += 1) {
+        if (!dist[y * bw + x]) continue;
+        if (x0 + x < innerX0 || x0 + x > innerX1 || y0 + y < innerY0 || y0 + y > innerY1) continue;
+        let best = 0;
+        let bestD = Infinity;
+        peaks.forEach((peak, index) => {
+          const d = (peak.x - x) ** 2 + (peak.y - y) ** 2;
+          if (d < bestD) { bestD = d; best = index; }
+        });
+        const target = boxes[best];
+        target.count += 1;
+        if (x < target.minX) target.minX = x;
+        if (x > target.maxX) target.maxX = x;
+        if (y < target.minY) target.minY = y;
+        if (y > target.maxY) target.maxY = y;
+      }
+    }
+    const vertical = Math.max(...peaks.map((p) => p.y)) - Math.min(...peaks.map((p) => p.y)) >=
+      Math.max(...peaks.map((p) => p.x)) - Math.min(...peaks.map((p) => p.x));
+    const sortedPeaks = [...peaks].sort((a, b) => (vertical ? a.y - b.y : a.x - b.x));
+    const lobes: HqBalloon[] = [];
+    boxes.forEach((sub, index) => {
+      if (sub.maxX < sub.minX || sub.count < total * 0.0008) return;
+      const subW = sub.maxX - sub.minX + 1;
+      const subH = sub.maxY - sub.minY + 1;
+      if (subW / width < 0.04 || subH / height < 0.016) return;
+      const peak = peaks[index];
+      const rank = sortedPeaks.indexOf(peak);
+      const before = sortedPeaks[rank - 1];
+      const after = sortedPeaks[rank + 1];
+      // Clip na faixa do lóbulo: fronteira no meio entre picos.
+      const clip = vertical
+        ? {
+            x0: 0, x1: 1,
+            y0: before ? (y0 + (before.y + peak.y) / 2) / height : 0,
+            y1: after ? (y0 + (peak.y + after.y) / 2) / height : 1,
+          }
+        : {
+            y0: 0, y1: 1,
+            x0: before ? (x0 + (before.x + peak.x) / 2) / width : 0,
+            x1: after ? (x0 + (peak.x + after.x) / 2) / width : 1,
+          };
+      const padX = subW * 0.07;
+      const padY = subH * 0.12;
+      const lobe = normalizeBalloon({
+        id: `${box.id}-lobe-${index}`,
+        x: (x0 + sub.minX - padX) / width,
+        y: (y0 + sub.minY - padY) / height,
+        w: (subW + padX * 2) / width,
+        h: (subH + padY * 2) / height,
+        clip,
+      }, box.id);
+      if (lobe) lobes.push(lobe);
+    });
+    return lobes.length >= 2 ? lobes : [box];
+  };
+
+  const base = [
+    ...scanMask(closedLight, "balloon", severRadius),
+    ...scanMask(closeMask(caption), "caption", captionSever),
+    // Rosa exige retângulo cheio e largo: pele/rosto não entra.
+    ...scanMask(closeMask(captionPink), "caption-pink", captionSever, { minFill: 0.72, minAspect: 1.2 }),
+  ];
+  // Balão pequeno que a erosão grande apagou: passada curta e
+  // exigente, só entra o que ainda não foi achado.
+  const small = scanMask(closedLight, "small", captionSever, { minFill: 0.55, minRing: 0.6 });
+  const overlapsExisting = (balloon: HqBalloon, list: HqBalloon[]) => list.some((other) => {
+    const overlapW = Math.min(balloon.x + balloon.w, other.x + other.w) - Math.max(balloon.x, other.x);
+    const overlapH = Math.min(balloon.y + balloon.h, other.y + other.h) - Math.max(balloon.y, other.y);
+    if (overlapW <= 0 || overlapH <= 0) return false;
+    const smaller = Math.min(balloon.w * balloon.h, other.w * other.h);
+    return overlapW * overlapH > smaller * 0.55;
+  });
+  const found: HqBalloon[] = [];
+  for (const candidate of base) found.push(...splitLobes(candidate));
+  for (const candidate of small) {
+    if (!overlapsExisting(candidate.balloon, found)) found.push(candidate.balloon);
   }
 
   // Dedupe: caixa quase toda dentro de outra (reflexo interno) ou
@@ -428,21 +615,29 @@ export function balloonMaskFromPixels(
   data: Uint8ClampedArray | number[],
   width: number,
   height: number,
+  clip?: { x0: number; y0: number; x1: number; y1: number } | null,
 ): BalloonShapeMask | null {
   if (width < 24 || height < 16 || data.length < width * height * 4) return null;
   const total = width * height;
-  const light = new Uint8Array(total);
-  for (let i = 0; i < total; i += 1) {
-    const r = data[i * 4];
-    const g = data[i * 4 + 1];
-    const b = data[i * 4 + 2];
+  // Tipo por pixel (1 branco, 2 amarelo, 3 rosa): misturar tudo num
+  // "claro" só fazia o vizinho branco grande vencer a caixa amarela
+  // do centro e o zoom mostrar a área errada (auditoria 2026-12-27).
+  const kindOf = (r: number, g: number, b: number): number => {
     const max = Math.max(r, g, b);
     const min = Math.min(r, g, b);
-    if (min >= 185 && max - min <= 60) light[i] = 1;
+    if (r >= 185 && g >= 145 && b <= 115 && r - b >= 90 && g - b >= 55) return 2;
+    if (r >= 205 && g >= 150 && b >= 150 && r - g >= 14 && r - b >= 14 && max - min <= 100) return 3;
+    if (min >= 185 && max - min <= 60) return 1;
+    return 0;
+  };
+  const light = new Uint8Array(total);
+  for (let i = 0; i < total; i += 1) {
+    light[i] = kindOf(data[i * 4], data[i * 4 + 1], data[i * 4 + 2]);
   }
 
   interface Component {
     pixels: number[];
+    kind: number;
     minX: number; maxX: number; minY: number; maxY: number;
     touchesEdge: boolean;
   }
@@ -452,7 +647,7 @@ export function balloonMaskFromPixels(
   for (let start = 0; start < total; start += 1) {
     if (!light[start] || seen[start]) continue;
     const component: Component = {
-      pixels: [], minX: width, maxX: 0, minY: height, maxY: 0, touchesEdge: false,
+      pixels: [], kind: light[start], minX: width, maxX: 0, minY: height, maxY: 0, touchesEdge: false,
     };
     stack.length = 0;
     stack.push(start);
@@ -467,10 +662,10 @@ export function balloonMaskFromPixels(
       if (py < component.minY) component.minY = py;
       if (py > component.maxY) component.maxY = py;
       if (px <= 1 || py <= 1 || px >= width - 2 || py >= height - 2) component.touchesEdge = true;
-      if (px > 0 && light[index - 1] && !seen[index - 1]) { seen[index - 1] = 1; stack.push(index - 1); }
-      if (px < width - 1 && light[index + 1] && !seen[index + 1]) { seen[index + 1] = 1; stack.push(index + 1); }
-      if (py > 0 && light[index - width] && !seen[index - width]) { seen[index - width] = 1; stack.push(index - width); }
-      if (py < height - 1 && light[index + width] && !seen[index + width]) { seen[index + width] = 1; stack.push(index + width); }
+      if (px > 0 && light[index - 1] === component.kind && !seen[index - 1]) { seen[index - 1] = 1; stack.push(index - 1); }
+      if (px < width - 1 && light[index + 1] === component.kind && !seen[index + 1]) { seen[index + 1] = 1; stack.push(index + 1); }
+      if (py > 0 && light[index - width] === component.kind && !seen[index - width]) { seen[index - width] = 1; stack.push(index - width); }
+      if (py < height - 1 && light[index + width] === component.kind && !seen[index + width]) { seen[index + width] = 1; stack.push(index + width); }
     }
     if (component.pixels.length >= total * 0.01) components.push(component);
   }
@@ -480,11 +675,26 @@ export function balloonMaskFromPixels(
   // vizinho cortado na borda e brilho de pele/fundo perdem.
   const centerX = width / 2;
   const centerY = height / 2;
+  // Tipo dominante no miolo do recorte: o balão pedido está no
+  // centro; vizinho de outro tipo (branco ao lado da caixa amarela)
+  // não pode vencer só por ser maior.
+  const centerKindCounts = [0, 0, 0, 0];
+  for (let y = Math.floor(height * 0.35); y < height * 0.65; y += 1) {
+    for (let x = Math.floor(width * 0.35); x < width * 0.65; x += 1) {
+      centerKindCounts[light[y * width + x]] += 1;
+    }
+  }
+  const centerKind = centerKindCounts.indexOf(Math.max(...centerKindCounts));
   const score = (component: Component) => {
     const cx = (component.minX + component.maxX) / 2;
     const cy = (component.minY + component.maxY) / 2;
     const distance = Math.hypot((cx - centerX) / width, (cy - centerY) / height);
-    return component.pixels.length * (component.touchesEdge ? 0.25 : 1) / (1 + distance * 6);
+    const containsCenter =
+      centerX >= component.minX && centerX <= component.maxX &&
+      centerY >= component.minY && centerY <= component.maxY;
+    const kindFactor = centerKind === 0 ? 1 : component.kind === centerKind ? 4 : 0.2;
+    return component.pixels.length * (component.touchesEdge ? 0.25 : 1)
+      * kindFactor * (containsCenter ? 2 : 1) / (1 + distance * 6);
   };
   const primary = [...components].sort((a, b) => score(b) - score(a))[0];
   if (primary.pixels.length < total * 0.03) return null;
@@ -500,7 +710,7 @@ export function balloonMaskFromPixels(
   const joinPadX = width * 0.08;
   const joinPadY = height * 0.12;
   for (const component of components) {
-    if (component === primary || component.touchesEdge) continue;
+    if (component === primary || component.touchesEdge || component.kind !== primary.kind) continue;
     if (component.pixels.length < primary.pixels.length * 0.06) continue;
     const overlaps =
       component.minX <= primary.maxX + joinPadX && component.maxX >= primary.minX - joinPadX &&
@@ -514,8 +724,10 @@ export function balloonMaskFromPixels(
   const outlineRadius = Math.min(5, Math.max(2, Math.round(width * 0.008)));
   const closed = erodeMask(dilateMask(seed, width, height, closeRadius), width, height, closeRadius);
   let mask = dilateMask(closed, width, height, outlineRadius);
-  // A dilatação final só pode comer contorno (escuro/cinza), nunca
-  // fundo colorido do quadro: sem franja azul/amarela em volta.
+  // A dilatação final só pode comer contorno (escuro/cinza/vermelho
+  // da caixa rosa) e o próprio interior da caixa colorida, nunca
+  // fundo colorido do quadro: sem franja azul em volta do branco e
+  // sem cortar o amarelo/rosa saturado da narração.
   const nearClosed = dilateMask(closed, width, height, 1);
   for (let i = 0; i < total; i += 1) {
     if (!mask[i] || closed[i] || nearClosed[i]) continue;
@@ -524,6 +736,8 @@ export function balloonMaskFromPixels(
     const b = data[i * 4 + 2];
     const max = Math.max(r, g, b);
     const min = Math.min(r, g, b);
+    if (primary.kind !== 1 && kindOf(r, g, b) === primary.kind) continue;
+    if (r >= 120 && r - g >= 60 && r - b >= 60) continue; // contorno vermelho
     if (max > 175 && max - min > 70) mask[i] = 0;
   }
 
@@ -544,6 +758,18 @@ export function balloonMaskFromPixels(
     if (px < width - 1) pushExterior(index + 1);
     if (py > 0) pushExterior(index - width);
     if (py < height - 1) pushExterior(index + width);
+  }
+  // Lóbulo de cluster: forma restrita à faixa dele, senão o
+  // cluster ligado inteiro volta no zoom de um lóbulo só.
+  if (clip) {
+    for (let y = 0; y < height; y += 1) {
+      for (let x = 0; x < width; x += 1) {
+        if (x < clip.x0 || x > clip.x1 || y < clip.y0 || y > clip.y1) {
+          mask[y * width + x] = 0;
+          exterior[y * width + x] = 1;
+        }
+      }
+    }
   }
   let minX = width;
   let maxX = -1;
@@ -606,6 +832,64 @@ export function sharpenBalloonPixels(
         const sharpened = center + (center - blur) * amount;
         out[index + channel] = Math.round((sharpened - 128) * 1.06 + 128);
       }
+    }
+  }
+  return out;
+}
+
+/**
+ * Realce do texto no zoom: a página da fonte tem poucos pixels e
+ * ampliar puro borra a letra. Níveis (preto mais preto, fundo do
+ * balão mais limpo) + nitidez forte na resolução nativa, antes de
+ * ampliar, devolvem o traço sem inventar detalhe. Alfa intocado.
+ */
+export function enhanceBalloonPixels(
+  data: Uint8ClampedArray,
+  width: number,
+  height: number,
+): Uint8ClampedArray {
+  const leveled = new Uint8ClampedArray(data);
+  const blackPoint = 38;
+  const whitePoint = 240;
+  const scale = 255 / (whitePoint - blackPoint);
+  for (let i = 0; i < leveled.length; i += 4) {
+    if (leveled[i + 3] === 0) continue;
+    for (let channel = 0; channel < 3; channel += 1) {
+      leveled[i + channel] = Math.round((leveled[i + channel] - blackPoint) * scale);
+    }
+  }
+  return sharpenBalloonPixels(leveled, width, height, 1.5);
+}
+
+/**
+ * Contorno preto em volta da forma do balão (pedido do Near pra
+ * melhorar o corte): anel preto seguindo o layout do balão,
+ * incluindo a pontinha, sobre o alfa já aplicado. Interior e
+ * texto não são tocados.
+ */
+export function paintBalloonOutline(
+  data: Uint8ClampedArray,
+  width: number,
+  height: number,
+  outlineWidth?: number,
+): Uint8ClampedArray {
+  const out = new Uint8ClampedArray(data);
+  if (width < 8 || height < 8 || data.length < width * height * 4) return out;
+  const radius = outlineWidth ?? Math.min(6, Math.max(2, Math.round(Math.min(width, height) * 0.008)));
+  const shape = new Uint8Array(width * height);
+  for (let i = 0; i < width * height; i += 1) {
+    if (data[i * 4 + 3] >= 128) shape[i] = 1;
+  }
+  const dilated = dilateMask(shape, width, height, radius);
+  const inner = erodeMask(shape, width, height, 1);
+  for (let i = 0; i < width * height; i += 1) {
+    const isRing = dilated[i] && !shape[i];
+    const isEdge = shape[i] && !inner[i];
+    if (isRing || isEdge) {
+      out[i * 4] = 0;
+      out[i * 4 + 1] = 0;
+      out[i * 4 + 2] = 0;
+      out[i * 4 + 3] = 255;
     }
   }
   return out;

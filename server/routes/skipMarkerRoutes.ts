@@ -10,8 +10,9 @@ const router = Router();
  * services/skipMarkerSources.ts.
  *
  * Contrato: GET ?tmdbId&season&episode[&durationSec] -> sempre 200
- * {segments:[{type,startMs,endMs}]}. Sem match/sem rede/sem chave =
- * segments vazio, nunca erro — marcador não pode gerar erro visível
+ * {segments:[{type,startMs,endMs}],transient?}. Sem match/sem rede/
+ * sem chave = segments vazio, nunca erro; transient=true marca
+ * falha temporária p/ o cliente não gravar negativo de 7 dias. — marcador não pode gerar erro visível
  * nem travar playback. Parâmetro inválido também é vazio (não 400):
  * quem chama é o player, e 4xx no console era exatamente o problema
  * do PublicMetaDB no cliente.
@@ -35,10 +36,10 @@ function parseQuery(req: { query: Record<string, unknown> }): SkipMarkerQuery | 
 router.get("/api/skip-markers/aniskip", async (req, res) => {
   const query = parseQuery(req);
   const result = query
-    ? await skipMarkerSources.fetchAniSkipResult(query).catch(() => ({ segments: [], transient: true }))
+    ? await skipMarkerSources.fetchAniSkipSegments(query).catch(() => ({ segments: [], transient: true }))
     : { segments: [], transient: false };
   res.setHeader("Cache-Control", result.transient ? "no-store" : "public, max-age=3600");
-  return res.json({ segments: result.segments });
+  return res.json(result.transient ? { segments: result.segments, transient: true } : { segments: result.segments });
 });
 
 router.get("/api/skip-markers/introhater", async (req, res) => {
@@ -48,19 +49,20 @@ router.get("/api/skip-markers/introhater", async (req, res) => {
   const valid = /^tt\d+$/.test(imdbId) && Number.isInteger(season) && season >= 1
     && Number.isInteger(episode) && episode >= 1;
   const result = valid
-    ? await skipMarkerSources.fetchIntroHaterResult({ imdbId, season, episode }).catch(() => ({ segments: [], transient: true }))
+    ? await skipMarkerSources.fetchIntroHaterSegments({ imdbId, season, episode })
+        .catch(() => ({ segments: [], transient: true }))
     : { segments: [], transient: false };
   res.setHeader("Cache-Control", result.transient ? "no-store" : "public, max-age=3600");
-  return res.json({ segments: result.segments });
+  return res.json(result.transient ? { segments: result.segments, transient: true } : { segments: result.segments });
 });
 
 router.get("/api/skip-markers/publicmetadb", async (req, res) => {
   const query = parseQuery(req);
   const result = query
-    ? await skipMarkerSources.fetchPublicMetaDbResult(query).catch(() => ({ segments: [], transient: true }))
+    ? await skipMarkerSources.fetchPublicMetaDbSegments(query).catch(() => ({ segments: [], transient: true }))
     : { segments: [], transient: false };
   res.setHeader("Cache-Control", result.transient ? "no-store" : "public, max-age=3600");
-  return res.json({ segments: result.segments });
+  return res.json(result.transient ? { segments: result.segments, transient: true } : { segments: result.segments });
 });
 
 export default router;

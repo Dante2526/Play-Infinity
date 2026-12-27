@@ -22,6 +22,7 @@ import {
   authorizeDownloadRequest,
   authorizeDownloadTicketIssue,
   issueDownloadTicket,
+  downloadIdentityKey,
 } from "../services/downloadAccess";
 
 type MixdropCached = { videoUrl: string; posterUrl: string; title: string; expiresAt: number };
@@ -2449,12 +2450,19 @@ const router = Router();
       if ("error" in target) {
         return res.status(400).json({ success: false, code: "DOWNLOAD_TARGET_INVALID", error: target.error });
       }
-      const { ticket, expiresAt } = issueDownloadTicket(auth.uid, target.claimId);
-      // Identidade do título (validada, sem credencial): permite à rota
-      // de download trocar cópia morta do catálogo por outra verificada
-      // do mesmo título/episódio. Inválida é ignorada, nunca erro.
+      // Identidade do título (validada): permite à rota de download
+      // trocar cópia morta do catálogo por outra verificada do mesmo
+      // título/episódio. Ela é ASSINADA no ticket — sem isso, trocar
+      // tmdbId/s/e/name na query baixava outro título com o mesmo
+      // ticket. Inválida é ignorada, nunca erro.
       const identity = parseDownloadIdentity(req.body?.identity);
-      const identityParams = identity
+      const { ticket, expiresAt } = issueDownloadTicket(
+        auth.uid, target.claimId, Date.now(),
+        // Saimo não carrega identidade na URL (alvo já é a identidade):
+        // assinar só onde o fallback de cópia usa a query.
+        target.provider === "saimo" ? "" : downloadIdentityKey(identity),
+      );
+      const identityParams = identity && target.provider !== "saimo"
         ? `&tmdbId=${identity.tmdbId}&type=${identity.type}` +
           (identity.type === "tv" ? `&s=${identity.season}&e=${identity.episode}` : "") +
           (identity.name ? `&name=${encodeURIComponent(identity.name)}` : "")
@@ -2491,7 +2499,10 @@ const router = Router();
       // Alvo StreamTape é servido pela rota dele (mesmo ticket Plus).
       if (target.provider === "streamtape") return next();
 
-      const auth = await authorizeDownloadRequest(req, claimId);
+      const downloadIdentity = identityFromQuery(req.query);
+      const auth = await authorizeDownloadRequest(
+        req, claimId, downloadIdentityKey(downloadIdentity),
+      );
       if (auth.ok === false) {
         res.setHeader("Cache-Control", "no-store");
         return res.status(auth.status).json({ success: false, code: auth.code, error: auth.error });
@@ -2512,7 +2523,6 @@ const router = Router();
       // morta definitiva, troca pela seleção verificada do título.
       // Busy/transitório ou sem alternativa: caminho normal intacto
       // (cópia não-MP4 que o probe ftyp reprova também segue normal).
-      const downloadIdentity = identityFromQuery(req.query);
       if (downloadIdentity) {
         const verdict = await mixdropPool.selectDetailed(
           [{ fileId, source: "direct" as const, audio: "" }]).catch(() => null);

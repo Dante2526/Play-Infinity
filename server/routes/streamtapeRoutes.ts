@@ -8,7 +8,7 @@ import { setOwnWrapperHtmlHeaders } from "../utils/httpSecurity";
 import { SCRUB_CAPTURE_SCRIPT } from "../services/scrubCaptureScript";
 import { buildPlayerAudioNormalizerScript } from "../utils/playerAudioBoost";
 import { getStreamtapeSources } from "../services/catalogueSources";
-import { authorizeDownloadRequest } from "../services/downloadAccess";
+import { authorizeDownloadRequest, downloadIdentityKey } from "../services/downloadAccess";
 
 export const streamtapeRouter = Router();
 
@@ -187,7 +187,23 @@ streamtapeRouter.get("/api/download", async (req: Request, res: Response, next) 
   const match = /^streamtape:([a-zA-Z0-9_-]{5,100})$/.exec(rawUrl);
   if (!match) return next();
   const fileId = match[1];
-  const auth = await authorizeDownloadRequest(req, rawUrl);
+  // Identidade assinada no ticket (ver downloadAccess): parse ANTES
+  // de autorizar; identidade inválida nunca casa com ticket emitido.
+  let identity: ReturnType<typeof readIdentity> = null;
+  let identityKey = "";
+  try {
+    identity = readIdentity(req);
+    identityKey = identity
+      ? downloadIdentityKey({
+          tmdbId: identity.id,
+          type: identity.season === undefined ? "movie" : "tv",
+          season: identity.season,
+          episode: identity.episode,
+          name: identity.name,
+        })
+      : "";
+  } catch { identity = null; identityKey = "invalid"; }
+  const auth = await authorizeDownloadRequest(req, rawUrl, identityKey);
   if (auth.ok === false) {
     res.setHeader("Cache-Control", "no-store");
     return res.status(auth.status).json({ success: false, code: auth.code, error: auth.error });
@@ -199,8 +215,6 @@ streamtapeRouter.get("/api/download", async (req: Request, res: Response, next) 
   // Busy/transitório ou sem alternativa: caminho normal intacto.
   let effectiveFileId = fileId;
   let directUrl: string | null = null;
-  let identity: ReturnType<typeof readIdentity> = null;
-  try { identity = readIdentity(req); } catch { identity = null; }
   if (identity) {
     const verdict = await sourcePool.selectDetailed(
       [{ fileId, source: "direct" as const, audio: "" }]).catch(() => null);

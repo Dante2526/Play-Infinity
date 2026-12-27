@@ -70,6 +70,13 @@ before(async () => {
       build.onLoad({ filter: /.*/, namespace: 'download-access-fixture' }, () => ({ loader: 'js', contents: `
         const deny = { ok:false, status:401, code:'AUTH_REQUIRED', error:'login' };
         export const authorizeDownloadTicketIssue = async () => deny;
+        export const downloadIdentityKey = (identity) => {
+          if (!identity) return '';
+          const name = encodeURIComponent(String(identity.name || '').slice(0, 160));
+          return identity.type === 'tv'
+            ? 'tv:' + identity.tmdbId + ':' + identity.season + ':' + identity.episode + ':' + name
+            : 'movie:' + identity.tmdbId + ':' + name;
+        };
         export const issueDownloadTicket = () => ({ ticket:'test', expiresAt: Date.now()+1000 });
         export const authorizeDownloadRequest = async (req) =>
           req.query.ticket === 'test-ticket'

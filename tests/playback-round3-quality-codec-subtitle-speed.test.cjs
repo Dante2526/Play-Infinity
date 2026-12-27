@@ -184,7 +184,7 @@ test('DASH: ClearKey validada e erro DRM/codec com mensagem verdadeira', () => {
   assert.match(engine, /\^\[0-9a-f\]\{32\}\$/);
   assert.match(engine, /proteção DRM \(ClearKey\)/);
   assert.match(engine, /codec de vídeo\/áudio que este aparelho não reproduz/);
-  assert.match(engine, /defaultBandwidthEstimate: initialAbrEstimateBps/);
+  assert.match(engine, /defaultBandwidthEstimate: Math\.min\(initialAbrEstimateBps\(downlinkMbps\), 5_000_000\)/);
 });
 
 test('fallback MSE->nativo preserva velocidade nos dois wrappers', () => {

@@ -9,9 +9,9 @@
 // fechada em creditsMarker.ts) e como o cache positivo/negativo/parcial
 // trata estas fontes. O retorno já vem no formato do consenso:
 // {source, segments: RawEpisodeSegments, failed} — `failed=true` é
-// timeout/rede/HTTP ruim falando com o NOSSO servidor (transitório,
-// não prova ausência); resposta 200 com segments vazio é ausência
-// definitiva daquela fonte (sem match/sem chave no servidor).
+// timeout/rede/HTTP ruim falando com o NOSSO servidor OU o servidor
+// marcando transient=true (upstream fora/429/sem chave: transitório,
+// não prova ausência); 200 vazio sem transient é ausência definitiva.
 
 import type { RawEpisodeSegments, SegmentKind } from "./creditsMarker";
 
@@ -97,7 +97,7 @@ export async function fetchExtraSkipSources(
       if (!res.ok) return { source, segments: { ...EMPTY }, failed: true };
       const data = await res.json().catch(() => undefined);
       if (data === undefined) return { source, segments: { ...EMPTY }, failed: true };
-      return { source, segments: parseExtraSkipSegments(data), failed: false };
+      return { source, segments: parseExtraSkipSegments(data), failed: data?.transient === true };
     } catch {
       return { source, segments: { ...EMPTY }, failed: true };
     } finally {

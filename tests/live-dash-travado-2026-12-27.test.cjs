@@ -20,7 +20,7 @@ const engine = fs.readFileSync(path.join(root, 'src/services/liveDashEngine.ts')
 async function loadEngine() {
   const output = await esbuild.build({
     stdin: {
-      contents: "export { buildLiveDashShakaConfig, dashGapJumpTarget } from './src/services/liveDashEngine.ts';",
+      contents: "export { buildLiveDashShakaConfig, dashGapJumpTarget, dashRebufferRecoveryDue } from './src/services/liveDashEngine.ts';",
       resolveDir: root,
       loader: 'ts',
     },
@@ -39,21 +39,31 @@ test('config DASH: buffer, gap, retry e piso de presentationDelay', async () => 
   const cfg = buildLiveDashShakaConfig(null);
   // Buffer à frente dobra sem custo de startup (rebufferingGoal manda).
   assert.equal(cfg.streaming.bufferingGoal, 30);
-  assert.equal(cfg.streaming.rebufferingGoal, 2);
+  assert.equal(cfg.streaming.bufferBehind, 10);
+  assert.equal(cfg.streaming.rebufferingGoal, 4);
   // Gap nunca mais segura o playhead (defaults do Shaka não pulavam).
   assert.equal(cfg.streaming.jumpLargeGaps, true);
   assert.ok(cfg.streaming.smallGapLimit >= 1);
   assert.ok(cfg.streaming.gapDetectionThreshold >= 0.5);
   // Segmento/MPD na borda ao vivo: retry cobre jitter de publicação.
-  assert.ok(cfg.streaming.retryParameters.maxAttempts >= 4);
-  assert.ok(cfg.manifest.retryParameters.maxAttempts >= 4);
-  // MPD sem suggestedPresentationDelay não cola na borda ao vivo.
-  assert.equal(cfg.manifest.dash.defaultPresentationDelay, 20);
+  assert.ok(cfg.streaming.retryParameters.maxAttempts >= 6);
+  assert.ok(cfg.manifest.retryParameters.maxAttempts >= 6);
+  // v1.5.162 aninhou em manifest.dash (chave desconhecida, ignorada
+  // pelo Shaka — provado no bundle de produção) e o DASH seguiu
+  // travado colado na borda. A chave real é manifest.* e o SPD do
+  // MPD é ignorado p/ forçar o atraso atrás da borda.
+  assert.equal(cfg.manifest.defaultPresentationDelay, 24);
+  assert.equal(cfg.manifest.dash.defaultPresentationDelay, undefined);
+  assert.equal(cfg.manifest.dash.ignoreSuggestedPresentationDelay, true);
   // ABR reage mais rápido e estimativa inicial segue o downlink.
   assert.equal(cfg.abr.enabled, true);
   assert.equal(cfg.abr.switchInterval, 4);
   assert.equal(cfg.abr.defaultBandwidthEstimate, 2_500_000);
-  assert.equal(buildLiveDashShakaConfig(20).abr.defaultBandwidthEstimate, 8_000_000);
+  // Teto de 5 Mbps: downlink declarado não escolhe a maior
+  // rendition de cara; alvos conservadores sobem só com folga.
+  assert.equal(buildLiveDashShakaConfig(20).abr.defaultBandwidthEstimate, 5_000_000);
+  assert.equal(cfg.abr.bandwidthUpgradeTarget, 0.7);
+  assert.equal(cfg.abr.bandwidthDowngradeTarget, 0.8);
   // Sem teto oculto de qualidade (menu DASH não existe p/ desfazer).
   assert.equal(cfg.abr.restrictions, undefined);
 });
@@ -107,4 +117,21 @@ test('fiação: motor usa a config nova e o watchdog pula o gap', () => {
   // Config antiga que travava não volta.
   assert.doesNotMatch(engine, /bufferingGoal: 15/);
   assert.doesNotMatch(engine, /maxAttempts: 2/);
+});
+
+test('rebuffer picado: freeze curto repetido dispara recuperação, isolado não', async () => {
+  const { dashRebufferRecoveryDue } = await loadEngine();
+  const t0 = 1_000_000;
+  // Toca 6s / trava 6s repetido: amostras a cada ~12s de relógio.
+  const picado = [0, 12, 24, 36, 48, 60].map((s) => t0 + s * 1000);
+  assert.equal(dashRebufferRecoveryDue(picado, t0 + 60_000), true);
+  // Freeze isolado de rede (2 amostras) não queima o servidor.
+  assert.equal(dashRebufferRecoveryDue([t0, t0 + 3000], t0 + 3000), false);
+  // Amostras velhas fora da janela de 90s não contam.
+  const velhas = [0, 12, 24, 36, 48].map((s) => t0 + s * 1000);
+  assert.equal(dashRebufferRecoveryDue(velhas, t0 + 200_000), false);
+  // Fiação: watchdog amostra o freeze e waiting frequente também age.
+  assert.match(engine, /dashRebufferRecoveryDue\(dashFrozenSampleAt, frozenNow\)/);
+  assert.match(engine, /dashWaitingAt\.length >= DASH_REBUFFER_WAITING_EVENTS/);
+  assert.match(engine, /handleFreezeRecovery\('rebuffer repetido dash'\)/);
 });

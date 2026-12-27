@@ -53,32 +53,56 @@ export function shouldHoldLiveWatchdog(input: {
  * (jumpLargeGaps=false, smallGapLimit=0.5): buraco de timestamp na
  * virada de período/inserção da CDN Prime parava o playhead com
  * buffer cheio à frente até o watchdog recarregar (15s de freeze).
- * Aqui: buffer de 30s (sem custo de startup — quem manda no início
- * é o rebufferingGoal), gap pulado sempre, retry de segmento/MPD
- * que cobre o jitter de publicação da borda ao vivo e piso de
- * presentationDelay quando o MPD não declara
- * suggestedPresentationDelay (sem ele o default é 1.5×minBufferTime,
- * colado demais na borda = rebuffer frequente). SPD declarado no
- * MPD continua mandando.
+ *
+ * v1.5.162 tentou corrigir e o DASH seguiu travando no aparelho
+ * (relato 2026-12-27 16:12). Causas provadas no bundle de produção:
+ * 1) `defaultPresentationDelay` foi aninhado em `manifest.dash` —
+ *    a chave real do Shaka é `manifest.defaultPresentationDelay`;
+ *    a aninhada é desconhecida e ignorada, então o playhead seguiu
+ *    colado na borda ao vivo (SPD do MPD mandando, curto) e qualquer
+ *    jitter de publicação da CDN secava o buffer. Agora a chave vai
+ *    no lugar certo E `ignoreSuggestedPresentationDelay` força o
+ *    atraso de ~24s atrás da borda, com ou sem SPD declarado.
+ * 2) ABR otimista demais: estimativa inicial de até 8 Mbps (downlink
+ *    do WebView Android costuma declarar 10) escolhia a maior
+ *    rendition de cara e os alvos padrão (upgrade 0.85/downgrade
+ *    0.95) seguravam nela até secar. Estimativa inicial com teto de
+ *    5 Mbps e alvos conservadores (0.7/0.8): sobe só com folga
+ *    provada, desce antes de travar.
+ * 3) bufferBehind padrão de 30s + bufferingGoal 30 = 60s de mídia
+ *    HD no MSE do WebView (quota de SourceBuffer): 10s atrás, igual
+ *    ao backBufferLength do HLS.
+ * Retry de segmento/MPD sobe p/ 6 tentativas (HLS usa 20 no
+ * fragmento) e rebufferingGoal 4 retoma com colchão maior.
  */
 export function buildLiveDashShakaConfig(downlinkMbps?: number | null): any {
   return {
     streaming: {
       bufferingGoal: 30,
-      rebufferingGoal: 2,
+      bufferBehind: 10,
+      rebufferingGoal: 4,
       jumpLargeGaps: true,
       smallGapLimit: 1,
       gapDetectionThreshold: 0.5,
-      retryParameters: { maxAttempts: 4, baseDelay: 500, backoffFactor: 2 },
+      stallEnabled: true,
+      stallThreshold: 1,
+      stallSkip: 0.5,
+      retryParameters: { maxAttempts: 6, baseDelay: 800, backoffFactor: 1.6 },
     },
     manifest: {
-      retryParameters: { maxAttempts: 4, baseDelay: 1000, backoffFactor: 2 },
-      dash: { defaultPresentationDelay: 20 },
+      retryParameters: { maxAttempts: 6, baseDelay: 1000, backoffFactor: 1.6 },
+      // Chave REAL do Shaka (manifest.*, não manifest.dash.*).
+      defaultPresentationDelay: 24,
+      dash: { ignoreSuggestedPresentationDelay: true },
     },
     abr: {
       enabled: true,
-      // Default do Shaka (~1 Mbps) prendia o início em baixa.
-      defaultBandwidthEstimate: initialAbrEstimateBps(downlinkMbps),
+      // Teto de 5 Mbps na estimativa inicial: downlink declarado do
+      // WebView não prova que a CDN entrega a maior rendition sem
+      // travar; o ABR sobe com banda medida de verdade.
+      defaultBandwidthEstimate: Math.min(initialAbrEstimateBps(downlinkMbps), 5_000_000),
+      bandwidthUpgradeTarget: 0.7,
+      bandwidthDowngradeTarget: 0.8,
       // Sem teto da preferência salva de qualidade: ela é do menu
       // HLS e o DASH não tem menu p/ desfazer — aplicar aqui
       // prendia o canal DASH em baixa sem saída na UI. ABR livre;
@@ -88,6 +112,32 @@ export function buildLiveDashShakaConfig(downlinkMbps?: number | null): any {
       switchInterval: 4,
     },
   };
+}
+
+/** Janela/amostras do rebuffer repetido do DASH (ver abaixo). */
+export const DASH_REBUFFER_WINDOW_MS = 90_000;
+export const DASH_REBUFFER_FROZEN_SAMPLES = 6;
+export const DASH_REBUFFER_WAITING_EVENTS = 5;
+
+/**
+ * Travamento picado também é servidor ruim: a política antiga só
+ * agia em freeze CONTÍNUO de 15s (5 ticks). O sintoma real do DASH
+ * ("só vive travado") é toca-pouco/trava-pouco — cada freeze curto
+ * zerava o contador e o usuário ficava preso no servidor DASH ruim
+ * para sempre, mesmo havendo HLS alternativo no mesmo canal.
+ * Amostras de playhead parado (tick de 3s) acumuladas na janela:
+ * 6 amostras em 90s ≈ 18s parado em 90s = recuperação (1 reload,
+ * depois troca, mesma política do freeze contínuo). Freeze isolado
+ * de rede não acumula o bastante e não queima o servidor.
+ */
+export function dashRebufferRecoveryDue(
+  frozenSampleAtMs: readonly number[],
+  nowMs: number,
+): boolean {
+  const recent = frozenSampleAtMs.filter(
+    (at) => Number.isFinite(at) && nowMs - at <= DASH_REBUFFER_WINDOW_MS,
+  );
+  return recent.length >= DASH_REBUFFER_FROZEN_SAMPLES;
 }
 
 /**
@@ -302,8 +352,28 @@ export function startLiveDashEngine(options: LiveDashEngineOptions): () => void 
   };
   let dashRetryStarted = false;
 
-  const handleDashWaiting = () => { if (isActive) setIsBuffering(true); };
-  const handleDashPlaying = () => { if (!isActive) return; setIsBuffering(false); setIsLoading(false); setStreamHealth('online'); noteStableLivePlayback(true); };
+  // Rebuffer repetido (toca-pouco/trava-pouco): waiting frequente
+  // depois de já ter tocado conta p/ a mesma recuperação do freeze
+  // contínuo — sem isso o DASH ruim nunca era abandonado.
+  let dashHasPlayed = false;
+  let dashWaitingAt: number[] = [];
+  let dashRebufferActedAt = 0;
+  const noteDashRebufferRecovery = () => {
+    const now = Date.now();
+    if (now - dashRebufferActedAt < 20_000) return;
+    dashRebufferActedAt = now;
+    handleFreezeRecovery('rebuffer repetido dash');
+  };
+  const handleDashWaiting = () => {
+    if (!isActive) return;
+    setIsBuffering(true);
+    if (!dashHasPlayed || userPausedRef?.current) return;
+    const now = Date.now();
+    dashWaitingAt = dashWaitingAt.filter((at) => now - at <= DASH_REBUFFER_WINDOW_MS);
+    dashWaitingAt.push(now);
+    if (dashWaitingAt.length >= DASH_REBUFFER_WAITING_EVENTS) noteDashRebufferRecovery();
+  };
+  const handleDashPlaying = () => { if (!isActive) return; dashHasPlayed = true; setIsBuffering(false); setIsLoading(false); setStreamHealth('online'); noteStableLivePlayback(true); };
   const handleDashTimeUpdate = () => { if (!isActive) return; setIsLoading(false); setIsBuffering(false); noteStableLivePlayback(true); };
   const handleDashCanPlay = () => { if (!isActive) return; setIsLoading(false); setStreamHealth('online'); };
 
@@ -503,6 +573,7 @@ export function startLiveDashEngine(options: LiveDashEngineOptions): () => void 
   const dashStartedAt = Date.now();
   let dashLastTime = -1;
   let dashFrozenTicks = 0;
+  let dashFrozenSampleAt: number[] = [];
   let dashStableTicks = 0;
   let dashInitialActed = false;
   const dashWatchdog = setInterval(() => {
@@ -545,6 +616,16 @@ export function startLiveDashEngine(options: LiveDashEngineOptions): () => void 
     if (v.currentTime > 0 && Math.abs(v.currentTime - dashLastTime) < 0.05) {
       dashFrozenTicks += 1;
       dashStableTicks = 0;
+      // Amostra p/ o travamento picado: freeze curto repetido soma
+      // na janela mesmo tocando entre um e outro.
+      const frozenNow = Date.now();
+      dashFrozenSampleAt = dashFrozenSampleAt.filter(
+        (at) => frozenNow - at <= DASH_REBUFFER_WINDOW_MS,
+      );
+      dashFrozenSampleAt.push(frozenNow);
+      if (dashFrozenTicks < 5 && dashRebufferRecoveryDue(dashFrozenSampleAt, frozenNow)) {
+        noteDashRebufferRecovery();
+      }
       // ~6s congelado com mídia bufferizada logo à frente = gap de
       // timestamp que o jumpLargeGaps não pegou: pula o buraco na
       // hora (1x por episódio de freeze) em vez de esperar os 15s
@@ -571,7 +652,12 @@ export function startLiveDashEngine(options: LiveDashEngineOptions): () => void 
       // igual ao HLS): um tick avançando entre freezes não eterniza
       // reload no mesmo servidor DASH.
       dashStableTicks += 1;
-      if (v.currentTime > 0 && dashStableTicks >= 20) { freezeReloadsRef.current = 0; dashStableTicks = 0; }
+      if (v.currentTime > 0 && dashStableTicks >= 20) {
+        freezeReloadsRef.current = 0;
+        dashStableTicks = 0;
+        dashFrozenSampleAt = [];
+        dashWaitingAt = [];
+      }
     }
   }, 3000);
   const dispose = () => {

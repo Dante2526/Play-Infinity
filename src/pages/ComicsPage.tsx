@@ -65,6 +65,7 @@ import {
   detectBalloonsInImage,
   moveBalloon,
   parseStoredBalloons,
+  manualBalloonAt,
   type HqBalloon,
 } from "../services/hqBalloonMode";
 import { HqBalloonFocus, HqBalloonReorder } from "../components/HqBalloonMode";
@@ -951,6 +952,7 @@ function Reader({
   }, [balloonIndex, balloonScanning, balloons.length, currentPage, goBalloonPage, pageCount, showControls]);
 
   const prevBalloon = useCallback(() => {
+    if (balloonScanning) return; // idem nextBalloon: não pula página no scan
     showControls();
     if (balloonIndex > 0) {
       setBalloonIndex(balloonIndex - 1);
@@ -959,7 +961,7 @@ function Reader({
       setBalloonFocus(true);
       goBalloonPage(currentPage - 1, "last");
     }
-  }, [balloonIndex, currentPage, goBalloonPage, showControls]);
+  }, [balloonIndex, balloonScanning, currentPage, goBalloonPage, showControls]);
 
   const handleBalloonTap = useCallback((clientX: number, clientY: number) => {
     // Zonas da tela (pedido do Near): direita avança/começa,
@@ -1013,11 +1015,24 @@ function Reader({
         setCurrentPage(page);
         return;
       }
+      if (balloonReorder) {
+        // Nesse modo, tocar na página adiciona balão manual ali —
+        // é a saída quando todos foram apagados (o painel promete
+        // isso; antes ninguém chamava manualBalloonAt). Fora do
+        // reorganizar, toque fora de balão continua sem criar nada.
+        const manual = manualBalloonAt(fx, fy, `manual-${Date.now()}`);
+        const next = [...balloons, manual];
+        persistBalloons(currentPageRef.current, next);
+        setBalloons(next);
+        setBalloonIndex(next.length - 1);
+        showControls();
+        return;
+      }
       startSequence(balloonIndexAt(balloons, fx, fy));
       return;
     }
     startSequence(-1);
-  }, [balloonIndex, balloonScanning, balloons, nextBalloon, prevBalloon, showControls]);
+  }, [balloonIndex, balloonReorder, balloonScanning, balloons, nextBalloon, persistBalloons, prevBalloon, showControls]);
   const balloonTapRef = useRef(handleBalloonTap);
   balloonTapRef.current = handleBalloonTap;
 
@@ -1223,7 +1238,7 @@ function Reader({
             key={balloon.id}
             type="button"
             aria-label={`Ampliar balão ${balloonPos + 1}`}
-            onClick={() => { setBalloonIndex(balloonPos); setBalloonFocus(true); showControls(); }}
+            onClick={() => { setBalloonIndex(balloonPos); if (!balloonReorder) setBalloonFocus(true); showControls(); }}
             className={`absolute z-10 flex h-7 w-7 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full text-xs font-black text-white shadow-lg ring-2 focus-visible:outline-none focus-visible:ring-orange-300 cursor-pointer ${balloonPos === balloonIndex && balloonFocus ? "bg-orange-600 ring-white" : "bg-red-600/92 ring-white/80"}`}
             style={{ left: `${(balloon.x + balloon.w / 2) * 100}%`, top: `${(balloon.y + balloon.h / 2) * 100}%` }}
           >

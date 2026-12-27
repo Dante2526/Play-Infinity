@@ -266,7 +266,8 @@ export const HQ_PLAN_STALE_MS = 24 * 60 * 60 * 1000;
 export const HQ_PLAN_ERROR_BACKOFF_MS = 5 * 60 * 1000;
 
 interface HqPlanCacheEntry {
-  data: Record<string, unknown>;
+  /** null = só registro de erro (cold start): segura o backoff. */
+  data: Record<string, unknown> | null;
   collection: "usuarios" | "users";
   at: number;
   errorAt: number;
@@ -297,6 +298,7 @@ function allowedFromCachedPlan(
   entry: HqPlanCacheEntry,
   decideOpts: Parameters<typeof decideHqAccess>[1],
 ): HqAuthResult | null {
+  if (!entry.data) return null;
   const d = decideHqAccess(entry.data, decideOpts);
   return d.allowed ? toResult(uid, d) : null;
 }
@@ -427,9 +429,17 @@ export async function authorizeHqRead(
     // valendo pelo último doc bom (≤24h, vencimento rederivado);
     // sem prova anterior, ou só com janela por ativar, 503 honesto —
     // ativar sem gravar repetiria a janela a cada pedido.
-    if (cached) {
+    if (!cached) {
+      // Cold start: sem entrada prévia o backoff nunca armava e cada
+      // tentativa batia no Firestore com quota estourada.
+      if (hqPlanCache.size >= 5000) {
+        const oldest = hqPlanCache.keys().next().value;
+        if (oldest) hqPlanCache.delete(oldest);
+      }
+      hqPlanCache.set(user.uid, { data: null, collection: "usuarios", at: 0, errorAt: now });
+    } else {
       cached.errorAt = now;
-      if (now - cached.at <= HQ_PLAN_STALE_MS) {
+      if (cached.at && now - cached.at <= HQ_PLAN_STALE_MS) {
         const stale = allowedFromCachedPlan(user.uid, cached, decideOpts);
         if (stale) return stale;
       }

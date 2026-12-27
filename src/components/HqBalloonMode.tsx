@@ -1,6 +1,6 @@
 import React from "react";
 import { ChevronLeft, ChevronRight, X } from "lucide-react";
-import { balloonMaskFromPixels, balloonTapZone, sharpenBalloonPixels, type HqBalloon } from "../services/hqBalloonMode";
+import { balloonMaskFromPixels, balloonTapZone, enhanceBalloonPixels, paintBalloonOutline, sharpenBalloonPixels, type HqBalloon } from "../services/hqBalloonMode";
 
 interface BalloonShapeImage {
   dataUrl: string;
@@ -59,50 +59,61 @@ function extractBalloonShape(src: string, balloon: HqBalloon): Promise<BalloonSh
     if (!context) return null;
     context.drawImage(image, sourceX, sourceY, sourceW, sourceH, 0, 0, width, height);
     const pixels = context.getImageData(0, 0, width, height);
-    const mask = balloonMaskFromPixels(pixels.data, width, height);
+    // Lóbulo de cluster: clip da página vira clip do recorte.
+    const clip = balloon.clip
+      ? {
+          x0: ((balloon.clip.x0 - cropX) / (cropRight - cropX)) * width,
+          y0: ((balloon.clip.y0 - cropY) / (cropBottom - cropY)) * height,
+          x1: ((balloon.clip.x1 - cropX) / (cropRight - cropX)) * width,
+          y1: ((balloon.clip.y1 - cropY) / (cropBottom - cropY)) * height,
+        }
+      : null;
+    const mask = balloonMaskFromPixels(pixels.data, width, height, clip);
     if (!mask) return null;
-    // Qualidade do ampliado: o balão da fonte tem poucos pixels pro
-    // tamanho do zoom. Amplia com suavização de alta qualidade até
-    // ~1600px de largura (teto 3x) e aplica nitidez — texto legível
-    // em vez de borrão (reclamação do Near).
-    const upscale = Math.min(3, Math.max(1, 1600 / mask.width));
-    const output = document.createElement("canvas");
-    output.width = Math.round(mask.width * upscale);
-    output.height = Math.round(mask.height * upscale);
-    const outputContext = output.getContext("2d");
-    if (!outputContext) return null;
-    outputContext.imageSmoothingEnabled = true;
-    outputContext.imageSmoothingQuality = "high";
-    outputContext.drawImage(canvas, mask.x, mask.y, mask.width, mask.height, 0, 0, output.width, output.height);
-    const shaped = outputContext.getImageData(0, 0, output.width, output.height);
-    // Alfa da máscara reamostrado no tamanho final (borda suave).
-    const alphaCanvas = document.createElement("canvas");
-    alphaCanvas.width = mask.width;
-    alphaCanvas.height = mask.height;
-    const alphaContext = alphaCanvas.getContext("2d");
-    if (!alphaContext) return null;
-    const alphaImage = alphaContext.createImageData(mask.width, mask.height);
+    // Forma na resolução nativa com alfa aplicado e texto realçado
+    // ANTES de ampliar: nitidez depois do upscale só reforça borrão.
+    const native = document.createElement("canvas");
+    native.width = mask.width;
+    native.height = mask.height;
+    const nativeContext = native.getContext("2d", { willReadFrequently: true });
+    if (!nativeContext) return null;
+    nativeContext.drawImage(canvas, mask.x, mask.y, mask.width, mask.height, 0, 0, mask.width, mask.height);
+    const nativePixels = nativeContext.getImageData(0, 0, mask.width, mask.height);
     for (let i = 0; i < mask.alpha.length; i += 1) {
-      alphaImage.data[i * 4] = 255;
-      alphaImage.data[i * 4 + 1] = 255;
-      alphaImage.data[i * 4 + 2] = 255;
-      alphaImage.data[i * 4 + 3] = mask.alpha[i];
+      nativePixels.data[i * 4 + 3] = Math.round((nativePixels.data[i * 4 + 3] * mask.alpha[i]) / 255);
     }
-    alphaContext.putImageData(alphaImage, 0, 0);
-    const alphaScaled = document.createElement("canvas");
-    alphaScaled.width = output.width;
-    alphaScaled.height = output.height;
-    const alphaScaledContext = alphaScaled.getContext("2d");
-    if (!alphaScaledContext) return null;
-    alphaScaledContext.imageSmoothingEnabled = true;
-    alphaScaledContext.imageSmoothingQuality = "high";
-    alphaScaledContext.drawImage(alphaCanvas, 0, 0, output.width, output.height);
-    const alphaPixels = alphaScaledContext.getImageData(0, 0, output.width, output.height);
-    for (let i = 0; i < output.width * output.height; i += 1) {
-      shaped.data[i * 4 + 3] = Math.round((shaped.data[i * 4 + 3] * alphaPixels.data[i * 4 + 3]) / 255);
+    nativePixels.data.set(enhanceBalloonPixels(nativePixels.data, mask.width, mask.height));
+    nativeContext.putImageData(nativePixels, 0, 0);
+    // Amplia em passos de até 2x com suavização de alta qualidade
+    // até ~2000px (teto 5x): um salto só borra o texto.
+    const upscale = Math.min(5, Math.max(1, 2000 / mask.width));
+    let current: HTMLCanvasElement = native;
+    let remaining = upscale;
+    while (remaining > 1.01) {
+      const stepScale = Math.min(2, remaining);
+      const next = document.createElement("canvas");
+      next.width = Math.round(current.width * stepScale);
+      next.height = Math.round(current.height * stepScale);
+      const nextContext = next.getContext("2d");
+      if (!nextContext) return null;
+      nextContext.imageSmoothingEnabled = true;
+      nextContext.imageSmoothingQuality = "high";
+      nextContext.drawImage(current, 0, 0, next.width, next.height);
+      current = next;
+      remaining /= stepScale;
     }
-    const sharpened = sharpenBalloonPixels(shaped.data, output.width, output.height);
-    shaped.data.set(sharpened);
+    // Respiro em volta pro contorno preto não cortar na borda.
+    const outlinePad = Math.min(10, Math.max(4, Math.round(Math.min(current.width, current.height) * 0.012)));
+    const output = document.createElement("canvas");
+    output.width = current.width + outlinePad * 2;
+    output.height = current.height + outlinePad * 2;
+    const outputContext = output.getContext("2d", { willReadFrequently: true });
+    if (!outputContext) return null;
+    outputContext.drawImage(current, outlinePad, outlinePad);
+    const shaped = outputContext.getImageData(0, 0, output.width, output.height);
+    shaped.data.set(sharpenBalloonPixels(shaped.data, output.width, output.height, 0.35));
+    // Contorno preto seguindo o layout do balão (pedido do Near).
+    shaped.data.set(paintBalloonOutline(shaped.data, output.width, output.height));
     outputContext.putImageData(shaped, 0, 0);
     return { dataUrl: output.toDataURL("image/png"), width: output.width, height: output.height };
   })().catch(() => null);

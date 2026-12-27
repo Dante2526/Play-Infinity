@@ -99,7 +99,7 @@ test('índice Fribb: tv/season/offset entram; filme e sem mal_id ficam fora', ()
 
 test('AniSkip com match MAL: normaliza op/recap/mixed-ed p/ ms e cacheia', async () => {
   const { sources, calls } = makeSources(aniskipOk);
-  const segments = await sources.fetchAniSkipSegments(
+  const { segments } = await sources.fetchAniSkipSegments(
     { tmdbId: 30991, season: 1, episode: 3, durationSec: 1440 },
   );
   assert.deepEqual(segments, [
@@ -113,7 +113,7 @@ test('AniSkip com match MAL: normaliza op/recap/mixed-ed p/ ms e cacheia', async
   assert.ok(decodeURIComponent(aniskipCall.url).includes('types[]=recap'));
 
   const beforeCalls = calls.length;
-  const again = await sources.fetchAniSkipSegments(
+  const { segments: again } = await sources.fetchAniSkipSegments(
     { tmdbId: 30991, season: 1, episode: 3, durationSec: 1440 },
   );
   assert.deepEqual(again, segments);
@@ -129,24 +129,24 @@ test('AniSkip temporada 2 usa MAL próprio + episode_offset', async () => {
 
 test('AniSkip sem match (tmdb desconhecido ou temporada não mapeada) = vazio, sem chamar AniSkip', async () => {
   const { sources, calls } = makeSources(aniskipOk);
-  assert.deepEqual(await sources.fetchAniSkipSegments({ tmdbId: 424242, season: 1, episode: 1 }), []);
-  assert.deepEqual(await sources.fetchAniSkipSegments({ tmdbId: 30991, season: 3, episode: 1 }), []);
+  assert.deepEqual(await sources.fetchAniSkipSegments({ tmdbId: 424242, season: 1, episode: 1 }), { segments: [], transient: false });
+  assert.deepEqual(await sources.fetchAniSkipSegments({ tmdbId: 30991, season: 3, episode: 1 }), { segments: [], transient: false });
   assert.equal(calls.filter((c) => c.url.includes('api.aniskip.com')).length, 0);
 });
 
 test('AniSkip sem rede (dataset fora) = vazio e cooldown não martela', async () => {
   const { sources, calls } = makeSources(() => { throw new Error('rede fora'); });
-  assert.deepEqual(await sources.fetchAniSkipSegments({ tmdbId: 30991, season: 1, episode: 1 }), []);
+  assert.deepEqual(await sources.fetchAniSkipSegments({ tmdbId: 30991, season: 1, episode: 1 }), { segments: [], transient: true }, 'dataset fora = transitório, não ausência');
   const datasetCalls = calls.filter((c) => c.url.includes('anime-list-full')).length;
   assert.equal(datasetCalls, 1);
-  assert.deepEqual(await sources.fetchAniSkipSegments({ tmdbId: 30991, season: 1, episode: 2 }), []);
+  assert.deepEqual(await sources.fetchAniSkipSegments({ tmdbId: 30991, season: 1, episode: 2 }), { segments: [], transient: true });
   assert.equal(calls.filter((c) => c.url.includes('anime-list-full')).length, 1, 'cooldown segura o retry');
 });
 
 test('AniSkip 404 (ninguém marcou) = vazio', async () => {
   const { sources } = makeSources((url) =>
     url.includes('anime-list-full') ? jsonRes(DATASET) : jsonRes({ found: false }, 404));
-  assert.deepEqual(await sources.fetchAniSkipSegments({ tmdbId: 30991, season: 1, episode: 9 }), []);
+  assert.deepEqual(await sources.fetchAniSkipSegments({ tmdbId: 30991, season: 1, episode: 9 }), { segments: [], transient: false }, '404 = ausência definitiva');
 });
 
 test('parse AniSkip: found=false, tipo desconhecido e intervalo torto caem', () => {
@@ -169,7 +169,7 @@ test('parse AniSkip: found=false, tipo desconhecido e intervalo torto caem', () 
 
 test('PublicMetaDB sem chave = vazio sem nenhum fetch', async () => {
   const { sources, calls } = makeSources(() => { throw new Error('não devia chamar'); }, {});
-  assert.deepEqual(await sources.fetchPublicMetaDbSegments({ tmdbId: 1399, season: 1, episode: 1 }), []);
+  assert.deepEqual(await sources.fetchPublicMetaDbSegments({ tmdbId: 1399, season: 1, episode: 1 }), { segments: [], transient: true }, 'sem chave = transitório');
   assert.equal(calls.length, 0);
 });
 
@@ -184,7 +184,7 @@ test('PublicMetaDB com chave: Bearer, params tv e mediana dos registros', async 
     }),
     { PUBLICMETADB_API_KEY: 'pm-teste' },
   );
-  const segments = await sources.fetchPublicMetaDbSegments({ tmdbId: 1399, season: 1, episode: 1 });
+  const { segments } = await sources.fetchPublicMetaDbSegments({ tmdbId: 1399, season: 1, episode: 1 });
   assert.equal(calls.length, 1);
   assert.ok(calls[0].url.startsWith('https://publicmetadb.com/api/external/skips?'), calls[0].url);
   assert.ok(calls[0].url.includes('tmdb_id=1399'));
@@ -202,7 +202,7 @@ test('PublicMetaDB com chave: Bearer, params tv e mediana dos registros', async 
 
 test('PublicMetaDB 401 (chave inválida) = vazio, sem erro', async () => {
   const { sources } = makeSources(() => jsonRes({ error: 'unauthorized' }, 401), { PUBLICMETADB_API_KEY: 'pm-errada' });
-  assert.deepEqual(await sources.fetchPublicMetaDbSegments({ tmdbId: 1399, season: 1, episode: 1 }), []);
+  assert.deepEqual(await sources.fetchPublicMetaDbSegments({ tmdbId: 1399, season: 1, episode: 1 }), { segments: [], transient: true }, '401 = transitório');
 });
 
 test('parse PublicMetaDB aceita objeto único na raiz e array solto', () => {
@@ -277,4 +277,34 @@ test('rotas registradas no server.ts e paths do contrato', () => {
   const routes = read('server/routes/skipMarkerRoutes.ts');
   assert.ok(routes.includes('"/api/skip-markers/aniskip"'));
   assert.ok(routes.includes('"/api/skip-markers/publicmetadb"'));
+});
+
+
+test('índice Fribb: especial season=0 e filme não sequestram a T1 (auditoria 2026-12-27)', () => {
+  const index = server.buildAnimeListIndex([
+    { mal_id: 111, type: 'SPECIAL', themoviedb_id: { tv: 500 }, season: { tmdb: 0 } },
+    { mal_id: 222, type: 'TV', themoviedb_id: { tv: 500 }, season: { tmdb: 1 } },
+    { mal_id: 333, type: 'MOVIE', themoviedb_id: 600 },
+    { mal_id: 444, type: 'MOVIE', themoviedb_id: { tv: 700 } },
+    { mal_id: 555, type: 'OVA', themoviedb_id: { tv: 800 } },
+    { mal_id: 666, type: 'ONA', themoviedb_id: 900 },
+    { mal_id: 777, type: 'TV', themoviedb_id: { tv: 1000 }, season: { tmdb: 0 } },
+  ]);
+  assert.deepEqual(index.get('500:1'), { malId: 222, episodeOffset: 0 }, 'T1 é da série, não do especial');
+  assert.equal(index.has('600:1'), false, 'filme (número) fora do namespace TV');
+  assert.equal(index.has('700:1'), false, 'filme fora mesmo com tv no objeto');
+  assert.equal(index.has('800:1'), false, 'OVA sem temporada não vira T1');
+  assert.deepEqual(index.get('900:1'), { malId: 666, episodeOffset: 0 }, 'ONA episódico entra');
+  assert.equal(index.has('1000:1'), false, 'season=0 nunca vira T1');
+});
+
+test('cliente: transient do servidor vira failed (não grava negativo de 7d)', async () => {
+  const results = await client.fetchExtraSkipSources(
+    { tmdbId: 1, season: 1, episode: 1 },
+    { fetcher: async () => jsonRes({ segments: [], transient: true }) },
+  );
+  assert.ok(results.every((r) => r.failed === true));
+  const routes = read('server/routes/skipMarkerRoutes.ts');
+  assert.match(routes, /transient: true/, 'rota expõe transient');
+  assert.match(routes, /result\.transient \? "no-store"/, 'transitório sem cache HTTP');
 });

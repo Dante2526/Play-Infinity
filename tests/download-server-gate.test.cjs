@@ -38,6 +38,7 @@ const access = loadProduction(
     'DOWNLOAD_TICKET_TTL_MS',
     'decideDownloadAccess',
     'downloadTicketPayload',
+    'downloadIdentityKey',
     'issueDownloadTicket',
     'verifyDownloadTicket',
     'bearerTokenOf',
@@ -84,7 +85,7 @@ test('ticket: válido p/ o arquivo, inválido p/ outro, vencido e forjado', () =
   const { ticket, expiresAt } = access.issueDownloadTicket('uid-123', 'fileABC', now);
   assert.equal(expiresAt, now + access.DOWNLOAD_TICKET_TTL_MS);
   assert.deepEqual(access.verifyDownloadTicket(ticket, 'fileABC', now), {
-    uid: 'uid-123', fileId: 'fileABC', expiresAt,
+    uid: 'uid-123', fileId: 'fileABC', expiresAt, identityKey: '',
   });
   // Outro arquivo com o mesmo ticket: não.
   assert.equal(access.verifyDownloadTicket(ticket, 'outroFile', now), null);
@@ -303,4 +304,31 @@ test('quota do Firestore não trava admin verificado nem Plus já provado', asyn
   assert.equal((await coldAuth.authorizeDownloadTicketIssue(reqWith({ token: 'tok-plus' }))).status, 503);
   assert.equal((await coldAuth.authorizeDownloadTicketIssue(reqWith({ token: 'tok-plus' }))).status, 503);
   assert.equal(reads2, 1);
+});
+
+
+test('ticket assina identidade: trocar título/episódio/nome na query invalida', () => {
+  const now = Date.now();
+  const identity = { tmdbId: 42, type: 'tv', season: 1, episode: 2, name: 'Série X' };
+  const key = access.downloadIdentityKey(identity);
+  const { ticket } = access.issueDownloadTicket('uid-123', 'fileMorto', now, key);
+  assert.equal(access.verifyDownloadTicket(ticket, 'fileMorto', now, key)?.uid, 'uid-123');
+  // Outro episódio / outro título / outro nome / sem identidade: não.
+  assert.equal(access.verifyDownloadTicket(ticket, 'fileMorto', now,
+    access.downloadIdentityKey({ ...identity, episode: 3 })), null);
+  assert.equal(access.verifyDownloadTicket(ticket, 'fileMorto', now,
+    access.downloadIdentityKey({ ...identity, tmdbId: 99 })), null);
+  assert.equal(access.verifyDownloadTicket(ticket, 'fileMorto', now,
+    access.downloadIdentityKey({ ...identity, name: 'Outra' })), null);
+  assert.equal(access.verifyDownloadTicket(ticket, 'fileMorto', now, ''), null);
+  assert.equal(access.verifyDownloadTicket(ticket, 'fileMorto', now), null);
+  // Ticket sem identidade não ganha fallback adicionando query.
+  const plain = access.issueDownloadTicket('uid-123', 'fileABC', now).ticket;
+  assert.equal(access.verifyDownloadTicket(plain, 'fileABC', now, key), null);
+  // Fiação: emissão assina (exceto Saimo) e as duas rotas conferem.
+  const mix = read('server/routes/mixdrop.ts');
+  assert.match(mix, /target\.provider === "saimo" \? "" : downloadIdentityKey\(identity\)/);
+  assert.match(mix, /authorizeDownloadRequest\(\s*req, claimId, downloadIdentityKey\(downloadIdentity\)/);
+  const tape = read('server/routes/streamtapeRoutes.ts');
+  assert.match(tape, /authorizeDownloadRequest\(req, rawUrl, identityKey\)/);
 });

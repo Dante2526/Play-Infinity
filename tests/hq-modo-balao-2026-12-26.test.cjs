@@ -121,7 +121,8 @@ test('fiação: zonas sem botões no zoom, reorganizar nas configurações', () 
   assert.match(page, /goBalloonPage\(currentPage - 1, "last"\)/, 'esquerda volta pro último da anterior');
   assert.match(page, /moveBalloon\(balloons, from, to\)[\s\S]{0,200}persistBalloons/, 'reorganizar persiste');
   assert.match(page, /balloons\.filter\(\(_, pos\) => pos !== itemIndex\)/, 'apagar balão');
-  assert.doesNotMatch(page, /manualBalloonAt/, 'toque fora de balão não cria manual');
+  assert.match(page, /if \(balloonReorder\) \{[\s\S]{0,400}manualBalloonAt/, 'manual só no reorganizar (saída do vazio)');
+  assert.match(page, /const prevBalloon[\s\S]{0,120}if \(balloonScanning\) return/, 'prev também segura durante scan');
   assert.match(page, /const zone = balloonTapZone\(clientX, window\.innerWidth\)/, 'página usa as zonas');
   assert.match(page, /Lateral\/fora da página na direita: começa/, 'direita lateral começa');
   assert.match(page, /direita avança · esquerda volta · meio fecha/, 'barra ensina as zonas');
@@ -141,11 +142,11 @@ test('fiação: zonas sem botões no zoom, reorganizar nas configurações', () 
   assert.match(focus, /bg-black\/45/, 'só véu leve sobre a página, revista visível atrás');
   assert.match(focus, /max-h-\[56dvh\] w-\[90%\] max-w-2xl/, 'balão ampliado um pouco menor (90% / 56dvh)');
   assert.doesNotMatch(focus, /rounded-2xl|overflow-hidden/, 'ampliado sem caixa retangular');
-  assert.match(component, /balloonMaskFromPixels\(pixels\.data, width, height\)/, 'forma segmentada dos pixels');
-  assert.match(component, /alphaImage\.data\[i \* 4 \+ 3\] = mask\.alpha\[i\]/, 'alfa da máscara aplicado: fora do balão transparente');
+  assert.match(component, /balloonMaskFromPixels\(pixels\.data, width, height, clip\)/, 'forma segmentada dos pixels');
+  assert.match(component, /nativePixels\.data\[i \* 4 \+ 3\] = Math\.round\(\(nativePixels\.data\[i \* 4 \+ 3\] \* mask\.alpha\[i\]\) \/ 255\)/, 'alfa da máscara aplicado: fora do balão transparente');
   assert.match(component, /imageSmoothingQuality = "high"/, 'ampliação com suavização de alta qualidade');
   assert.match(component, /sharpenBalloonPixels\(shaped\.data/, 'nitidez no balão ampliado');
-  assert.match(component, /1600 \/ mask\.width/, 'amplia até ~1600px: fonte pequena não borra no zoom');
+  assert.match(component, /2000 \/ mask\.width/, 'amplia até ~2000px: fonte pequena não borra no zoom');
   assert.match(component, /drop-shadow-/, 'sombra segue a forma do balão');
   assert.match(component, /\[border-radius:50%\]/, 'fallback elipse, nunca retângulo da página');
   assert.match(component, /Ordem dos balões/, 'painel reorganizar');
@@ -308,4 +309,171 @@ test('nitidez: sharpen reforça o traço sem tocar no alfa', async () => {
   assert.ok(at(W / 2, 20) < 90, 'lado escuro da borda escurece');
   assert.equal(out[3], 0, 'alfa intocado');
   assert.equal(at(5, 20), data[(20 * W + 5) * 4] > 250 ? 255 : at(5, 20), 'área chapada não explode');
+});
+
+test('detecção: página do Near 2026-12-27 — 13 balões, amarelos e vermelhos inclusos', async () => {
+  const balloon = await loadBalloon();
+  // Réplica da página do print: cluster de 3 lóbulos brancos
+  // sobrepostos, caixa amarela pequena, caixa rosa pequena e
+  // balão branco comum. Antes: 9 (cluster virava 1, amarelo de
+  // cima e vermelho de baixo fora).
+  const W = 900;
+  const H = 1300;
+  const data = new Uint8ClampedArray(W * H * 4);
+  const set = (x, y, r, g, b) => {
+    if (x < 0 || y < 0 || x >= W || y >= H) return;
+    const i = (y * W + x) * 4;
+    data[i] = r; data[i + 1] = g; data[i + 2] = b; data[i + 3] = 255;
+  };
+  for (let y = 0; y < H; y += 1) for (let x = 0; x < W; x += 1) set(x, y, 55, 95, 160);
+  const ellipse = (cx, cy, rx, ry) => {
+    for (let y = cy - ry - 3; y <= cy + ry + 3; y += 1) {
+      for (let x = cx - rx - 3; x <= cx + rx + 3; x += 1) {
+        const outer = ((x - cx) / (rx + 3)) ** 2 + ((y - cy) / (ry + 3)) ** 2;
+        const inner = ((x - cx) / rx) ** 2 + ((y - cy) / ry) ** 2;
+        if (outer <= 1 && inner > 1) set(x, y, 10, 10, 10);
+        else if (inner <= 1) set(x, y, 252, 252, 250);
+      }
+    }
+    for (let y = cy - 8; y <= cy + 8; y += 8) {
+      for (let x = cx - rx / 2; x <= cx + rx / 2; x += 1) set(Math.round(x), y, 20, 20, 20);
+    }
+  };
+  // Cluster sobreposto: 3 lóbulos ligados sem pescoço.
+  ellipse(300, 210, 90, 52);
+  ellipse(360, 320, 100, 55);
+  ellipse(330, 430, 92, 50);
+  ellipse(680, 620, 85, 46); // balão comum
+  const captionBox = (x0, y0, x1, y1, fill, edge) => {
+    for (let y = y0; y <= y1; y += 1) {
+      for (let x = x0; x <= x1; x += 1) {
+        const isEdge = x < x0 + 3 || x > x1 - 3 || y < y0 + 3 || y > y1 - 3;
+        if (isEdge) set(x, y, edge[0], edge[1], edge[2]);
+        else set(x, y, fill[0], fill[1], fill[2]);
+      }
+    }
+    for (let y = y0 + 12; y <= y1 - 10; y += 10) {
+      for (let x = x0 + 14; x <= x1 - 14; x += 1) set(x, y, 25, 25, 25);
+    }
+  };
+  captionBox(620, 120, 730, 168, [245, 200, 40], [10, 10, 10]);   // amarela pequena
+  captionBox(120, 760, 390, 835, [245, 200, 40], [10, 10, 10]);   // amarela grande
+  captionBox(520, 900, 820, 962, [243, 205, 208], [185, 45, 50]); // rosa grande
+  captionBox(640, 1000, 790, 1042, [243, 205, 208], [185, 45, 50]); // rosa pequena
+  const found = balloon.detectBalloonsFromPixels(data, W, H, false);
+  const centers = found.map((b) => [(b.x + b.w / 2) * W, (b.y + b.h / 2) * H]);
+  for (const [ex, ey, label] of [
+    [300, 210, 'lóbulo 1'], [360, 320, 'lóbulo 2'], [330, 430, 'lóbulo 3'],
+    [680, 620, 'comum'], [675, 144, 'amarela pequena'], [255, 797, 'amarela grande'],
+    [670, 931, 'rosa grande'], [715, 1021, 'rosa pequena'],
+  ]) {
+    assert.ok(centers.some(([cx, cy]) => Math.abs(cx - ex) < 55 && Math.abs(cy - ey) < 55),
+      `${label} detectado (veio ${found.length}: ${JSON.stringify(centers.map((c) => c.map(Math.round)))})`);
+  }
+  assert.equal(found.length, 8, `sem duplicata nem fantasma: ${found.length}`);
+  const lobes = found.filter((b) => b.clip);
+  assert.ok(lobes.length >= 2, 'lóbulos ligados do cluster com clip pro zoom');
+  // Clip persiste no storage e chave é v3 (re-scan da página).
+  assert.match(balloon.BALLOON_STORAGE_PREFIX, /:v3:$/, 'storage v3 força re-scan');
+  const stored = balloon.parseStoredBalloons(JSON.stringify(lobes));
+  assert.ok(stored[0].clip && stored[0].clip.y1 > stored[0].clip.y0, 'clip sobrevive ao storage');
+});
+
+test('zoom: contorno preto na forma, realce de texto e máscara de caixa colorida', async () => {
+  const balloon = await loadBalloon();
+  // Caixa amarela no recorte: forma segmenta (não cai na elipse).
+  const W = 320;
+  const H = 200;
+  const data = new Uint8ClampedArray(W * H * 4);
+  const set = (x, y, r, g, b) => {
+    const i = (y * W + x) * 4;
+    data[i] = r; data[i + 1] = g; data[i + 2] = b; data[i + 3] = 255;
+  };
+  for (let y = 0; y < H; y += 1) for (let x = 0; x < W; x += 1) set(x, y, 50, 90, 150);
+  for (let y = 50; y <= 140; y += 1) {
+    for (let x = 60; x <= 260; x += 1) {
+      const edge = x < 64 || x > 256 || y < 54 || y > 136;
+      if (edge) set(x, y, 10, 10, 10);
+      else set(x, y, 245, 200, 40);
+    }
+  }
+  const mask = balloon.balloonMaskFromPixels(data, W, H);
+  assert.ok(mask, 'máscara da caixa amarela extraída');
+  const alphaAt = (x, y) => {
+    const mx = x - mask.x;
+    const my = y - mask.y;
+    if (mx < 0 || my < 0 || mx >= mask.width || my >= mask.height) return 0;
+    return mask.alpha[my * mask.width + mx];
+  };
+  assert.equal(alphaAt(160, 95), 255, 'centro da caixa visível');
+  assert.equal(alphaAt(8, 8), 0, 'fundo fora da forma');
+  // Clip corta a forma na faixa do lóbulo.
+  const clipped = balloon.balloonMaskFromPixels(data, W, H, { x0: 0, y0: 0, x1: W, y1: 95 });
+  assert.ok(clipped && clipped.y + clipped.height <= 96, 'clip limita a forma à faixa');
+
+  // Contorno preto: anel fora do alfa e borda interna pretos,
+  // interior intacto.
+  const OW = 120;
+  const OH = 90;
+  const shape = new Uint8ClampedArray(OW * OH * 4);
+  for (let y = 20; y < 70; y += 1) {
+    for (let x = 25; x < 95; x += 1) {
+      const i = (y * OW + x) * 4;
+      shape[i] = 250; shape[i + 1] = 250; shape[i + 2] = 250; shape[i + 3] = 255;
+    }
+  }
+  const outlined = balloon.paintBalloonOutline(shape, OW, OH, 3);
+  const px = (x, y) => {
+    const i = (y * OW + x) * 4;
+    return [outlined[i], outlined[i + 3]];
+  };
+  assert.deepEqual(px(23, 45), [0, 255], 'anel preto fora da forma');
+  assert.deepEqual(px(25, 45), [0, 255], 'borda interna preta');
+  assert.deepEqual(px(60, 45), [250, 255], 'interior intacto');
+  assert.deepEqual(px(10, 45), [0, 0], 'longe da forma continua transparente');
+
+  // Realce: texto escuro escurece, fundo clareia, alfa intocado.
+  const EW = 60;
+  const EH = 40;
+  const text = new Uint8ClampedArray(EW * EH * 4);
+  for (let y = 0; y < EH; y += 1) {
+    for (let x = 0; x < EW; x += 1) {
+      const i = (y * EW + x) * 4;
+      const value = x < EW / 2 ? 225 : 95;
+      text[i] = value; text[i + 1] = value; text[i + 2] = value; text[i + 3] = 255;
+    }
+  }
+  const enhanced = balloon.enhanceBalloonPixels(text, EW, EH);
+  assert.ok(enhanced[(20 * EW + 5) * 4] > 225, 'fundo do balão clareia');
+  assert.ok(enhanced[(20 * EW + EW - 5) * 4] < 95, 'texto escurece');
+  assert.equal(enhanced[3], 255, 'alfa intocado');
+
+  const component = read('src/components/HqBalloonMode.tsx');
+  assert.match(component, /enhanceBalloonPixels\(nativePixels\.data/, 'realce na resolução nativa, antes de ampliar');
+  assert.match(component, /paintBalloonOutline\(shaped\.data/, 'contorno preto no balão ampliado');
+  assert.match(component, /remaining > 1\.01/, 'ampliação em passos de até 2x');
+  assert.match(component, /balloonMaskFromPixels\(pixels\.data, width, height, clip\)/, 'clip do lóbulo na máscara');
+});
+
+
+test('máscara: caixa amarela no centro vence vizinho branco maior', async () => {
+  const balloon = await loadBalloon();
+  const W = 360; const H = 240;
+  const data = new Uint8ClampedArray(W * H * 4);
+  const set = (x, y, r, g, b) => { const i = (y * W + x) * 4; data[i]=r; data[i+1]=g; data[i+2]=b; data[i+3]=255; };
+  for (let y=0;y<H;y+=1) for (let x=0;x<W;x+=1) set(x,y,50,90,150);
+  // Caixa amarela central (o balão pedido).
+  for (let y=70;y<=160;y+=1) for (let x=110;x<=250;x+=1) {
+    const edge = x<114||x>246||y<74||y>156;
+    if (edge) set(x,y,10,10,10); else set(x,y,245,200,40);
+  }
+  for (let y=100;y<=130;y+=6) for (let x=140;x<=220;x+=1) set(x,y,20,20,20);
+  // Vizinho branco bem maior encostando na direita.
+  for (let y=20;y<=220;y+=1) for (let x=285;x<=355;x+=1) set(x,y,252,252,250);
+  const mask = balloon.balloonMaskFromPixels(data, W, H);
+  assert.ok(mask, 'máscara extraída');
+  const alphaAt = (x,y) => { const mx=x-mask.x, my=y-mask.y; return (mx<0||my<0||mx>=mask.width||my>=mask.height)?0:mask.alpha[my*mask.width+mx]; };
+  assert.equal(alphaAt(180,115), 255, 'centro amarelo visível');
+  assert.equal(alphaAt(118,78), 255, 'canto da caixa amarela não cortado');
+  assert.equal(alphaAt(320,120), 0, 'vizinho branco fora da forma');
 });
