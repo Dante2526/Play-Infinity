@@ -3704,15 +3704,18 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
         {/* TÍTULO EMBAIXO (mobile, opção 3 do Near): acima da barra de
             progresso, topo só com botões. Mesma condição que esconde o
             título central da SkinTopBar (largura <640px OU altura
-            ≤500px — celular em paisagem). Badges de qualidade/CAM e
-            controles nativos acompanham o título. Sem rolagem, uma
-            linha truncada; pointer-events-none p/ não roubar toque do
-            scrubber nem dos gestos. */}
-        <div className="hidden max-sm:flex [@media(max-height:500px)]:flex items-center gap-2 px-3 sm:px-6 md:px-8 w-full min-w-0 pointer-events-none mb-0.5">
+            ≤500px — celular em paisagem). O espaçador replica a largura
+            do tempo decorrido + gap da timeline, então o título começa
+            alinhado com o início da barra. Sem badge de resolução
+            (720p etc. removido a pedido do Near); CAM continua, por ser
+            aviso de qualidade reduzida. Sem rolagem, uma linha truncada;
+            pointer-events-none p/ não roubar toque do scrubber/gestos. */}
+        <div className="hidden max-sm:flex [@media(max-height:500px)]:flex items-center gap-2.5 sm:gap-4 px-3 sm:px-6 md:px-8 w-full min-w-0 pointer-events-none mb-0.5">
+          {!isEffectiveExternal && <span aria-hidden="true" className="w-[34px] shrink-0" />}
           <span className="text-white text-sm font-semibold tracking-wide drop-shadow truncate min-w-0">
             {bottomTitleText}
           </span>
-          <QualityBadge quality={quality} isCam={isCam} className="inline-flex shrink-0" />
+          <QualityBadge quality={null} isCam={isCam} className="inline-flex shrink-0" />
           {isEffectiveExternal && (
             <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/40 shadow-sm shrink-0">
               Controles Nativos

@@ -42,6 +42,77 @@ export function shouldHoldLiveWatchdog(input: {
  * há frame, o próximo tick age. Offline/escondido idem (ver
  * shouldHoldLiveWatchdog): não queima o servidor sem prova.
  */
+/**
+ * Config do Shaka p/ Live DASH (bolodechocolate/aiv-cdn). O desenho
+ * antigo (bufferingGoal 15, retry 2 tentativas, defaults de gap)
+ * vivia travando no SporTV/Premiere enquanto o HLS do mesmo canal
+ * segurava: o HLS trabalha com buffer de 60s, nudge de buraco
+ * (maxBufferHole/nudgeMaxRetry) e retry de fragmento teimoso; o DASH
+ * tinha 15s de buffer, desistia do segmento em 2 tentativas e —
+ * pior — o default do Shaka é NÃO pular gap grande
+ * (jumpLargeGaps=false, smallGapLimit=0.5): buraco de timestamp na
+ * virada de período/inserção da CDN Prime parava o playhead com
+ * buffer cheio à frente até o watchdog recarregar (15s de freeze).
+ * Aqui: buffer de 30s (sem custo de startup — quem manda no início
+ * é o rebufferingGoal), gap pulado sempre, retry de segmento/MPD
+ * que cobre o jitter de publicação da borda ao vivo e piso de
+ * presentationDelay quando o MPD não declara
+ * suggestedPresentationDelay (sem ele o default é 1.5×minBufferTime,
+ * colado demais na borda = rebuffer frequente). SPD declarado no
+ * MPD continua mandando.
+ */
+export function buildLiveDashShakaConfig(downlinkMbps?: number | null): any {
+  return {
+    streaming: {
+      bufferingGoal: 30,
+      rebufferingGoal: 2,
+      jumpLargeGaps: true,
+      smallGapLimit: 1,
+      gapDetectionThreshold: 0.5,
+      retryParameters: { maxAttempts: 4, baseDelay: 500, backoffFactor: 2 },
+    },
+    manifest: {
+      retryParameters: { maxAttempts: 4, baseDelay: 1000, backoffFactor: 2 },
+      dash: { defaultPresentationDelay: 20 },
+    },
+    abr: {
+      enabled: true,
+      // Default do Shaka (~1 Mbps) prendia o início em baixa.
+      defaultBandwidthEstimate: initialAbrEstimateBps(downlinkMbps),
+      // Sem teto da preferência salva de qualidade: ela é do menu
+      // HLS e o DASH não tem menu p/ desfazer — aplicar aqui
+      // prendia o canal DASH em baixa sem saída na UI. ABR livre;
+      // menu DASH dinâmico fica como evolução, não prisão oculta.
+      // Reage em 4s (default 8): banda caindo no meio do jogo desce
+      // de nível antes de secar o buffer.
+      switchInterval: 4,
+    },
+  };
+}
+
+/**
+ * Alvo do pulo manual de gap do watchdog DASH: playhead congelado
+ * com mídia bufferizada logo à frente é buraco de timestamp, não
+ * rede — esperar o freeze de 15s p/ recarregar é o "só vive
+ * travado". Devolve o início do próximo range bufferizado
+ * (+epsilon) quando o gap é curto (<=10s: virada de período, não
+ * seek p/ longe); null quando o buffer secou de verdade (aí quem
+ * decide é a política de freeze/reload) ou não há range à frente.
+ */
+export function dashGapJumpTarget(
+  currentTime: number,
+  buffered: ArrayLike<{ start: number; end: number }> | null | undefined,
+): number | null {
+  if (!buffered || !Number.isFinite(currentTime) || currentTime <= 0) return null;
+  for (let i = 0; i < buffered.length; i += 1) {
+    const range = buffered[i];
+    if (!range || !Number.isFinite(range.start)) continue;
+    const gap = range.start - currentTime;
+    if (gap > 0.05 && gap <= 10) return range.start + 0.05;
+  }
+  return null;
+}
+
 export function shouldActOnDashInitialTimeout(input: {
   elapsedMs: number;
   currentTime: number;
@@ -359,24 +430,9 @@ export function startLiveDashEngine(options: LiveDashEngineOptions): () => void 
         );
       });
 
-      const shakaConfig: any = {
-        streaming: {
-          bufferingGoal: 15,
-          rebufferingGoal: 2,
-          retryParameters: { maxAttempts: 2, baseDelay: 500, backoffFactor: 2 },
-        },
-        abr: {
-          enabled: true,
-          // Default do Shaka (~1 Mbps) prendia o início em baixa.
-          defaultBandwidthEstimate: initialAbrEstimateBps(
-            typeof navigator !== 'undefined' ? (navigator as any)?.connection?.downlink : null,
-          ),
-          // Sem teto da preferência salva de qualidade: ela é do menu
-          // HLS e o DASH não tem menu p/ desfazer — aplicar aqui
-          // prendia o canal DASH em baixa sem saída na UI. ABR livre;
-          // menu DASH dinâmico fica como evolução, não prisão oculta.
-        },
-      };
+      const shakaConfig: any = buildLiveDashShakaConfig(
+        typeof navigator !== 'undefined' ? (navigator as any)?.connection?.downlink : null,
+      );
       if (data.ck_id && data.ck_key) {
         // ClearKey do Shaka é hex de 16 bytes (32 chars). Remover
         // não-hex de outro encoding (base64url/UUID com hífen parcial)
@@ -489,6 +545,24 @@ export function startLiveDashEngine(options: LiveDashEngineOptions): () => void 
     if (v.currentTime > 0 && Math.abs(v.currentTime - dashLastTime) < 0.05) {
       dashFrozenTicks += 1;
       dashStableTicks = 0;
+      // ~6s congelado com mídia bufferizada logo à frente = gap de
+      // timestamp que o jumpLargeGaps não pegou: pula o buraco na
+      // hora (1x por episódio de freeze) em vez de esperar os 15s
+      // do freeze p/ recarregar o servidor inteiro. Buffer seco
+      // (rede) não tem alvo e segue p/ a política de freeze.
+      if (dashFrozenTicks === 2 && !v.seeking && userPausedRef?.current !== true) {
+        let ranges: Array<{ start: number; end: number }> | null = null;
+        try {
+          ranges = [];
+          for (let i = 0; i < v.buffered.length; i += 1) {
+            ranges.push({ start: v.buffered.start(i), end: v.buffered.end(i) });
+          }
+        } catch { ranges = null; }
+        const jumpTarget = dashGapJumpTarget(v.currentTime, ranges);
+        if (jumpTarget !== null) {
+          try { v.currentTime = jumpTarget; } catch { /* seek recusado: freeze decide */ }
+        }
+      }
       if (dashFrozenTicks >= 5) { dashFrozenTicks = 0; handleFreezeRecovery('freeze dash'); }
     } else {
       dashFrozenTicks = 0;

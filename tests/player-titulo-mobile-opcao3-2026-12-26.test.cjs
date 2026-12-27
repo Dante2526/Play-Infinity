@@ -40,11 +40,16 @@ describe("título do player embaixo no mobile — opção 3 (2026-12-26)", () =>
     assert.match(row, /\{bottomTitleText\}/);
   });
 
-  test("badges acompanham o título de baixo (qualidade/CAM e nativos)", () => {
+  test("título alinhado com a barra e sem badge de resolução (2026-12-27)", () => {
     const titleIdx = skin.indexOf("hidden max-sm:flex");
     const timelineIdx = skin.indexOf("LINHA DA TIMELINE (SCRUBBER)");
     const row = skin.slice(titleIdx, timelineIdx);
-    assert.match(row, /<QualityBadge quality=\{quality\} isCam=\{isCam\}/);
+    // Espaçador = largura do tempo decorrido; gap igual ao da timeline.
+    assert.match(row, /gap-2\.5 sm:gap-4/);
+    assert.match(row, /w-\[34px\] shrink-0/);
+    // 720p/resolução fora; CAM (aviso) e controles nativos ficam.
+    assert.match(row, /<QualityBadge quality=\{null\} isCam=\{isCam\}/);
+    assert.doesNotMatch(row, /<QualityBadge quality=\{quality\}/);
     assert.match(row, /Controles Nativos/);
   });
 
