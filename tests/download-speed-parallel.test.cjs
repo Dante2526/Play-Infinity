@@ -27,7 +27,7 @@ const dl = loadProduction(
     'downloadPartialCacheKey', 'downloadPartialCacheKeysMatch',
     'headFromChunks', 'downloadHttpError', 'linkedAbortController', 'fetchDownloadRange',
     'readDownloadBody', 'fetchDownloadBody',
-    'downloadAudioRank', 'buildDownloadCandidateUrls',
+    'downloadAudioRank', 'downloadAudioKind', 'buildDownloadCandidates', 'buildDownloadCandidateUrls',
   ],
   { safeLocalStorage: { getItem: () => null, setItem: () => {} } },
 );

@@ -2491,10 +2491,12 @@ export function buildByseWrapperHtml(streamUrl: string, fileId: string, initialT
 
       if (d.type === "SEEK" && v && typeof d.targetTime === "number" && isFinite(d.targetTime)) { d = Object.assign({}, d, { targetTime: Math.max(0, Math.min(d.targetTime, isFinite(v.duration) && v.duration > 0 ? v.duration : Infinity)) });
 
+        if (d.resumePlay) { desiredPaused = false; pausedAt = null; }
         if (!desiredPaused) pausedAt = null; pausedPosition = d.targetTime;
         if (renewing) renewalPosition = d.targetTime;
 
         if (v.readyState >= 1) v.currentTime = d.targetTime; else { initialSeek = d.targetTime; appliedInitial = false; }
+        if (d.resumePlay && v.paused && !renewing) playOrMutedFallback();
 
       }
 
@@ -2502,16 +2504,18 @@ export function buildByseWrapperHtml(streamUrl: string, fileId: string, initialT
 
       if (d.type === "SEEK_ABSOLUTE" && v && typeof d.time === "number" && isFinite(d.time)) { d = Object.assign({}, d, { time: Math.max(0, Math.min(d.time, isFinite(v.duration) && v.duration > 0 ? v.duration : Infinity)) });
 
+        if (d.resumePlay) { desiredPaused = false; pausedAt = null; }
         if (!desiredPaused) pausedAt = null; pausedPosition = d.time;
         if (renewing) renewalPosition = d.time;
 
         if (v.readyState >= 1) v.currentTime = d.time; else { initialSeek = d.time; appliedInitial = false; }
+        if (d.resumePlay && v.paused && !renewing) playOrMutedFallback();
 
       }
 
 
 
-      if (d.type === "SEEK_RELATIVE" && v && typeof d.seconds === "number" && isFinite(d.seconds)) { if (!desiredPaused) pausedAt = null; var relBase = renewing && renewalPosition !== null ? renewalPosition : (v.readyState >= 1 ? (v.currentTime || 0) : (initialSeek || v.currentTime || 0)); var relTarget = Math.max(0, Math.min(typeof d.time === "number" && isFinite(d.time) ? d.time : relBase + d.seconds, isFinite(v.duration) && v.duration > 0 ? v.duration : Infinity)); if (v.readyState >= 1) v.currentTime = relTarget; else { initialSeek = relTarget; appliedInitial = false; } pausedPosition = relTarget; if (renewing) renewalPosition = relTarget; }
+      if (d.type === "SEEK_RELATIVE" && v && typeof d.seconds === "number" && isFinite(d.seconds)) { if (d.resumePlay) { desiredPaused = false; pausedAt = null; } if (!desiredPaused) pausedAt = null; var relBase = renewing && renewalPosition !== null ? renewalPosition : (v.readyState >= 1 ? (v.currentTime || 0) : (initialSeek || v.currentTime || 0)); var relTarget = Math.max(0, Math.min(typeof d.time === "number" && isFinite(d.time) ? d.time : relBase + d.seconds, isFinite(v.duration) && v.duration > 0 ? v.duration : Infinity)); if (v.readyState >= 1) v.currentTime = relTarget; else { initialSeek = relTarget; appliedInitial = false; } pausedPosition = relTarget; if (renewing) renewalPosition = relTarget; if (d.resumePlay && v.paused && !renewing) playOrMutedFallback(); }
 
 
 

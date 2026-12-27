@@ -1,0 +1,142 @@
+/**
+ * Modo balão HQ (pedido do Near a partir de app de referência):
+ * botão liga, direita avança, esquerda volta, meio fecha o zoom (sem botões no zoom),
+ * reorganizar nas configurações/apagar com persistência por conta+perfil.
+ * Detecção roda de verdade sobre página sintética (balões brancos
+ * com contorno, calhas brancas na borda, roupa branca sem contorno).
+ */
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const fs = require('node:fs');
+const Module = require('node:module');
+const esbuild = require('esbuild');
+
+const root = path.resolve(__dirname, '..');
+const read = (f) => fs.readFileSync(path.join(root, f), 'utf-8');
+
+async function loadBalloon() {
+  const output = await esbuild.build({
+    stdin: { contents: "export * from './src/services/hqBalloonMode';", resolveDir: root, loader: 'ts' },
+    bundle: true, platform: 'node', format: 'cjs', write: false,
+  });
+  const filename = path.join(root, 'tests/virtual-hq-balloon.cjs');
+  const compiled = new Module(filename, module);
+  compiled.filename = filename;
+  compiled.paths = module.paths;
+  compiled._compile(output.outputFiles[0].text, filename);
+  return compiled.exports;
+}
+
+function syntheticPage() {
+  const W = 400;
+  const H = 600;
+  const data = new Uint8ClampedArray(W * H * 4);
+  const set = (x, y, r, g, b) => {
+    const i = (y * W + x) * 4;
+    data[i] = r; data[i + 1] = g; data[i + 2] = b; data[i + 3] = 255;
+  };
+  // Fundo colorido (quadros) + calhas brancas encostando na borda.
+  for (let y = 0; y < H; y += 1) {
+    for (let x = 0; x < W; x += 1) {
+      if (x < 8 || y < 8 || x > W - 9 || y > H - 9 || (y > 296 && y < 306)) set(x, y, 250, 250, 250);
+      else set(x, y, 70, 110, 170);
+    }
+  }
+  const ellipse = (cx, cy, rx, ry, outline) => {
+    for (let y = cy - ry - 3; y <= cy + ry + 3; y += 1) {
+      for (let x = cx - rx - 3; x <= cx + rx + 3; x += 1) {
+        const outer = ((x - cx) / (rx + 3)) ** 2 + ((y - cy) / (ry + 3)) ** 2;
+        const inner = ((x - cx) / rx) ** 2 + ((y - cy) / ry) ** 2;
+        if (outline && outer <= 1 && inner > 1) set(x, y, 10, 10, 10);
+        else if (inner <= 1) set(x, y, 252, 252, 250);
+      }
+    }
+    // "Texto" escuro dentro do balão.
+    for (let y = cy - 4; y <= cy + 4; y += 4) {
+      for (let x = cx - rx / 2; x <= cx + rx / 2; x += 1) set(Math.round(x), y, 20, 20, 20);
+    }
+  };
+  ellipse(105, 90, 70, 34, true);   // balão 1 (topo esquerda)
+  ellipse(300, 100, 62, 30, true);  // balão 2 (topo direita)
+  ellipse(120, 420, 76, 36, true);  // balão 3 (baixo esquerda)
+  ellipse(305, 500, 58, 28, true);  // balão 4 (baixo direita)
+  ellipse(320, 230, 46, 40, false); // roupa branca sem contorno: fora
+  return { data, W, H };
+}
+
+test('detecção: acha os 4 balões na ordem de leitura, sem calha nem roupa branca', async () => {
+  const balloon = await loadBalloon();
+  const { data, W, H } = syntheticPage();
+  const found = balloon.detectBalloonsFromPixels(data, W, H, false);
+  assert.equal(found.length, 4, `esperava 4, veio ${found.length}: ${JSON.stringify(found)}`);
+  const centers = found.map((b) => [Math.round((b.x + b.w / 2) * W), Math.round((b.y + b.h / 2) * H)]);
+  const expected = [[105, 90], [300, 100], [120, 420], [305, 500]];
+  centers.forEach((center, i) => {
+    assert.ok(Math.abs(center[0] - expected[i][0]) <= 2 && Math.abs(center[1] - expected[i][1]) <= 2,
+      `balão ${i + 1} no lugar: ${center} vs ${expected[i]}`);
+  });
+  // Mangá lê a faixa da direita pra esquerda.
+  const rtl = balloon.detectBalloonsFromPixels(data, W, H, true);
+  assert.ok(Math.abs((rtl[0].x + rtl[0].w / 2) * W - 300) <= 2, 'RTL começa pela direita');
+});
+
+test('reorganizar: mover troca a ordem, toque acerta o balão, manual entra', async () => {
+  const balloon = await loadBalloon();
+  const { data, W, H } = syntheticPage();
+  const found = balloon.detectBalloonsFromPixels(data, W, H, false);
+  const moved = balloon.moveBalloon(found, 3, 1);
+  assert.equal(moved[1].id, found[3].id, 'último vira o segundo (exemplo do Near)');
+  assert.equal(balloon.moveBalloon(found, 0, 99), found, 'fora da faixa não mexe');
+  assert.equal(balloon.balloonIndexAt(found, 105 / W, 90 / H), 0, 'toque no balão 1');
+  assert.equal(balloon.balloonIndexAt(found, 0.5, 0.5), -1, 'toque fora não acerta');
+  const manual = balloon.manualBalloonAt(0.5, 0.5, 'm1');
+  assert.equal(balloon.balloonIndexAt([manual], 0.5, 0.5), 0, 'manual cobre o toque');
+  assert.equal(balloon.balloonTapZone(40, 400), 'left', 'esquerda volta');
+  assert.equal(balloon.balloonTapZone(200, 400), 'center', 'meio fecha');
+  assert.equal(balloon.balloonTapZone(360, 400), 'right', 'direita avança');
+  assert.equal(balloon.balloonTapZone(140, 400), 'center', 'borda do meio fecha');
+  assert.equal(balloon.balloonTapZone(261, 400), 'right', 'logo depois do meio avança');
+});
+
+test('persistência: chave por conta+perfil+capítulo+página; lixo não derruba', async () => {
+  const balloon = await loadBalloon();
+  const a = balloon.balloonStorageKey('uid-a', 'p1', 'cap1', 3);
+  assert.notEqual(a, balloon.balloonStorageKey('uid-b', 'p1', 'cap1', 3));
+  assert.notEqual(a, balloon.balloonStorageKey('uid-a', 'p2', 'cap1', 3));
+  assert.notEqual(a, balloon.balloonStorageKey('uid-a', 'p1', 'cap1', 4));
+  assert.equal(balloon.parseStoredBalloons('{quebrado'), null);
+  assert.deepEqual(balloon.parseStoredBalloons('[]'), [], 'apagar todos persiste vazio');
+  const stored = balloon.parseStoredBalloons(JSON.stringify([{ id: 'x', x: 0.1, y: 0.1, w: 0.3, h: 0.1 }]));
+  assert.equal(stored.length, 1);
+});
+
+test('fiação: zonas sem botões no zoom, reorganizar nas configurações', () => {
+  const page = read('src/pages/ComicsPage.tsx');
+  const component = read('src/components/HqBalloonMode.tsx');
+  assert.match(page, /aria-label="Modo balão: ampliar balões de fala"/, 'botão no leitor');
+  assert.match(page, /balloonModeRef\.current\) \{\s*balloonTapRef\.current\(x, y\)/, 'toque no modo balão amplia, não alterna controles');
+  assert.match(page, /detectBalloonsInImage\(src, balloonRtl\)/, 'detecção na página, RTL em mangá');
+  assert.match(page, /goBalloonPage\(currentPage \+ 1, "first"\)/, 'direita atravessa pra página seguinte');
+  assert.match(page, /goBalloonPage\(currentPage - 1, "last"\)/, 'esquerda volta pro último da anterior');
+  assert.match(page, /moveBalloon\(balloons, from, to\)[\s\S]{0,200}persistBalloons/, 'reorganizar persiste');
+  assert.match(page, /balloons\.filter\(\(_, pos\) => pos !== itemIndex\)/, 'apagar balão');
+  assert.doesNotMatch(page, /manualBalloonAt/, 'toque fora de balão não cria manual');
+  assert.match(page, /const zone = balloonTapZone\(clientX, window\.innerWidth\)/, 'página usa as zonas');
+  assert.match(page, /Lateral\/fora da página na direita: começa/, 'direita lateral começa');
+  assert.match(page, /direita avança · esquerda volta · meio fecha/, 'barra ensina as zonas');
+  assert.doesNotMatch(page, /aria-label="Próximo balão"|aria-label="Balão anterior"/, 'sem Anterior/Próximo do balão');
+  assert.doesNotMatch(page + component, /Reescanear|onRescan|forceRescan/, 'sem Reescanear');
+  // Reorganizar fica junto de Vertical/Horizontal no topo, não na barra/zoom.
+  const header = page.slice(page.indexOf('aria-label="Modo de leitura"'), page.indexOf('aria-label="Zoom do leitor"'));
+  assert.match(header, /Leitura vertical[\s\S]*Leitura horizontal[\s\S]*Reorganizar ordem dos balões/, 'reorganizar junto das configurações');
+  assert.equal((page.match(/Reorganizar/g) || []).length, 3, 'só o botão do topo (aria/title/texto)');
+  const focus = component.slice(component.indexOf('export function HqBalloonFocus'), component.indexOf('export function HqBalloonReorder'));
+  assert.doesNotMatch(focus, /<button|Anterior|Fechar|Reorganizar|Próximo/, 'zoom sem nenhum botão');
+  assert.match(focus, /zone === "left"\) onPrev\(\);[\s\S]*zone === "right"\) onNext\(\);[\s\S]*else onClose\(\);/, 'esquerda volta, direita avança, meio fecha');
+  assert.match(focus, /Esquerda volta · meio fecha · direita avança/, 'zoom ensina as zonas');
+  assert.match(focus, /Balão \{index \+ 1\} de \{balloons\.length\}/, 'contador do zoom');
+  assert.doesNotMatch(focus, /border-orange|ring-orange/, 'ampliado sem borda laranja: balão original branco com contorno preto');
+  assert.match(focus, /max-w-3xl overflow-hidden rounded-2xl shadow-2xl/, 'ampliado sem moldura, só o recorte original');
+  assert.match(component, /Ordem dos balões/, 'painel reorganizar');
+});

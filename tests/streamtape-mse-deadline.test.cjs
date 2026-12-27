@@ -37,7 +37,7 @@ test('iframe: diagnóstico mse_timeout/mse_codec/mse_fatal/native_error via post
   // com prazo próprio (não renewingUntil/renewingSince do BYSE) e
   // invalidando metadados/autoplay do elemento MSE recarregado.
   assert.match(modal, /WATCHPLAY_DIAGNOSTIC[\s\S]*?console\.info/);
-  assert.match(modal, /nativeFallback === true[\s\S]*?mseNativeGraceFrameRef[\s\S]*?mseNativeGraceUntilRef\.current = Date\.now\(\) \+ 4500/);
+  assert.match(modal, /nativeFallback === true[\s\S]*?mseNativeGraceFrameRef[\s\S]*?mseNativeGraceUntilRef\.current = Date\.now\(\) \+ mseGraceMs/);
   assert.match(modal, /metadataStartedRef\.current = false;\s*setPausedReady\(false\);\s*clearAutoplayCandidate\(\);/,
     'pausedReady do elemento MSE não segura watchdog/capa sobre o nativo recarregando');
   assert.match(modal, /renewingSinceRef\.current = 0;\s*renewingUntilRef\.current = 0;/);
@@ -340,8 +340,8 @@ test('Google rodada 6: fireGestureGrace x 4,5s, loop rearm, engine zumbi, dep ó
   assert.match(engine, /function setupMse\(\) \{\s*\n\s*if \(engine\.destroyed\) return;/);
   assert.match(engine, /const header = await loadHeader\(\);[\s\S]*?if \(engine\.destroyed\) return;/);
   assert.match(engine, /\} catch \(err\) \{\s*\n\s*if \(engine\.destroyed\) return;/);
-  assert.match(mixdrop, /\/mp4-mse-engine\.js\?v=8/);
-  assert.match(routes, /\/mp4-mse-engine\.js\?v=8/);
+  assert.match(mixdrop, /\/mp4-mse-engine\.js\?v=9/);
+  assert.match(routes, /\/mp4-mse-engine\.js\?v=9/);
 
   // 4) Dep órfã: watchdog não depende de isAnimeMedia (não usa;
   // flip recriava o efeito e perdia timer segurado) e a pinça não
@@ -371,7 +371,7 @@ test('Google rodada 7: gesto x graça MSE, epoch reset, pendingFocal bailout', (
   assert.match(modal, /const \[frameEpoch, setFrameEpoch\] = useState\(0\);/);
   assert.match(modal, /const next = Math\.max\(Date\.now\(\), transitionEpochRef\.current \+ 1\);/);
   assert.ok(!/transitionEpochRef\.current = Date\.now\(\)/.test(modal), 'nenhum bump cru fora do helper');
-  assert.equal((modal.match(/bumpTransitionEpoch\(\);/g) || []).length, 3, 'três pontos de bump pelo helper');
+  assert.equal((modal.match(/bumpTransitionEpoch\(\);/g) || []).length, 6, 'seis pontos de bump pelo helper (abertura+extract inclusos)');
   // TODOS os bumps: navegação de episódio/temporada (hook) também
   // pelo helper — ref cru lá dessincronizava frameEpoch e a graça
   // MSE (chave pelo ref) nunca casava com o frameClockKey (state).

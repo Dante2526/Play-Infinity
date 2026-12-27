@@ -105,8 +105,13 @@ export const SkinTopBar = React.memo(function SkinTopBar({
       <div className="w-11 pointer-events-none" aria-hidden="true"></div>
     )}
 
-    {/* Centro: Título formatado S1:E1 "Pilot" com Centralização Absoluta Perfeita */}
-    <div className="absolute left-1/2 -translate-x-1/2 top-2.5 sm:top-4 bottom-0 flex items-center justify-center pointer-events-none max-w-[50%] sm:max-w-[65%] px-2 z-10 gap-2">
+    {/* Centro: Título formatado S1:E1 "Pilot" com Centralização Absoluta Perfeita.
+        No mobile (largura <640px OU altura ≤500px — celular em paisagem
+        passa de 640px de largura, mas continua sem espaço no topo) o
+        título sai daqui e vai pra baixo, acima da barra de progresso
+        (opção 3 escolhida pelo Near em 2026-12-26): topo só com botões,
+        sem título por cima deles. Badges acompanham o título lá embaixo. */}
+    <div className="absolute left-1/2 -translate-x-1/2 top-2.5 sm:top-4 bottom-0 flex items-center justify-center pointer-events-none max-w-[50%] sm:max-w-[65%] px-2 z-10 gap-2 max-sm:hidden [@media(max-height:500px)]:hidden">
       <span className="text-white text-xs sm:text-sm md:text-base font-semibold tracking-wide drop-shadow truncate block text-center">
         {topTitleText}
       </span>

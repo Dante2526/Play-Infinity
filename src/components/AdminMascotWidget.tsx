@@ -1,5 +1,6 @@
-import React, { useState, useEffect, useCallback, useRef } from "react";
+import React, { useState, useEffect, useLayoutEffect, useCallback, useRef } from "react";
 import { adminFetch } from "../services/adminApi";
+import { computeGuardianPanelFit, computeGuardianPanelLayout } from "./guardianPanelLayout";
 import {
   Bell,
   CheckCircle2,
@@ -144,6 +145,12 @@ export function AdminMascotWidget({ onSelectSection }: AdminMascotWidgetProps) {
     return saved ? clampToViewport(saved) : null;
   });
   const [dragging, setDragging] = useState(false);
+  const [viewport, setViewport] = useState(() => ({
+    width: window.innerWidth,
+    height: window.innerHeight,
+  }));
+  const panelInnerRef = useRef<HTMLDivElement | null>(null);
+  const [panelFit, setPanelFit] = useState({ scale: 1, naturalHeight: 0 });
   const dragRef = useRef<{
     pointerId: number;
     startX: number;
@@ -158,7 +165,10 @@ export function AdminMascotWidget({ onSelectSection }: AdminMascotWidgetProps) {
   // Re-ajusta na montagem (tamanho real) e quando a janela muda de tamanho/gira
   useEffect(() => {
     setPos((p) => (p ? clampToViewport(p, asideRef.current) : p));
-    const onViewportChange = () => setPos((p) => (p ? clampToViewport(p, asideRef.current) : p));
+    const onViewportChange = () => {
+      setViewport({ width: window.innerWidth, height: window.innerHeight });
+      setPos((p) => (p ? clampToViewport(p, asideRef.current) : p));
+    };
     window.addEventListener("resize", onViewportChange);
     window.addEventListener("orientationchange", onViewportChange);
     return () => {
@@ -353,9 +363,39 @@ export function AdminMascotWidget({ onSelectSection }: AdminMascotWidgetProps) {
     setPos((p) => (p ? clampToViewport(p, asideRef.current) : p));
   }, [alertCount, isOpen]);
 
-  // Direção de abertura do card conforme o canto em que o Byte foi deixado
-  const openUpward = !pos ? true : pos.y > window.innerHeight / 2;
-  const alignRight = !pos ? true : pos.x > window.innerWidth / 2;
+  // Card expandido sempre dentro da tela, abra pra cima ou pra baixo,
+  // com o Byte no canto padrão ou arrastado pra qualquer canto
+  const panelLayout = computeGuardianPanelLayout({
+    viewportWidth: viewport.width,
+    viewportHeight: viewport.height,
+    pos,
+    asideWidth: asideRef.current?.offsetWidth || 0,
+    asideHeight: asideRef.current?.offsetHeight || 0,
+  });
+  const openUpward = panelLayout.openUpward;
+
+  // Sem rolagem (pedido do Near): mede a altura natural do card e, se
+  // passar do espaço livre, reduz o card inteiro proporcionalmente até
+  // caber — tudo visível de uma vez, desktop e celular.
+  useLayoutEffect(() => {
+    if (!isOpen && !panelClosing) return;
+    const el = panelInnerRef.current;
+    if (!el) return;
+    const measure = () => {
+      const naturalHeight = el.offsetHeight;
+      if (!naturalHeight) return;
+      const scale = computeGuardianPanelFit(naturalHeight, panelLayout.maxHeight);
+      setPanelFit((prev) =>
+        Math.abs(prev.scale - scale) < 0.001 && Math.abs(prev.naturalHeight - naturalHeight) < 1
+          ? prev
+          : { scale, naturalHeight },
+      );
+    };
+    measure();
+    const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(measure) : null;
+    observer?.observe(el);
+    return () => observer?.disconnect();
+  }, [isOpen, panelClosing, panelLayout.maxHeight, panelLayout.panelWidth, status, actionMsg, probingNow]);
 
   // Cores dinâmicas por humor
   const moodColors = {
@@ -530,13 +570,27 @@ export function AdminMascotWidget({ onSelectSection }: AdminMascotWidgetProps) {
         {/* Modal / Card Expansível do Mascote */}
         {(isOpen || panelClosing) && (
           <div
-            className={`absolute w-[calc(100vw-32px)] max-w-sm sm:w-96 bg-[#121214]/95 border border-white/15 rounded-3xl p-4 sm:p-5 shadow-2xl backdrop-blur-2xl flex flex-col gap-3.5 ${panelClosing ? "pi-admin-panel-out" : "animate-in fade-in zoom-in-95 duration-200"} motion-reduce:animate-none ${
-              openUpward ? "bottom-16" : "top-16"
-            } ${alignRight ? "right-0" : "left-0"}`}
+            style={{
+              width: `${panelLayout.panelWidth * panelFit.scale}px`,
+              height: panelFit.naturalHeight ? `${panelFit.naturalHeight * panelFit.scale}px` : undefined,
+              left: `${panelLayout.offsetLeft + (panelLayout.alignRight ? panelLayout.panelWidth * (1 - panelFit.scale) : 0)}px`,
+            }}
+            className={`absolute ${panelClosing ? "pi-admin-panel-out" : "animate-in fade-in zoom-in-95 duration-200"} motion-reduce:animate-none ${
+              openUpward ? "bottom-14" : "top-14"
+            }`}
+          >
+          <div
+            ref={panelInnerRef}
+            style={{
+              width: `${panelLayout.panelWidth}px`,
+              transform: `scale(${panelFit.scale})`,
+              transformOrigin: openUpward ? "bottom left" : "top left",
+            }}
+            className="bg-[#121214]/95 border border-white/15 rounded-2xl p-3 shadow-2xl backdrop-blur-2xl flex flex-col gap-2 overflow-hidden"
           >
             
             {/* Header do Card */}
-            <div className="flex items-center justify-between pb-3 border-b border-white/10">
+            <div className="flex items-center justify-between pb-1.5 border-b border-white/10">
               <div className="flex items-center gap-2 min-w-0">
                 <span className={`w-2.5 h-2.5 rounded-full shrink-0 ${mood === "alert" ? "bg-red-500 motion-safe:animate-pulse" : mood === "warning" ? "bg-orange-500" : mood === "sleep" ? "bg-cyan-400 motion-safe:animate-pulse" : "bg-emerald-500"}`} />
                 <h3 className="text-white font-bold text-sm tracking-wide truncate">
@@ -546,19 +600,22 @@ export function AdminMascotWidget({ onSelectSection }: AdminMascotWidgetProps) {
               <button
                 type="button"
                 onClick={closePanel}
-                className="w-8 h-8 rounded-full bg-white/5 hover:bg-white/10 flex items-center justify-center text-white/60 hover:text-white transition-colors shrink-0"
+                className="w-7 h-7 rounded-full bg-white/5 hover:bg-white/10 flex items-center justify-center text-white/60 hover:text-white transition-colors shrink-0"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
+            {/* Miolo compacto SEM rolagem: desktop em 2 colunas
+                (telemetria | alertas), celular empilhado e enxuto */}
+            <div className={`grid gap-2 ${panelLayout.panelWidth >= 560 ? "grid-cols-[1.15fr_0.85fr]" : "grid-cols-1"}`}>
             {/* Balão de Fala do Mascote */}
-            <div className="p-3 rounded-2xl bg-white/5 border border-white/10 flex items-start gap-3">
-              <div className="w-10 h-10 rounded-xl bg-black/40 border border-white/10 flex items-center justify-center shrink-0">
-                <ShieldCheck className={`w-5 h-5 ${mood === "alert" ? "text-red-400" : mood === "warning" ? "text-orange-400" : mood === "sleep" ? "text-cyan-400" : "text-emerald-400"}`} />
+            <div className="p-2 rounded-xl bg-white/5 border border-white/10 flex items-start gap-2 min-w-0">
+              <div className="w-6 h-6 rounded-lg bg-black/40 border border-white/10 flex items-center justify-center shrink-0">
+                <ShieldCheck className={`w-3.5 h-3.5 ${mood === "alert" ? "text-red-400" : mood === "warning" ? "text-orange-400" : mood === "sleep" ? "text-cyan-400" : "text-emerald-400"}`} />
               </div>
               <div className="flex-1 min-w-0">
-                <p className="text-white text-xs leading-relaxed font-medium">
+                <p className="text-white text-[11px] leading-tight font-medium break-words [overflow-wrap:anywhere]">
                   {statusUnknown
                     ? "Não consegui ler meu status agora, chefe — não vou fingir que está tudo bem. Tente Testar Agora ou recarregue o painel."
                     : statusStale
@@ -576,23 +633,23 @@ export function AdminMascotWidget({ onSelectSection }: AdminMascotWidgetProps) {
                     : `Atenção chefe: encontrei ${alertCount} ocorrências que precisam de atenção no painel.`}
                 </p>
                 {status?.lastCheckTime ? (
-                  <span className="text-[10px] text-white/40 block mt-1">
+                  <span className="text-[10px] leading-tight text-white/40 block mt-0.5 break-words [overflow-wrap:anywhere]">
                     Última verificação: {new Date(status.lastCheckTime).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" })}
                   </span>
                 ) : null}
                 {status?.autoRemoved && status.autoRemoved.count > 0 ? (
-                  <span className="text-[10px] text-white/40 block mt-1">
+                  <span className="text-[10px] leading-tight text-white/40 block mt-0.5 break-words [overflow-wrap:anywhere]">
                     Removi {status.autoRemoved.count} canal(is) morto(s) da lista do cliente
                     {" "}({new Date(status.autoRemoved.at).toLocaleString("pt-BR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" })}).
                   </span>
                 ) : null}
                 {status?.autoRemoved?.heldSources && status.autoRemoved.heldSources.length > 0 ? (
-                  <span className="text-[10px] text-amber-300/80 block mt-1">
+                  <span className="text-[10px] leading-tight text-amber-300/80 block mt-0.5 break-words [overflow-wrap:anywhere]">
                     Guarda anti-catástrofe segurando: {status.autoRemoved.heldSources.map((h) => `${h.sourceLabel} ${h.confirmedDown}/${h.total}`).join(" · ")} — parece queda da fonte, nada removido em massa.
                   </span>
                 ) : null}
                 {status?.playHealth && status.playHealth.plays > 0 ? (
-                  <span className="text-[10px] text-white/40 block mt-1">
+                  <span className="text-[10px] leading-tight text-white/40 block mt-0.5 break-words [overflow-wrap:anywhere]">
                     Plays hoje: {status.playHealth.plays} · falha {status.playHealth.failureRate}%
                     {status.playHealth.worstServer
                       ? ` · mais falho: ${status.playHealth.worstServer.label} (${status.playHealth.worstServer.failureRate}%)`
@@ -603,14 +660,17 @@ export function AdminMascotWidget({ onSelectSection }: AdminMascotWidgetProps) {
                   </span>
                 ) : null}
                 {status?.playHealth?.servers && status.playHealth.servers.length > 0 ? (
-                  <span className="text-[10px] text-white/40 block mt-1">
-                    Por servidor: {status.playHealth.servers.map((s) =>
-                      `${s.label} ${s.attempts} tent. · falha ${s.failureRate}% · ${s.stalls} stalls${s.avgStartSec !== null ? ` · ~${s.avgStartSec}s` : ""}`
-                    ).join(" | ")}
+                  <span className="grid grid-cols-2 gap-x-2 text-[10px] leading-tight text-white/40 mt-0.5">
+                    <span className="col-span-2">Por servidor:</span>
+                    {status.playHealth.servers.map((s) => (
+                      <span key={s.label} className="break-words [overflow-wrap:anywhere]">
+                        {s.label} {s.attempts} · {s.failureRate}% · {s.stalls} stalls{s.avgStartSec !== null ? ` · ~${s.avgStartSec}s` : ""}
+                      </span>
+                    ))}
                   </span>
                 ) : null}
                 {status?.playHealth?.transitions && status.playHealth.transitions.total > 0 ? (
-                  <span className="text-[10px] text-white/40 block mt-1">
+                  <span className="text-[10px] leading-tight text-white/40 block mt-0.5 break-words [overflow-wrap:anywhere]">
                     Trocas de episódio hoje: {status.playHealth.transitions.total}
                     {" · "}preparadas {status.playHealth.transitions.preparedRate}%
                     {status.playHealth.transitions.avgSec !== null
@@ -622,31 +682,31 @@ export function AdminMascotWidget({ onSelectSection }: AdminMascotWidgetProps) {
                   </span>
                 ) : null}
                 {status?.playHealth?.lastSmoke ? (
-                  <span className="text-[10px] text-white/40 block mt-1">
+                  <span className="text-[10px] leading-tight text-white/40 block mt-0.5 break-words [overflow-wrap:anywhere]">
                     Smoke pós-deploy: {status.playHealth.lastSmoke.ok ? "OK" : "FALHOU"}
                     {" "}({new Date(status.playHealth.lastSmoke.at).toLocaleString("pt-BR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" })})
                   </span>
                 ) : null}
                 {status?.deadSources?.lastCycleAt ? (
-                  <span className="text-[10px] text-white/40 block mt-1">
+                  <span className="text-[10px] leading-tight text-white/40 block mt-0.5 break-words [overflow-wrap:anywhere]">
                     {status.deadSources.degradation
                       ? "Revalidação da home degradada (provável outage) — nada removido em massa, monitorando."
                       : `Fontes mortas removidas da home: ${status.deadSources.deadTotal} · revalidação ok${status.deadSources.suspects > 0 ? ` · ${status.deadSources.suspects} em confirmação` : ""}`}
                   </span>
                 ) : null}
                 {actionMsg ? (
-                  <span className="text-[10px] text-white/40 block mt-1">{actionMsg}</span>
+                  <span className="text-[10px] leading-tight text-white/40 block mt-0.5 break-words [overflow-wrap:anywhere]">{actionMsg}</span>
                 ) : null}
               </div>
             </div>
 
             {/* Lista de Alertas Ativos */}
             {alerts.length > 0 ? (
-              <div className="max-h-52 overflow-y-auto space-y-2 pr-1 custom-scrollbar">
+              <div className="space-y-1.5 min-w-0">
                 {alerts.map((al) => (
                   <div
                     key={al.id}
-                    className={`p-2.5 sm:p-3 rounded-2xl border transition-all ${
+                    className={`p-2 rounded-xl border transition-all ${
                       al.level === "error"
                         ? "bg-red-500/10 border-red-500/30 text-red-200"
                         : "bg-orange-500/10 border-orange-500/30 text-orange-200"
@@ -661,14 +721,14 @@ export function AdminMascotWidget({ onSelectSection }: AdminMascotWidgetProps) {
                         ) : (
                           <Activity className="w-4 h-4 text-amber-400 shrink-0" />
                         )}
-                        <h4 className="text-xs font-bold text-white truncate">{al.title}</h4>
+                        <h4 className="text-[11px] font-bold text-white leading-snug break-words [overflow-wrap:anywhere]">{al.title}</h4>
                       </div>
                       <span className="text-[9px] uppercase px-1.5 py-0.5 rounded bg-black/40 text-white/60 font-mono shrink-0">
                         {al.level}
                       </span>
                     </div>
 
-                    <p className="text-[11px] text-white/70 mt-1 leading-snug">
+                    <p className="text-[10px] text-white/70 mt-0.5 leading-tight break-words [overflow-wrap:anywhere]">
                       {al.message}
                     </p>
 
@@ -679,7 +739,7 @@ export function AdminMascotWidget({ onSelectSection }: AdminMascotWidgetProps) {
                         onSelectSection(al.actionTab);
                         setIsOpen(false);
                       }}
-                      className="mt-2 w-full py-1.5 px-3 rounded-xl bg-white/10 hover:bg-white/20 active:scale-98 text-white font-semibold text-xs flex items-center justify-center gap-1.5 transition-all"
+                      className="mt-1 w-full py-1 px-2 rounded-lg bg-white/10 hover:bg-white/20 active:scale-98 text-white font-semibold text-[11px] flex items-center justify-center gap-1 transition-all"
                     >
                       <span>Abrir na Aba {al.actionTab === "channels" ? "TV Ao Vivo" : al.actionTab === "bugs" ? "Bugs" : al.actionTab === "deploy" ? "Deploy" : al.actionTab === "users" ? "Usuários" : "Saúde"}</span>
                       <ChevronRight className="w-3.5 h-3.5 text-orange-400" />
@@ -689,8 +749,8 @@ export function AdminMascotWidget({ onSelectSection }: AdminMascotWidgetProps) {
               </div>
             ) : (
               /* Resumo dos Contadores Quando Tudo Está 100% */
-              <div className="grid grid-cols-2 gap-2 text-xs">
-                <div className="p-2.5 rounded-2xl bg-black/30 border border-white/5 flex flex-col">
+              <div className="grid grid-cols-2 gap-1.5 text-xs min-w-0">
+                <div className="p-1.5 rounded-xl bg-black/30 border border-white/5 flex flex-col">
                   <span className="text-white/40 text-[10px]">TV Ao Vivo</span>
                   <div className="flex items-center gap-1.5 mt-0.5">
                     <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
@@ -698,7 +758,7 @@ export function AdminMascotWidget({ onSelectSection }: AdminMascotWidgetProps) {
                   </div>
                 </div>
 
-                <div className="p-2.5 rounded-2xl bg-black/30 border border-white/5 flex flex-col">
+                <div className="p-1.5 rounded-xl bg-black/30 border border-white/5 flex flex-col">
                   <span className="text-white/40 text-[10px]">Bugs Pendentes</span>
                   <div className="flex items-center gap-1.5 mt-0.5">
                     <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
@@ -706,15 +766,15 @@ export function AdminMascotWidget({ onSelectSection }: AdminMascotWidgetProps) {
                   </div>
                 </div>
 
-                <div className="p-2.5 rounded-2xl bg-black/30 border border-white/5 flex flex-col">
+                <div className="p-1.5 rounded-xl bg-black/30 border border-white/5 flex flex-col">
                   <span className="text-white/40 text-[10px]">Vizer & Encontrei</span>
                   <div className="flex items-center gap-1.5 mt-0.5">
                     <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
-                    <span className="text-white font-bold text-xs truncate">{!status ? "Sem status" : status.monitoredCounts.cookieOk && status.monitoredCounts.vizerOk !== false ? "Domínios OK" : "Verificar domínios"}</span>
+                    <span className="text-white font-bold text-xs break-words">{!status ? "Sem status" : status.monitoredCounts.cookieOk && status.monitoredCounts.vizerOk !== false ? "Domínios OK" : "Verificar domínios"}</span>
                   </div>
                 </div>
 
-                <div className="p-2.5 rounded-2xl bg-black/30 border border-white/5 flex flex-col">
+                <div className="p-1.5 rounded-xl bg-black/30 border border-white/5 flex flex-col">
                   <span className="text-white/40 text-[10px]">Dispositivos Admin</span>
                   <div className="flex items-center gap-1.5 mt-0.5">
                     <Bell className="w-3.5 h-3.5 text-purple-400" />
@@ -724,19 +784,22 @@ export function AdminMascotWidget({ onSelectSection }: AdminMascotWidgetProps) {
               </div>
             )}
 
+            </div>
+
             {/* Ação do Rodapé: Testar Agora (Centralizado com tamanho natural) */}
-            <div className="flex items-center justify-center pt-2 border-t border-white/10">
+            <div className="flex items-center justify-center pt-1.5 border-t border-white/10">
               <button
                 type="button"
                 onClick={handleCheckNow}
                 disabled={probingNow}
-                className="w-auto px-6 py-2.5 rounded-xl bg-orange-600 hover:bg-orange-500 disabled:opacity-50 text-white font-bold text-xs flex items-center justify-center gap-2 transition-all shadow-md shadow-orange-600/20 active:scale-95 cursor-pointer"
+                className="w-auto px-5 py-1.5 rounded-lg bg-orange-600 hover:bg-orange-500 disabled:opacity-50 text-white font-bold text-xs flex items-center justify-center gap-2 transition-all shadow-md shadow-orange-600/20 active:scale-95 cursor-pointer"
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${probingNow ? "motion-safe:animate-spin" : ""}`} />
                 <span>{probingNow ? "Testando..." : "Testar Agora"}</span>
               </button>
             </div>
 
+          </div>
           </div>
         )}
       </aside>

@@ -338,11 +338,14 @@ adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
     // Site/listagem ok já volta ONLINE do checkVizerHealth. Falha de rede/
     // timeout sem resposta definitiva é inconclusiva (âmbar transitório);
     // listagem inválida, HTTP de erro ou domínio novo seguem OFFLINE com causa.
+    // Vizer é só descoberta (primário: Encontrei) — o card diz isso pra
+    // troca de domínio dele não parecer catálogo quebrado.
+    const roleNote = "Fonte de descoberta (estreia/episódio fundo); catálogo primário é o Encontrei.";
     if (result.status === "OFFLINE" && /falha ou timeout/i.test(result.error || "")) {
       const { error, ...rest } = result;
-      return { ...rest, status: "NAO_CONFIRMADO" as const, category: "catalog" as const, catalog: getVizerCatalogStatus(), note: "Timeout/falha de rede ao consultar a listagem — resultado inconclusivo neste probe; re-sonda automática." };
+      return { ...rest, status: "NAO_CONFIRMADO" as const, category: "catalog" as const, catalog: getVizerCatalogStatus(), note: `Timeout/falha de rede ao consultar a listagem — resultado inconclusivo neste probe; re-sonda automática. ${roleNote}` };
     }
-    return { ...result, category: "catalog" as const, catalog: getVizerCatalogStatus() };
+    return { ...result, category: "catalog" as const, catalog: getVizerCatalogStatus(), note: roleNote };
   };
 
   const checkSaimo = async () => {

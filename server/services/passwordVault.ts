@@ -107,6 +107,7 @@ async function clearLegacyPasswordFields(db: any, uid: string): Promise<void> {
  */
 export async function storeUserPassword(db: any, uid: string, plain: string): Promise<void> {
   const encrypted = encryptPassword(plain); // lança sem chave, antes de qualquer escrita
+  decryptedCache.delete(db);
   await db.collection(PASSWORD_VAULT_COLLECTION).doc(uid).set(
     { senha: encrypted, atualizadoEm: new Date().toISOString() },
     { merge: true },
@@ -180,9 +181,21 @@ export interface DecryptedPasswords {
  * Falha por registro (chave errada/adulteração) vira erro daquele
  * cliente, sem derrubar a lista inteira.
  */
+// Cache curto da leitura completa: o painel recarrega a lista de
+// clientes periodicamente e cada carga lia a coleção credenciais
+// inteira (N leituras). 60s + invalidação em storeUserPassword.
+const decryptedCache = new WeakMap<object, { at: number; value: DecryptedPasswords }>();
+const DECRYPTED_CACHE_MS = 60_000;
+
+export function invalidateDecryptedPasswordsCache(db: any): void {
+  if (db && (typeof db === "object" || typeof db === "function")) decryptedCache.delete(db);
+}
+
 export async function readAllDecryptedPasswords(db: any): Promise<DecryptedPasswords> {
   const key = getPasswordEncryptionKey();
   if (!key) throw new PasswordVaultUnavailableError();
+  const cached = decryptedCache.get(db);
+  if (cached && Date.now() - cached.at < DECRYPTED_CACHE_MS) return cached.value;
   const snap = await db.collection(PASSWORD_VAULT_COLLECTION).get();
   const passwords: Record<string, string> = {};
   const errors: Record<string, string> = {};
@@ -195,5 +208,7 @@ export async function readAllDecryptedPasswords(db: any): Promise<DecryptedPassw
       errors[docSnap.id] = "Não foi possível descriptografar (chave incorreta ou registro adulterado).";
     }
   }
-  return { passwords, errors };
+  const value = { passwords, errors };
+  decryptedCache.set(db, { at: Date.now(), value });
+  return value;
 }

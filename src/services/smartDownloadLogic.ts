@@ -149,6 +149,8 @@ export interface SmartDownloadSeed {
   blobSize?: number;
   isAnime?: boolean;
   audio?: "dub" | "leg" | "unknown";
+  certification?: string;
+  adult?: boolean;
 }
 
 export interface SmartPlanDownloadItem {
@@ -166,6 +168,8 @@ export interface SmartPlanDownloadItem {
   quality?: string;
   isAnime?: boolean;
   audio?: "dub" | "leg" | "unknown";
+  certification?: string;
+  adult?: boolean;
   /** Quando o download foi pedido (apagar-assistido só apaga conclusão
    *  POSTERIOR ao download: re-baixar p/ reassistir não some na hora). */
   timestamp?: number;
@@ -287,6 +291,8 @@ export function planSmartDownloads(input: {
         blobSize: item.blobSize,
         isAnime: item.isAnime,
         audio: item.audio,
+        certification: item.certification,
+        adult: item.adult,
       };
     }
   }
@@ -373,6 +379,8 @@ export interface TravelQueueItem {
   quality?: string;
   isAnime?: boolean;
   audio?: "dub" | "leg" | "unknown";
+  certification?: string;
+  adult?: boolean;
   addedAt: number;
   /** Validade em dias escolhida para este item. */
   validityDays: number;
@@ -423,6 +431,8 @@ export function planTravelQueue(input: {
   /** id -> tem blob offline pronto. */
   offlineReady: Record<string, boolean>;
   downloadingId?: string | null;
+  /** TODOS os downloads ativos (2 slots): o 2º também é protegido. */
+  downloadingIds?: ReadonlySet<string>;
   now: number;
 }): TravelPlan {
   const plan: TravelPlan = { expireIds: [], warnIds: [], renewIds: [], pendingIds: [] };
@@ -432,7 +442,7 @@ export function planTravelQueue(input: {
       item,
       input.now,
       hasBlob,
-      input.downloadingId === item.id,
+      input.downloadingId === item.id || (input.downloadingIds?.has(item.id) ?? false),
     );
     if (status === "expired") {
       if (hasBlob) plan.expireIds.push(item.id);
@@ -477,6 +487,8 @@ export function normalizeTravelQueue(raw: unknown): TravelQueueItem[] {
       quality: typeof item.quality === "string" ? item.quality : undefined,
       isAnime: item.isAnime === true ? true : undefined,
       audio: item.audio === "dub" || item.audio === "leg" ? item.audio : undefined,
+      certification: typeof item.certification === "string" && item.certification ? item.certification : undefined,
+      adult: item.adult === true ? true : undefined,
       addedAt: Number(item.addedAt) > 0 ? Number(item.addedAt) : 0,
       validityDays:
         Number.isFinite(validityDays) && validityDays >= 1

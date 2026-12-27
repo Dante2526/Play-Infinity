@@ -54,5 +54,7 @@ test('click na raiz só acorda escondido ou reinicia em controle; foco reinicia'
 });
 
 test('interação na barra inferior reinicia o timer', () => {
-  assert.match(skin, /e\.stopPropagation\(\);\s*handleUserActivity\(\);\s*\}\}\s*>\s*\{\/\* LINHA DA TIMELINE/);
+  // Entre o onClick do container e a timeline mora a linha do título
+  // mobile (opção 3, 2026-12-26) — o contrato é o timer reiniciar.
+  assert.match(skin, /e\.stopPropagation\(\);\s*handleUserActivity\(\);\s*\}\}\s*>[\s\S]{0,2000}?\{?\/\* LINHA DA TIMELINE/);
 });

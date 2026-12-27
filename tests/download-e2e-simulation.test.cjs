@@ -227,11 +227,13 @@ test('plano de retry: conexão/stall no 0 rotaciona; com progresso e ticket espe
   assert.equal(dl.planDownloadRetry({ err: typeErr, attempt: 20, currentUrl: candidates[0], candidateUrls: candidates }), null);
   // TypeError de programação não é conexão: terminal, sem retry.
   assert.equal(dl.planDownloadRetry({ err: { name: 'TypeError' }, attempt: 0, currentUrl: candidates[0], candidateUrls: candidates }), null);
-  // Ticket vencido: 401 re-autoriza 1x na mesma cópia; 2º é terminal.
+  // Ticket vencido: 401 re-autoriza na mesma cópia com teto próprio
+  // de 2 renovações — attempt alto (stall anterior) não bloqueia.
   plan = dl.planDownloadRetry({ err: { name: 'DownloadHttpError', status: 401 }, attempt: 0, currentUrl: candidates[0], candidateUrls: candidates });
   assert.equal(plan.url, candidates[0]);
   assert.match(plan.label, /renovando/);
-  assert.equal(dl.planDownloadRetry({ err: { name: 'DownloadHttpError', status: 401 }, attempt: 1, currentUrl: candidates[0], candidateUrls: candidates }), null);
+  assert.ok(dl.planDownloadRetry({ err: { name: 'DownloadHttpError', status: 401 }, attempt: 5, currentUrl: candidates[0], candidateUrls: candidates, ticketRenewals: 1 }));
+  assert.equal(dl.planDownloadRetry({ err: { name: 'DownloadHttpError', status: 401 }, attempt: 5, currentUrl: candidates[0], candidateUrls: candidates, ticketRenewals: 2 }), null);
 });
 
 test('estado honesto: retrying é espera própria, sem fila/Reproduzir falso', () => {

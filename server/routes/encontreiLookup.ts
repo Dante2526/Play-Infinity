@@ -1,6 +1,7 @@
 /**
- * Endpoint de lookup duplo catálogo: vizer-catalog.json (PRIMÁRIO, mais episódios)
- *                                 + encontrei-catalog.json (FALLBACK, mais filmes)
+ * Endpoint de lookup duplo catálogo: encontrei-catalog.json (PRIMÁRIO,
+ * domínio estável, mais filmes) + vizer-catalog.json (DESCOBERTA:
+ * estreia/episódio fundo; domínio troca a cada poucos dias)
  * 
  * Em vez do frontend baixar 11MB+26MB de JSON, faz 1 request rápida:
  *   GET /api/encontrei-lookup?tmdb_id=299534&type=movie
@@ -16,8 +17,9 @@
  * 
  * Lookup order:
  *   1. Se refresh=1, pula direto pro resolver live (encontrei → vizer)
- *   2. Procura em vizer-catalog (mais episódios, prioridade)
- *   3. Se não achar, procura em encontrei-catalog (mais filmes)
+ *   2. Procura em encontrei-catalog (primário; empate de áudio fica nele)
+ *   3. Vizer completa o que falta (descoberta) e pode vencer só com
+ *      dublado provado contra legendado do primário
  *   4. Se não achar em nenhum catálogo, chama resolver live (encontrei → vizer)
  *   5. Se não achar em nenhum, retorna 200 com { error: "Não encontrado" }
  */
@@ -462,7 +464,7 @@ router.all("/api/check-playable-batch", async (req, res) => {
       const parts: PresenceEvidence[] = [evidenceFromPresence(presence)];
       let inIndex = parts[0].servers.length > 0;
       if (type === "movie") {
-        for (const entry of [getVizerMovieIndex().get(item.id), getEncontreiMovieIndex().get(item.id)]) {
+        for (const entry of [getEncontreiMovieIndex().get(item.id), getVizerMovieIndex().get(item.id)]) {
           if (entry) { inIndex = true; parts.push(evidenceFromCatalogEntry(entry)); }
         }
         const saimo = evidenceFromSaimoEntry(saimoStore?.findMovie(item.id));
@@ -471,7 +473,7 @@ router.all("/api/check-playable-batch", async (req, res) => {
           if (getAnidigitalStore()?.movieIndex.has(item.id)) inIndex = true;
         } catch { /* store indisponível */ }
       } else {
-        for (const entry of [getVizerEpisodeIndex().get(`${item.id}:${season}:${episode}`), getEncontreiEpisodeIndex().get(`${item.id}:${season}:${episode}`)]) {
+        for (const entry of [getEncontreiEpisodeIndex().get(`${item.id}:${season}:${episode}`), getVizerEpisodeIndex().get(`${item.id}:${season}:${episode}`)]) {
           if (entry) { inIndex = true; parts.push(evidenceFromCatalogEntry(entry)); }
         }
         // Temporada alvo presente no índice confirma a temporada nova mesmo
@@ -647,7 +649,7 @@ router.get("/api/encontrei-lookup", async (req, res) => {
     let result: any = null;
     
     if (type === "tv" || type === "series") {
-      // Lookup de episódio: PRIMEIRO vizer (mais eps), DEPOIS encontrei
+      // Lookup de episódio: Encontrei primário, Vizer descoberta (união local)
       const key = `${tmdbId}:${season}:${episode}`;
       
       const VIZER_ON_DEMAND_TTL = 24 * 60 * 60 * 1000;
@@ -726,7 +728,7 @@ router.get("/api/encontrei-lookup", async (req, res) => {
         }
       }
     } else {
-      // Lookup de filme: PRIMEIRO vizer, DEPOIS encontrei
+      // Lookup de filme: Encontrei primário, Vizer descoberta (união local)
       const VIZER_ON_DEMAND_TTL = 24 * 60 * 60 * 1000;
       const now = Date.now();
       
@@ -800,8 +802,26 @@ router.get("/api/encontrei-lookup", async (req, res) => {
     const saimoSources = buildDownloadSources(null, null,
       saimoDownloadEntry(tmdbId, type === "tv" || type === "series" ? "tv" : "movie", season, episode),
       { tmdbId, type: type === "tv" || type === "series" ? "tv" : "movie", season, episode });
-    if (result && saimoSources.length && !(result.download_sources || []).some((x: any) => x.provider === "saimo")) {
-      result.download_sources = [...(result.download_sources || []), ...saimoSources];
+    if (result) {
+      // Live/byse: resultado nasce só com campos soltos (mixdrop/
+      // streamtape) e download_sources só com Saimo — cliente que
+      // confia na lista descartava a cópia recém-achada. Funde tudo
+      // (dedupe provider+fileId), áudio por provedor quando provado.
+      const merged: any[] = [];
+      const seenSource = new Set<string>();
+      const pushSource = (provider: string, fileId: any, source: string, audio: any) => {
+        const clean = cleanCatalogFileId(fileId);
+        if (!clean || seenSource.has(`${provider}:${clean}`)) return;
+        seenSource.add(`${provider}:${clean}`);
+        merged.push({ provider, fileId: clean, source, audio: audio || "" });
+      };
+      for (const s of result.download_sources || []) pushSource(s.provider, s.fileId, s.source, s.audio);
+      pushSource("mixdrop", result.mixdrop, result.source || "live", result.server_audio?.mixdrop || result.audio);
+      pushSource("mixdrop", result.mixdrop_encontrei, "encontrei", result.server_audio?.mixdrop || result.audio);
+      pushSource("mixdrop", result.mixdrop_vizer, "vizer", result.server_audio?.mixdrop || result.audio);
+      pushSource("streamtape", result.streamtape, result.source || "live", result.server_audio?.streamtape || result.audio);
+      for (const s of saimoSources) pushSource(s.provider, s.fileId, s.source, s.audio);
+      if (merged.length) result.download_sources = merged;
     }
     if (!result) {
       const byse = (await getByseSources(tmdbId, type === 'tv' || type === 'series' ? season : undefined, type === 'tv' || type === 'series' ? episode : undefined, lookupName))[0];
@@ -857,120 +877,59 @@ router.get("/api/downloads-catalog", (req, res) => {
 
     const now = Date.now();
     if (!_downloadsCatalogCache || now >= _downloadsCatalogCache.expiresAt) {
-      // Junta filmes dos DOIS catálogos (vizer + encontrei), dedup por tmdbId
+      // Encontrei primário primeiro; Vizer só completa o que falta
+      // (descoberta/estreia e episódio fundo), dedup por tmdbId.
       const movieMap = new Map<number, { tmdbId: number; type: "movie"; mixdrop: string; audio: string }>();
-
-      // Vizer primeiro (SQLite se ativo, senão JSON bruto)
-      if (getVizerSqliteStore()) {
-        getVizerSqliteStore().movieIndex.forEachBaseWithMixdrop((m: any) => {
-          if (m.tmdb_id && m.servers?.mixdrop) {
-            const existing = movieMap.get(m.tmdb_id);
-            if (existing) existing.audio = mergeCatalogAudioLabel(existing.audio, m);
-            else movieMap.set(m.tmdb_id, {
-              tmdbId: m.tmdb_id,
-              type: "movie" as const,
-              mixdrop: m.servers.mixdrop,
-              audio: explicitCatalogAudioLabel(m)
-            });
-          }
+      const addMovie = (m: any) => {
+        if (!m.tmdb_id || !m.servers?.mixdrop) return;
+        const existing = movieMap.get(m.tmdb_id);
+        if (existing) existing.audio = mergeCatalogAudioLabel(existing.audio, m);
+        else movieMap.set(m.tmdb_id, {
+          tmdbId: m.tmdb_id,
+          type: "movie" as const,
+          mixdrop: m.servers.mixdrop,
+          audio: explicitCatalogAudioLabel(m)
         });
-      } else if (getVizerCatalog()) {
-        for (const m of getVizerCatalog().movies || []) {
-          if (m.tmdb_id && m.servers?.mixdrop) {
-            const existing = movieMap.get(m.tmdb_id);
-            if (existing) existing.audio = mergeCatalogAudioLabel(existing.audio, m);
-            else movieMap.set(m.tmdb_id, {
-              tmdbId: m.tmdb_id,
-              type: "movie" as const,
-              mixdrop: m.servers.mixdrop,
-              audio: explicitCatalogAudioLabel(m)
-            });
-          }
-        }
-      }
-      // Encontrei como fallback
+      };
       if (getEncontreiCatalog()) {
-        for (const m of getEncontreiCatalog().movies || []) {
-          if (m.tmdb_id && m.servers?.mixdrop) {
-            const existing = movieMap.get(m.tmdb_id);
-            if (existing) existing.audio = mergeCatalogAudioLabel(existing.audio, m);
-            else movieMap.set(m.tmdb_id, {
-              tmdbId: m.tmdb_id,
-              type: "movie" as const,
-              mixdrop: m.servers.mixdrop,
-              audio: explicitCatalogAudioLabel(m)
-            });
-          }
-        }
+        for (const m of getEncontreiCatalog().movies || []) addMovie(m);
+      }
+      if (getVizerSqliteStore()) {
+        getVizerSqliteStore().movieIndex.forEachBaseWithMixdrop(addMovie);
+      } else if (getVizerCatalog()) {
+        for (const m of getVizerCatalog().movies || []) addMovie(m);
       }
 
-      // Junta séries dos DOIS catálogos, dedup por tmdbId
+      // Séries: episódios do Encontrei contam primeiro; Vizer soma só
+      // episódio que o primário não tem (profundidade de catálogo).
       const seriesMap = new Map<number, { tmdbId: number; type: "series"; totalEpisodes: number; seasons: number[]; audio: string }>();
-
-      // Vizer
-      if (getVizerSqliteStore()) {
-        getVizerSqliteStore().episodeIndex.forEachBaseWithMixdrop((ep: any) => {
-          if (ep.tmdb_id && ep.servers?.mixdrop) {
-            const current = seriesMap.get(ep.tmdb_id) || {
-              tmdbId: ep.tmdb_id,
-              type: "series" as const,
-              totalEpisodes: 0,
-              seasons: [] as number[],
-              audio: explicitCatalogAudioLabel(ep)
-            };
-            current.audio = mergeCatalogAudioLabel(current.audio, ep);
-            current.totalEpisodes += 1;
-            if (ep.season && !current.seasons.includes(ep.season)) {
-              current.seasons.push(ep.season);
-            }
-            seriesMap.set(ep.tmdb_id, current);
-          }
-        });
-      } else if (getVizerCatalog()) {
-        for (const ep of getVizerCatalog().episodes || []) {
-          if (ep.tmdb_id && ep.servers?.mixdrop) {
-            const current = seriesMap.get(ep.tmdb_id) || {
-              tmdbId: ep.tmdb_id,
-              type: "series" as const,
-              totalEpisodes: 0,
-              seasons: [] as number[],
-              audio: explicitCatalogAudioLabel(ep)
-            };
-            current.audio = mergeCatalogAudioLabel(current.audio, ep);
-            current.totalEpisodes += 1;
-            if (ep.season && !current.seasons.includes(ep.season)) {
-              current.seasons.push(ep.season);
-            }
-            seriesMap.set(ep.tmdb_id, current);
-          }
+      const addEpisode = (ep: any, countIt: boolean) => {
+        if (!ep.tmdb_id || !ep.servers?.mixdrop) return;
+        const current = seriesMap.get(ep.tmdb_id) || {
+          tmdbId: ep.tmdb_id,
+          type: "series" as const,
+          totalEpisodes: 0,
+          seasons: [] as number[],
+          audio: explicitCatalogAudioLabel(ep)
+        };
+        current.audio = mergeCatalogAudioLabel(current.audio, ep);
+        if (countIt) {
+          current.totalEpisodes += 1;
+          if (ep.season && !current.seasons.includes(ep.season)) current.seasons.push(ep.season);
         }
-      }
-      // Encontrei (eps que não tem em vizer)
+        seriesMap.set(ep.tmdb_id, current);
+      };
       if (getEncontreiCatalog()) {
-        for (const ep of getEncontreiCatalog().episodes || []) {
-          if (ep.tmdb_id && ep.servers?.mixdrop) {
-            const existing = seriesMap.get(ep.tmdb_id);
-            if (existing) {
-              existing.audio = mergeCatalogAudioLabel(existing.audio, ep);
-              const key = `${ep.tmdb_id}:${ep.season}:${ep.episode}`;
-              const inVizer = getVizerEpisodeIndex().has(key);
-              if (!inVizer) {
-                existing.totalEpisodes += 1;
-                if (ep.season && !existing.seasons.includes(ep.season)) {
-                  existing.seasons.push(ep.season);
-                }
-              }
-            } else {
-              seriesMap.set(ep.tmdb_id, {
-                tmdbId: ep.tmdb_id,
-                type: "series" as const,
-                totalEpisodes: 1,
-                seasons: ep.season ? [ep.season] : [],
-                audio: explicitCatalogAudioLabel(ep)
-              });
-            }
-          }
-        }
+        for (const ep of getEncontreiCatalog().episodes || []) addEpisode(ep, true);
+      }
+      const addVizerEpisode = (ep: any) => {
+        const inEncontrei = getEncontreiEpisodeIndex().has(`${ep.tmdb_id}:${ep.season}:${ep.episode}`);
+        addEpisode(ep, !inEncontrei);
+      };
+      if (getVizerSqliteStore()) {
+        getVizerSqliteStore().episodeIndex.forEachBaseWithMixdrop(addVizerEpisode);
+      } else if (getVizerCatalog()) {
+        for (const ep of getVizerCatalog().episodes || []) addVizerEpisode(ep);
       }
 
       const movieItems = Array.from(movieMap.values());

@@ -32,7 +32,7 @@ export default function PrivacyPolicyPage() {
           <h1 className="text-2xl sm:text-3xl font-black tracking-tight text-white">Política de Privacidade</h1>
         </div>
         <p className="text-xs text-neutral-400 mb-8 pb-4 border-b border-white/10">
-          Última atualização: 27 de Outubro de 2026 • Documento Oficial Aberto ao Público
+          Última atualização: 26 de Dezembro de 2026 • Documento Oficial Aberto ao Público
         </p>
 
         <div className="space-y-6 text-neutral-300 text-sm sm:text-base leading-relaxed">
@@ -55,6 +55,7 @@ export default function PrivacyPolicyPage() {
             <ul className="list-disc pl-5 space-y-1 text-neutral-400 text-sm">
               <li><strong>Dados de Conta:</strong> Nome ou apelido de exibição, e-mail cadastrado e credencial de acesso.</li>
               <li><strong>Preferências e Progresso:</strong> Lista de títulos favoritados, episódios marcados como assistidos e ponto exato de reprodução (Continue Assistindo).</li>
+              <li><strong>Comandos de Voz (opcional):</strong> Se você conceder a permissão do microfone e ativar o controle por voz, o áudio captado enquanto o assistente estiver ligado (inclusive para detectar o chamado “Infinity”) é enviado para transcrição (serviço de reconhecimento de fala do Google ou do navegador/aparelho) e o texto resultante executa a ação pedida. O Play Infinity não grava nem armazena esse áudio. Sem microfone ou sem permissão, o app funciona normalmente pelo toque ou controle remoto, inclusive em TVs sem entrada de som.</li>
               <li><strong>Dados Técnicos Não-Sensíveis:</strong> Tipo de aparelho e registros transitórios de conectividade HLS estritamente necessários para o streaming.</li>
             </ul>
           </section>
@@ -75,7 +76,7 @@ export default function PrivacyPolicyPage() {
               4. Não Compartilhamento com Terceiros
             </h2>
             <p className="text-neutral-400">
-              <strong>Nós NÃO vendemos, alugamos, comercializamos nem compartilhamos</strong> quaisquer dados pessoais de nossos usuários com empresas de publicidade ou corretores de dados. Todo o tráfego transita por conexões criptografadas HTTPS/TLS.
+              <strong>Nós NÃO vendemos, alugamos, comercializamos nem compartilhamos</strong> quaisquer dados pessoais de nossos usuários com empresas de publicidade ou corretores de dados. A única exceção funcional é o áudio do comando de voz opcional, enviado ao serviço de transcrição apenas para converter a fala em texto, como descrito acima. Todo o tráfego transita por conexões criptografadas HTTPS/TLS.
             </p>
           </section>
 
@@ -85,7 +86,7 @@ export default function PrivacyPolicyPage() {
               5. Permissões do Aplicativo
             </h2>
             <p className="text-neutral-400">
-              O aplicativo solicita acesso à Internet para conexão de streaming e acesso ao armazenamento local para salvar preferências offline e downloads autorizados de assinantes Plus.
+              O aplicativo solicita acesso à Internet para conexão de streaming, acesso ao armazenamento local para salvar preferências offline e downloads autorizados de assinantes Plus, notificações para avisos de episódios novos e, de forma opcional, o microfone para o controle por voz. Negar o microfone não bloqueia nenhuma outra função do app.
             </p>
           </section>
 

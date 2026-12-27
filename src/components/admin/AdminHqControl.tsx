@@ -19,7 +19,7 @@ import { adminFetch } from "../../services/adminApi";
  * fontes de mangá (Jon/MangaLivre) e o teste de 30 min, troca de
  * domínio sem deploy e limpar cache. Fala só com
  * /api/admin/hq-control (requireAdminAuth no servidor); a config mora
- * em system_settings/hq_settings e vale em até ~15s nas rotas /api/hq.
+ * em system_settings/hq_settings e vale em até ~1min nas rotas /api/hq.
  * Backend antigo (sem os campos de mangá) não quebra: as fontes só
  * aparecem quando o status traz jonEnabled/mangaEnabled/domínios/health.
  */
@@ -349,19 +349,28 @@ export function AdminHqControl() {
               <BookOpen className="w-5 h-5" />
             </div>
             <h3 className="text-2xl font-bold text-white">Controle HQ Now e Mangás</h3>
-            {status && (
-              <span
-                className={`flex items-center gap-1.5 px-2 py-1 rounded-lg text-xs font-bold ${
-                  status.enabled ? "bg-emerald-500/20 text-emerald-400" : "bg-red-500/20 text-red-400"
-                }`}
-              >
-                {status.enabled ? <CheckCircle2 className="w-3.5 h-3.5" /> : <XCircle className="w-3.5 h-3.5" />}
-                {status.enabled ? "LIGADO" : "DESLIGADO"}
-              </span>
-            )}
+            {status && (() => {
+              // Sem leitura nenhuma (ex.: quota estourada) o "ligado" é
+              // só o padrão fail-open — badge não finge certeza.
+              const assumed = status.source === "default" && !!status.lastError;
+              return (
+                <span
+                  className={`flex items-center gap-1.5 px-2 py-1 rounded-lg text-xs font-bold ${
+                    assumed
+                      ? "bg-amber-500/20 text-amber-300"
+                      : status.enabled
+                        ? "bg-emerald-500/20 text-emerald-400"
+                        : "bg-red-500/20 text-red-400"
+                  }`}
+                >
+                  {assumed ? <AlertTriangle className="w-3.5 h-3.5" /> : status.enabled ? <CheckCircle2 className="w-3.5 h-3.5" /> : <XCircle className="w-3.5 h-3.5" />}
+                  {assumed ? "SEM LEITURA — PADRÃO LIGADO" : status.enabled ? "LIGADO" : "DESLIGADO"}
+                </span>
+              );
+            })()}
           </div>
           <p className="text-white/50 text-sm mt-2 ml-12">
-            Liga/desliga os quadrinhos, as fontes de mangá e o teste de 30 min, e troca os domínios sem deploy. Vale em até ~15s;
+            Liga/desliga os quadrinhos, as fontes de mangá e o teste de 30 min, e troca os domínios sem deploy. Vale em até ~1min;
             desligado, o app mostra “temporariamente indisponível” (ninguém lê página nem capa).
           </p>
         </div>

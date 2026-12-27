@@ -31,7 +31,7 @@ import {
 
 const TELEMETRY_DOC = "play_telemetry"; // system_settings/play_telemetry
 const FLUSH_INTERVAL_MS = 45_000;
-const SUMMARY_CACHE_MS = 20_000;
+const SUMMARY_CACHE_MS = 60_000;
 /** Dias mantidos no doc (hoje + histórico curto p/ contexto do painel). */
 const KEEP_DAYS = 7;
 
@@ -349,7 +349,7 @@ export async function recordSmokeResult(raw: unknown): Promise<SmokeResult | nul
 /** Atualiza o cache do doc compartilhado (dedup + TTL). Nunca lança. */
 export async function refreshPlayTelemetryShared(force = false): Promise<void> {
   if (!force && sharedCache && Date.now() - sharedCache.at < SUMMARY_CACHE_MS) return;
-  // Firestore fora: não tenta ler a cada poll do painel (1 tentativa/20s).
+  // Firestore fora: não tenta ler a cada poll do painel (1 tentativa/60s).
   if (!force && Date.now() - lastSharedRefreshAttemptAt < SUMMARY_CACHE_MS) return;
   if (sharedRefreshInFlight) return sharedRefreshInFlight;
   lastSharedRefreshAttemptAt = Date.now();

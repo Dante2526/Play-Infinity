@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { BookOpen, Check, Copy, Gift, Megaphone, Share2, Sparkles, Wrench, X } from "lucide-react";
+import { BookOpen, Check, Copy, Gift, Megaphone, Mic, Share2, Sparkles, Wrench, X } from "lucide-react";
 import { doc, getDoc, updateDoc } from "firebase/firestore";
 import { auth, db } from "../services/firebase";
 import { buildReferralLink, generateReferralCode } from "../services/referralService";
@@ -103,6 +103,7 @@ export function AppPopup({ uid, enabled, onOpenComics }: { uid: string | null; e
   const link = referralCode ? buildReferralLink(referralCode) : "";
   const Icon = isReferral ? Gift
     : isComics ? BookOpen
+    : current.template === "voice" ? Mic
     : current.template === "maintenance" ? Wrench
     : current.template === "plus" ? Sparkles
     : Megaphone;

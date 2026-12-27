@@ -213,8 +213,8 @@ test('MixDrop e StreamTape: cache-bust ?v=8 no MSE engine, load() e retomada/aut
   const mixdrop = fs.readFileSync(path.join(ROOT, 'server/routes/mixdrop.ts'), 'utf8');
   const streamtape = fs.readFileSync(path.join(ROOT, 'server/routes/streamtapeRoutes.ts'), 'utf8');
 
-  assert.match(mixdrop, /\/mp4-mse-engine\.js\?v=8/);
-  assert.match(streamtape, /\/mp4-mse-engine\.js\?v=8/);
+  assert.match(mixdrop, /\/mp4-mse-engine\.js\?v=9/);
+  assert.match(streamtape, /\/mp4-mse-engine\.js\?v=9/);
 
   assert.match(
     mixdrop,

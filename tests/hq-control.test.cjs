@@ -195,6 +195,39 @@ test('cache curto: relê só após TTL; falha depois usa último valor conhecido
   assert.match(s.lastError, /caiu/);
 });
 
+test('quota estourada: mensagem clara, backoff sem reler, último valor manda', async () => {
+  let nowMs = 2_000_000;
+  const db = fakeDb({ enabled: false });
+  const { service } = makeSettings(db, { now: () => nowMs, ttlMs: 60_000, errorBackoffMs: 300_000 });
+  assert.equal((await service.getSettings()).enabled, false);
+  nowMs += 61_000;
+  let gets = 0;
+  db.collection = () => ({ doc: () => ({ get: async () => { gets++; throw new Error('8 RESOURCE_EXHAUSTED: Quota exceeded.'); } }) });
+  const s = await service.getSettings();
+  assert.equal(s.enabled, false, 'desligado conhecido continua valendo na quota');
+  assert.equal(s.source, 'last-known');
+  assert.match(s.lastError, /Quota diária de leituras do Firestore estourada/);
+  assert.doesNotMatch(s.lastError, /RESOURCE_EXHAUSTED/);
+  nowMs += 120_000; // passou do TTL, dentro do backoff
+  await service.getSettings();
+  await service.getSettings();
+  assert.equal(gets, 1, 'backoff: nenhuma nova leitura com a quota morta');
+  nowMs += 181_000; // backoff vencido: tenta de novo
+  await service.getSettings();
+  assert.equal(gets, 2);
+
+  // Sem leitura nenhuma: padrão fail-open, mesmo backoff.
+  let now2 = 3_000_000;
+  const db2 = fakeDb(null, { getError: '8 RESOURCE_EXHAUSTED: Quota exceeded.' });
+  const fresh = makeSettings(db2, { now: () => now2, ttlMs: 60_000, errorBackoffMs: 300_000 });
+  const s2 = await fresh.service.getSettings();
+  assert.equal(s2.enabled, true);
+  assert.equal(s2.source, 'default');
+  now2 += 120_000;
+  await fresh.service.getSettings();
+  assert.equal(db2.calls.get, 1, 'sem valor bom também não martela');
+});
+
 test('updateSettings: grava merge com ator, aplica env e limpa metadados na troca de domínio', async () => {
   const db = fakeDb(null);
   const { service, applied, cleared } = makeSettings(db);

@@ -13,7 +13,9 @@ import {
   ChevronLeft,
   ChevronRight,
   Crown,
+  ListOrdered,
   Loader2,
+  MessageCircle,
   Minus,
   Plus,
   RefreshCw,
@@ -49,6 +51,17 @@ import {
   type FocalPoint,
   type FocalRect,
 } from "../services/hqReaderZoom";
+import {
+  balloonIndexAt,
+  balloonStorageKey,
+  balloonTapZone,
+  type BalloonTapZone,
+  detectBalloonsInImage,
+  moveBalloon,
+  parseStoredBalloons,
+  type HqBalloon,
+} from "../services/hqBalloonMode";
+import { HqBalloonFocus, HqBalloonReorder } from "../components/HqBalloonMode";
 
 type HqId = string | number;
 /** Fonte do item: HQ Now (quadrinhos) ou Jon/MangaLivre (mangás). */
@@ -481,6 +494,21 @@ function Reader({
   const [turnDirection, setTurnDirection] = useState<1 | -1>(1);
   const [turnSeq, setTurnSeq] = useState(0);
   const [dragX, setDragX] = useState(0);
+  // Modo balão: zoom no balão de fala, ordem de leitura e
+  // reorganizar (igual ao app de referência do Near). Detecção nos
+  // pixels da página; toque fora de balão achado cria um manual.
+  const [balloonMode, setBalloonMode] = useState(false);
+  const [balloons, setBalloons] = useState<HqBalloon[]>([]);
+  const [balloonIndex, setBalloonIndex] = useState(0);
+  const [balloonFocus, setBalloonFocus] = useState(false);
+  const [balloonReorder, setBalloonReorder] = useState(false);
+  const [balloonScanning, setBalloonScanning] = useState(false);
+  const balloonModeRef = useRef(false);
+  balloonModeRef.current = balloonMode;
+  const balloonCacheRef = useRef(new Map<number, HqBalloon[]>());
+  const balloonPendingRef = useRef<"first" | "last" | null>(null);
+  const balloonScanSeqRef = useRef(0);
+  const balloonTapPendingRef = useRef<{ page: number; fx: number; fy: number; zone: BalloonTapZone } | null>(null);
 
   useEffect(() => {
     if (!session.accessUntil) return;
@@ -688,6 +716,13 @@ function Reader({
     setZoom(1);
     setPageErrors({});
     setDragX(0);
+    setBalloonMode(false);
+    setBalloons([]);
+    setBalloonIndex(0);
+    setBalloonFocus(false);
+    setBalloonReorder(false);
+    balloonCacheRef.current.clear();
+    balloonPendingRef.current = null;
     pageRefs.current = [];
     initialScrollDoneRef.current = false;
     scrollRef.current?.scrollTo({ top: 0, left: 0 });
@@ -803,12 +838,202 @@ function Reader({
     root.scrollBy({ top: direction * root.clientHeight * 0.85, behavior: "smooth" });
   }, [goToPage]);
 
+  // --- Modo balão ---
+  const balloonRtl = session.kind === "manga" || chapter.kind === "manga";
+  const persistBalloons = useCallback((page: number, list: HqBalloon[]) => {
+    balloonCacheRef.current.set(page, list);
+    try {
+      window.localStorage.setItem(
+        balloonStorageKey(session.uid, session.profileId, chapter.id, page),
+        JSON.stringify(list),
+      );
+    } catch {
+      // Sem storage, a ordem vale nesta leitura.
+    }
+  }, [chapter.id, session.profileId, session.uid]);
+
+  const applyBalloons = useCallback((page: number, list: HqBalloon[]) => {
+    setBalloons(list);
+    const pendingTap = balloonTapPendingRef.current;
+    if (pendingTap && pendingTap.page === page) {
+      balloonTapPendingRef.current = null;
+      const hit = balloonIndexAt(list, pendingTap.fx, pendingTap.fy);
+      // Direita começa no primeiro, esquerda volta pro último da
+      // página; acertar um balão abre direto nele.
+      setBalloonIndex(hit >= 0 ? hit : pendingTap.zone === "left" ? Math.max(0, list.length - 1) : 0);
+      setBalloonFocus(true);
+      return;
+    }
+    if (balloonPendingRef.current === "last") setBalloonIndex(Math.max(0, list.length - 1));
+    else if (balloonPendingRef.current === "first") setBalloonIndex(0);
+    else setBalloonIndex((value) => Math.min(value, Math.max(0, list.length - 1)));
+    balloonPendingRef.current = null;
+  }, []);
+
+  const loadBalloons = useCallback(async (page: number) => {
+    const src = pages[page];
+    if (!src) { applyBalloons(page, []); return; }
+    {
+      const cached = balloonCacheRef.current.get(page);
+      if (cached) { applyBalloons(page, cached); return; }
+      try {
+        const stored = parseStoredBalloons(window.localStorage.getItem(
+          balloonStorageKey(session.uid, session.profileId, chapter.id, page),
+        ));
+        if (stored) {
+          balloonCacheRef.current.set(page, stored);
+          applyBalloons(page, stored);
+          return;
+        }
+      } catch {
+        // Storage indisponível: escaneia.
+      }
+    }
+    const seq = ++balloonScanSeqRef.current;
+    setBalloonScanning(true);
+    const detected = await detectBalloonsInImage(src, balloonRtl);
+    if (seq !== balloonScanSeqRef.current) return;
+    setBalloonScanning(false);
+    const list = detected ?? [];
+    balloonCacheRef.current.set(page, list);
+    applyBalloons(page, list);
+  }, [applyBalloons, balloonRtl, chapter.id, pages, session.profileId, session.uid]);
+
+  useEffect(() => {
+    if (!balloonMode) return;
+    void loadBalloons(currentPage);
+  }, [balloonMode, currentPage, loadBalloons]);
+
+  const toggleBalloonMode = useCallback(() => {
+    setBalloonMode((value) => {
+      if (value) {
+        setBalloonFocus(false);
+        setBalloonReorder(false);
+      }
+      return !value;
+    });
+    showControls();
+  }, [showControls]);
+
+  const goBalloonPage = useCallback((page: number, pending: "first" | "last") => {
+    if (page < 0 || page > pageCount - 1) return;
+    balloonPendingRef.current = pending;
+    if (modeRef.current === "horizontal") {
+      goToPage(page);
+    } else {
+      setCurrentPage(page);
+      window.setTimeout(() => {
+        pageRefs.current[page]?.scrollIntoView({ block: "start" });
+      }, 60);
+    }
+    showControls();
+  }, [goToPage, pageCount, showControls]);
+
+  const nextBalloon = useCallback(() => {
+    if (balloonScanning) return; // toque durante a busca não pula a página
+    showControls();
+    if (balloonIndex < balloons.length - 1) {
+      setBalloonIndex(balloonIndex + 1);
+      setBalloonFocus(true);
+    } else if (currentPage < pageCount - 1) {
+      setBalloonFocus(true);
+      goBalloonPage(currentPage + 1, "first");
+    }
+  }, [balloonIndex, balloonScanning, balloons.length, currentPage, goBalloonPage, pageCount, showControls]);
+
+  const prevBalloon = useCallback(() => {
+    showControls();
+    if (balloonIndex > 0) {
+      setBalloonIndex(balloonIndex - 1);
+      setBalloonFocus(true);
+    } else if (currentPage > 0) {
+      setBalloonFocus(true);
+      goBalloonPage(currentPage - 1, "last");
+    }
+  }, [balloonIndex, currentPage, goBalloonPage, showControls]);
+
+  const handleBalloonTap = useCallback((clientX: number, clientY: number) => {
+    // Zonas da tela (pedido do Near): direita avança/começa,
+    // esquerda volta e meio só fecha o zoom (no HqBalloonFocus).
+    // Fora do zoom, acertar um balão abre direto nele em qualquer
+    // zona; meio fora de balão não começa nem fecha o modo.
+    const zone = balloonTapZone(clientX, window.innerWidth);
+    const startSequence = (hit: number) => {
+      if (balloons.length === 0) {
+        if (balloonScanning) {
+          if (zone !== "center") {
+            balloonTapPendingRef.current = { page: currentPageRef.current, fx: -1, fy: -1, zone };
+            setBalloonFocus(true);
+          }
+        } else if (zone === "right") {
+          nextBalloon();
+        } else if (zone === "left") {
+          prevBalloon();
+        }
+      } else if (hit >= 0) {
+        setBalloonIndex(hit);
+        setBalloonFocus(true);
+      } else if (zone === "right") {
+        // Lateral/fora da página na direita: começa do mesmo jeito.
+        setBalloonIndex(Math.min(balloonIndex, balloons.length - 1));
+        setBalloonFocus(true);
+      } else if (zone === "left") {
+        prevBalloon();
+      }
+      showControls();
+    };
+    const candidates = modeRef.current === "horizontal"
+      ? [{ page: currentPageRef.current, node: horizontalPageRef.current }]
+      : pageRefs.current.map((node, page) => ({ page, node }));
+    for (const { page, node } of candidates) {
+      if (!node) continue;
+      const img = node.querySelector("img");
+      if (!img) continue;
+      const box = img.getBoundingClientRect();
+      const rect = displayedImageRect(
+        { left: box.left, top: box.top, width: box.width, height: box.height },
+        img.naturalWidth,
+        img.naturalHeight,
+      );
+      if (clientX < rect.left || clientX > rect.left + rect.width ||
+          clientY < rect.top || clientY > rect.top + rect.height) continue;
+      const fx = (clientX - rect.left) / rect.width;
+      const fy = (clientY - rect.top) / rect.height;
+      if (page !== currentPageRef.current) {
+        balloonTapPendingRef.current = { page, fx, fy, zone };
+        setCurrentPage(page);
+        return;
+      }
+      startSequence(balloonIndexAt(balloons, fx, fy));
+      return;
+    }
+    startSequence(-1);
+  }, [balloonIndex, balloonScanning, balloons, nextBalloon, prevBalloon, showControls]);
+  const balloonTapRef = useRef(handleBalloonTap);
+  balloonTapRef.current = handleBalloonTap;
+
+
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       showControls();
-      if (event.key === "Escape") {
+      if (event.key === "Escape" && balloonReorder) {
+        event.preventDefault();
+        setBalloonReorder(false);
+      } else if (event.key === "Escape" && balloonFocus) {
+        event.preventDefault();
+        setBalloonFocus(false);
+      } else if (event.key === "Escape" && balloonMode) {
+        event.preventDefault();
+        setBalloonMode(false);
+      } else if (event.key === "Escape") {
         event.preventDefault();
         onClose();
+      } else if (balloonMode && ["ArrowRight", "ArrowDown", "PageDown", " "].includes(event.key)) {
+        event.preventDefault();
+        nextBalloon();
+      } else if (balloonMode && ["ArrowLeft", "ArrowUp", "PageUp"].includes(event.key)) {
+        event.preventDefault();
+        prevBalloon();
       } else if (["ArrowDown", "ArrowRight", "PageDown", " "].includes(event.key)) {
         event.preventDefault();
         scrollByScreen(1);
@@ -823,7 +1048,7 @@ function Reader({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [onClose, scrollByScreen, showControls, zoomBy]);
+  }, [balloonFocus, balloonMode, balloonReorder, nextBalloon, onClose, prevBalloon, scrollByScreen, showControls, zoomBy]);
 
   // Pinça de verdade: listener nativo NÃO passivo. O onTouchMove do
   // React é passivo no Chrome e o scroll nativo roubava o gesto de
@@ -907,6 +1132,10 @@ function Reader({
   }, [applyFocal, captureFocalAt, clampZoom, effectiveZoom, queueZoomWithFocal]);
 
   const handleTap = useCallback((x: number, y: number) => {
+    if (balloonModeRef.current) {
+      balloonTapRef.current(x, y);
+      return;
+    }
     const now = Date.now();
     const last = lastTapRef.current;
     if (last && now - last.at < 320 && Math.hypot(x - last.x, y - last.y) < 40) {
@@ -980,6 +1209,18 @@ function Reader({
             }`}
           />
         )}
+        {balloonMode && index === currentPage && (!horizontal || zoom > 1) && balloons.map((balloon, balloonPos) => (
+          <button
+            key={balloon.id}
+            type="button"
+            aria-label={`Ampliar balão ${balloonPos + 1}`}
+            onClick={() => { setBalloonIndex(balloonPos); setBalloonFocus(true); showControls(); }}
+            className={`absolute z-10 flex h-7 w-7 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full text-xs font-black text-white shadow-lg ring-2 focus-visible:outline-none focus-visible:ring-orange-300 cursor-pointer ${balloonPos === balloonIndex && balloonFocus ? "bg-orange-600 ring-white" : "bg-red-600/92 ring-white/80"}`}
+            style={{ left: `${(balloon.x + balloon.w / 2) * 100}%`, top: `${(balloon.y + balloon.h / 2) * 100}%` }}
+          >
+            {balloonPos + 1}
+          </button>
+        ))}
         <figcaption className="sr-only">Página {index + 1} de {pageCount}</figcaption>
       </figure>
     );
@@ -1030,6 +1271,16 @@ function Reader({
             ) : null}
           </p>
         </div>
+        <button
+          type="button"
+          aria-pressed={balloonMode}
+          aria-label="Modo balão: ampliar balões de fala"
+          title="Modo balão"
+          onClick={toggleBalloonMode}
+          className={`inline-flex min-h-11 shrink-0 items-center gap-1.5 rounded-full px-2.5 py-2 text-xs font-black focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 cursor-pointer ${balloonMode ? "bg-orange-600 text-white" : "bg-white/10 hover:bg-white/20"}`}
+        >
+          <MessageCircle className="h-4 w-4" /> <span className="hidden lg:inline">Balão</span>
+        </button>
         <div className="flex shrink-0 items-center gap-1" role="group" aria-label="Modo de leitura">
           <button
             type="button"
@@ -1051,6 +1302,18 @@ function Reader({
           >
             <Columns3 className="h-4 w-4" /> <span className="hidden lg:inline">Horizontal</span>
           </button>
+          {balloonMode && (
+            <button
+              type="button"
+              aria-label="Reorganizar ordem dos balões"
+              title="Reorganizar balões"
+              disabled={balloons.length === 0}
+              onClick={() => { setBalloonFocus(false); setBalloonReorder(true); showControls(); }}
+              className="inline-flex min-h-11 items-center gap-1.5 rounded-full bg-white/10 px-2.5 py-2 text-xs font-black enabled:hover:bg-white/20 disabled:opacity-35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 cursor-pointer"
+            >
+              <ListOrdered className="h-4 w-4" /> <span className="hidden lg:inline">Reorganizar</span>
+            </button>
+          )}
         </div>
         <div className="flex shrink-0 items-center gap-1" aria-label="Zoom do leitor">
           <button type="button" aria-label="Diminuir zoom" onClick={() => { zoomBy(-0.25); showControls(); }} className="rounded-full bg-white/10 p-2.5 hover:bg-white/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 cursor-pointer">
@@ -1082,7 +1345,7 @@ function Reader({
         } ${mode === "horizontal" && zoom <= 1 ? "overflow-hidden" : "overflow-auto"}`}
         style={{ touchAction: mode === "horizontal" && zoom <= 1 ? "none" : "pan-x pan-y" }}
         onPointerDown={(event) => {
-          if (mode !== "horizontal" || zoom > 1 || event.pointerType === "mouse" && event.button !== 0) return;
+          if (balloonMode || mode !== "horizontal" || zoom > 1 || event.pointerType === "mouse" && event.button !== 0) return;
           swipeRef.current = { x: event.clientX, y: event.clientY, at: Date.now(), pointerId: event.pointerId };
         }}
         onPointerMove={(event) => {
@@ -1152,7 +1415,7 @@ function Reader({
             {pages.map((_, index) => renderPage(index, false))}
           </div>
         )}
-        {mode === "horizontal" && zoom <= 1 && (
+        {mode === "horizontal" && zoom <= 1 && !balloonMode && (
           <>
             <button
               type="button"
@@ -1175,6 +1438,20 @@ function Reader({
           </>
         )}
       </div>
+
+      {balloonMode && !balloonFocus && !balloonReorder && (
+        <div className="pointer-events-none absolute inset-x-0 bottom-24 z-20 flex justify-center px-3" role="group" aria-label="Modo balão">
+          <div className="flex max-w-full flex-wrap items-center justify-center gap-2 rounded-full bg-black/88 px-3 py-2 shadow-2xl ring-1 ring-white/15 backdrop-blur">
+            <span className="text-xs font-black text-white" aria-live="polite">
+              {balloonScanning
+                ? "Procurando balões…"
+                : balloons.length > 0
+                  ? `${balloons.length} balões · direita avança · esquerda volta · meio fecha`
+                  : "Direita avança · esquerda volta · meio fecha"}
+            </span>
+          </div>
+        </div>
+      )}
 
       <footer
         className={`absolute inset-x-0 bottom-0 z-20 border-t border-white/10 bg-black/90 px-3 pt-2 backdrop-blur transition duration-300 motion-reduce:transition-none sm:px-5 ${controlsClass} ${controlsVisible ? "" : "translate-y-3"}`}
@@ -1222,6 +1499,41 @@ function Reader({
           </button>
         </div>
       </footer>
+
+      {balloonMode && balloonFocus && !balloonReorder && pages[currentPage] && (
+        <HqBalloonFocus
+          src={pages[currentPage]}
+          balloons={balloons}
+          index={Math.min(balloonIndex, Math.max(0, balloons.length - 1))}
+          page={currentPage}
+          pageCount={pageCount}
+          scanning={balloonScanning}
+          onPrev={prevBalloon}
+          onNext={nextBalloon}
+          onClose={() => setBalloonFocus(false)}
+        />
+      )}
+      {balloonMode && balloonReorder && pages[currentPage] && (
+        <HqBalloonReorder
+          src={pages[currentPage]}
+          balloons={balloons}
+          index={balloonIndex}
+          onSelect={(itemIndex) => setBalloonIndex(itemIndex)}
+          onMove={(from, to) => {
+            const next = moveBalloon(balloons, from, to);
+            persistBalloons(currentPage, next);
+            setBalloons(next);
+            setBalloonIndex(to);
+          }}
+          onRemove={(itemIndex) => {
+            const next = balloons.filter((_, pos) => pos !== itemIndex);
+            persistBalloons(currentPage, next);
+            setBalloons(next);
+            setBalloonIndex(Math.max(0, Math.min(balloonIndex, next.length - 1)));
+          }}
+          onClose={() => setBalloonReorder(false)}
+        />
+      )}
     </div>
   );
 }

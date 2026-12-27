@@ -198,10 +198,10 @@ streamtapeRouter.get("/api/download", async (req: Request, res: Response, next) 
   }
   const filename = String(req.query.filename || "video.mp4").trim() || "video.mp4";
   const safeFilename = filename.replace(/[^\w\.\- ]/g, "_").substring(0, 200);
-  res.setHeader("Content-Disposition", `attachment; filename="${safeFilename}"`);
   await proxyStreamtapeMedia(req, res, {
     url: directUrl,
     fileId,
+    downloadFilename: safeFilename,
     refresh: (id) => resolveStreamTapeToken(id, true),
     invalidate: invalidateStreamTapeToken,
   });
@@ -276,7 +276,7 @@ streamtapeRouter.get("/api/streamtape-proxy-iframe", async (req: Request, res: R
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
-  <script src="/mp4-mse-engine.js?v=8"></script>
+  <script src="/mp4-mse-engine.js?v=9"></script>
   <style>
     body, html { margin: 0; padding: 0; background: #000; overflow: hidden; width: 100%; height: 100%; }
     #container { width: 100%; height: 100%; position: relative; }
@@ -668,6 +668,9 @@ streamtapeRouter.get("/api/streamtape-proxy-iframe", async (req: Request, res: R
           // duplicava o diagnóstico e recarregava o src por cima da
           // carga que esta chamada ainda ia iniciar.
           window.__piMseNative = true;
+          // loadedmetadata nativo manda status imediato (sem lag de
+          // até 2,1s do intervalo pausado comendo a graça do modal).
+          readySent = false;
           // Troca de fonte invalida o abort-retry da fase MSE
           // (rodada 13, irmão do MixDrop): retry velho não dispara
           // no loadeddata/canplay nativo carregando retries da
@@ -1008,6 +1011,7 @@ streamtapeRouter.get("/api/streamtape-proxy-iframe", async (req: Request, res: R
           }
         }
         if (d.type === "SEEK" && v && typeof d.targetTime === "number") {
+          if (d.resumePlay) { userPaused = false; recovery.setPaused(false); }
           var seekTarget = clampSeekTarget(d.targetTime, v.duration);
           recovery.seek(seekTarget);
           // Seek explícito supersede a retomada mesmo pousando já:
@@ -1017,20 +1021,24 @@ streamtapeRouter.get("/api/streamtape-proxy-iframe", async (req: Request, res: R
           appliedInitial = v.readyState >= 1;
           if (v.readyState >= 1) {
             v.currentTime = seekTarget;
+            if (d.resumePlay && v.paused) playWithMutedFallback(true);
             sendStatus();
           }
         }
         if (d.type === "SEEK_ABSOLUTE" && v && typeof d.time === "number") {
+          if (d.resumePlay) { userPaused = false; recovery.setPaused(false); }
           var absTarget = clampSeekTarget(d.time, v.duration);
           recovery.seek(absTarget);
           initialSeek = absTarget;
           appliedInitial = v.readyState >= 1;
           if (v.readyState >= 1) {
             v.currentTime = absTarget;
+            if (d.resumePlay && v.paused) playWithMutedFallback(true);
             sendStatus();
           }
         }
         if (d.type === "SEEK_RELATIVE" && v && typeof d.seconds === "number") {
+          if (d.resumePlay) { userPaused = false; recovery.setPaused(false); }
           var relBase = v.readyState >= 1 ? (v.currentTime || 0) : (initialSeek || v.currentTime || 0);
           var relTarget = typeof d.time === "number" && isFinite(d.time)
           ? clampSeekTarget(d.time, v.duration)
@@ -1040,6 +1048,7 @@ streamtapeRouter.get("/api/streamtape-proxy-iframe", async (req: Request, res: R
           appliedInitial = v.readyState >= 1;
           if (v.readyState >= 1) {
             v.currentTime = relTarget;
+            if (d.resumePlay && v.paused) playWithMutedFallback(true);
           }
           sendStatus();
         }

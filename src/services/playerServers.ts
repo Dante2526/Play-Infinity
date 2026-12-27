@@ -73,6 +73,21 @@ export function serverBadgeForAudio(
   return parts.length ? parts.join(' • ') : undefined;
 }
 
+
+/**
+ * Carimba a sessão Saimo do modal numa URL pré-resolvida pelo health
+ * (que não pode carregar sessão: cache compartilhado entre clientes).
+ * Sem isto, pin MP4/heartbeat/renovação usam sessões distintas.
+ */
+export function withSaimoSessionParam(url: string, session: string | undefined): string {
+  if (!url || !session || !url.startsWith('/api/saimo-proxy-iframe')) return url;
+  try {
+    const parsed = new URL(url, 'https://local');
+    parsed.searchParams.set('session', session);
+    return parsed.pathname + parsed.search;
+  } catch { return url; }
+}
+
 export function buildPlayerServers({
   isSeries,
   isAnimeMedia,

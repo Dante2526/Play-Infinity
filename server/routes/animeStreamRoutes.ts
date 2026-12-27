@@ -763,6 +763,7 @@ export function animeUpstreamRangeHeader(
                         t = Math.max(0, Math.min(t, maxT));
                         if (art) art.currentTime = t;
                         else if (v) v.currentTime = t;
+                        if (e.data.resumePlay && v && v.paused) v.play().catch(function() {});
                         sendStatus();
                       }
                       break;
@@ -777,6 +778,7 @@ export function animeUpstreamRangeHeader(
                       if (!isNaN(tRel)) {
                         if (art) art.currentTime = tRel;
                         else if (v) v.currentTime = tRel;
+                        if (e.data.resumePlay && v && v.paused) v.play().catch(function() {});
                         sendStatus();
                       }
                       break;
@@ -1018,6 +1020,7 @@ export function animeUpstreamRangeHeader(
                         var t = typeof e.data.time === "number" ? e.data.time : e.data.targetTime;
                         if (typeof t === "number" && isFinite(t)) {
                           curTime = Math.max(0, t);
+                          if (e.data.resumePlay && isPaused) { isPaused = false; mountBlogger(); }
                           sendStatus();
                         }
                         break;
@@ -1028,6 +1031,7 @@ export function animeUpstreamRangeHeader(
                           : (Number.isFinite(deltaRel) ? curTime + deltaRel : NaN);
                         if (typeof tRel === "number" && isFinite(tRel)) {
                           curTime = Math.max(0, tRel);
+                          if (e.data.resumePlay && isPaused) { isPaused = false; mountBlogger(); }
                           sendStatus();
                         }
                         break;
@@ -1481,6 +1485,7 @@ export function animeUpstreamRangeHeader(
                           t = Math.max(0, Math.min(t, maxT));
                           if (art) art.currentTime = t;
                           else if (v) v.currentTime = t;
+                          if (e.data.resumePlay && v && v.paused) v.play().catch(function() {});
                           sendStatus();
                         }
                         break;
@@ -1495,6 +1500,7 @@ export function animeUpstreamRangeHeader(
                         if (!isNaN(tRel)) {
                           if (art) art.currentTime = tRel;
                           else if (v) v.currentTime = tRel;
+                          if (e.data.resumePlay && v && v.paused) v.play().catch(function() {});
                           sendStatus();
                         }
                         break;

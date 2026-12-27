@@ -21,6 +21,10 @@ export interface DownloadAvailability {
   /** Cópias/servidores alternativos p/ rotacionar num 502 (ordem já
    * respeita áudio: dublado antes de desconhecido antes de legendado). */
   downloadUrls?: string[];
+  /** Áudio provado da 1ª cópia (a que baixa primeiro). */
+  audio?: "dub" | "leg" | "unknown";
+  /** Áudio provado por URL candidata (rotação não lava o áudio). */
+  downloadCandidateAudios?: Record<string, "dub" | "leg" | "unknown">;
   fileName?: string;
 }
 
@@ -139,6 +143,10 @@ export interface DownloadRetryPlan {
   delayMs: number;
   label: string;
   rotated: boolean;
+  /** Renovação de ticket (401): contador próprio, teto 2. */
+  ticketRenewal?: boolean;
+  /** HTTP transitório com parcial: fica na cópia p/ reusar segmentos. */
+  partialHttpRetry?: boolean;
 }
 
 export function planDownloadRetry(input: {
@@ -150,18 +158,27 @@ export function planDownloadRetry(input: {
    *  cópia (parcial reusável); stall/conexão morta no 0 pode ser a
    *  fonte, não a rede do aparelho. */
   bytesReceived?: number;
+  /** Renovações de ticket já feitas neste download. */
+  ticketRenewals?: number;
+  /** Retries HTTP já feitos segurando o parcial nesta cópia. */
+  partialHttpRetries?: number;
+  /** Bytes REUSÁVEIS no parcial (chave casa c/ esta cópia). Sem
+   *  parcial reusável, bytesReceived da UI não segura a rotação. */
+  reusableBytes?: number;
 }): DownloadRetryPlan | null {
   const attempt = Number.isFinite(input.attempt) ? Math.max(0, Math.floor(input.attempt)) : 0;
   // Ticket vencido na fila/transferência longa: 401 na sonda/segmento
   // re-autoriza 1x na mesma cópia (parcial reusável); 2º 401 é terminal
   // e o próximo authorize expõe PLUS_REQUIRED se for plano.
   if ((input.err as any)?.name === "DownloadHttpError" &&
-      Number((input.err as any)?.status) === 401 && attempt === 0) {
+      Number((input.err as any)?.status) === 401 &&
+      (Number(input.ticketRenewals) || 0) < 2) {
     return {
       url: input.currentUrl,
       delayMs: 1000,
       label: "Autorização vencida — renovando e retomando…",
       rotated: false,
+      ticketRenewal: true,
     };
   }
   if (!isRetryableDownloadError(input.err)) return null;
@@ -169,7 +186,7 @@ export function planDownloadRetry(input: {
   const candidates = listed.includes(input.currentUrl) ? listed : [input.currentUrl, ...listed];
   const name = (input.err as any)?.name;
   const status = Number((input.err as any)?.status) || 0;
-  const isHttp = name === "DownloadHttpError";
+  const isHttp = name === "DownloadHttpError" && !(input.err as any)?.authorizationUnavailable;
   if (!isHttp) {
     if (attempt >= DOWNLOAD_STALL_MAX_RETRIES) return null;
     // Conexão interrompida (TypeError: reset/mismatch do corpo),
@@ -181,7 +198,7 @@ export function planDownloadRetry(input: {
     // longa na última (decisão do dono: aguardar a rede voltar).
     // Falha de AUTORIZAÇÃO (ticket) é do endpoint comum a todas as
     // fontes: rotacionar não muda nada, espera na mesma.
-    const authorizationNetwork = Boolean((input.err as any)?.authorizationNetwork);
+    const authorizationNetwork = Boolean((input.err as any)?.authorizationNetwork || (input.err as any)?.authorizationUnavailable);
     const sourceSuspect = !authorizationNetwork &&
       (name === "DownloadNetworkError" || name === "AbortError" ||
         (name === "DownloadStallError" && !(Number(input.bytesReceived) > 0)));
@@ -218,6 +235,19 @@ export function planDownloadRetry(input: {
     Math.max(2, candidates.length),
   );
   if (attempt >= maxRetries) return null;
+  // Parcial grande em RAM/segmentos: rotacionar joga fora centenas
+  // de MB. HTTP transitório com bytes fica na MESMA cópia (resume
+  // reusa segmentos) por até 2 retries; persistindo, aí rotaciona.
+  const reusable = input.reusableBytes === undefined ? Number(input.bytesReceived) : Number(input.reusableBytes);
+  if (reusable > 0 && (Number(input.partialHttpRetries) || 0) < 2) {
+    return {
+      url: input.currentUrl,
+      delayMs: Math.min(30_000, 5_000 * 2 ** (Number(input.partialHttpRetries) || 0)),
+      label: `Servidor respondeu ${status || "erro"} — retomando de onde parou…`,
+      rotated: false,
+      partialHttpRetry: true,
+    };
+  }
   const currentIndex = Math.max(0, candidates.indexOf(input.currentUrl));
   const nextUrl = candidates[(currentIndex + 1) % candidates.length] || input.currentUrl;
   const rotated = nextUrl !== input.currentUrl;
@@ -967,6 +997,8 @@ export interface DownloadTransferResult {
   connections: number;
   rangeSupported: boolean;
   reusedBytes: number;
+  /** Áudio que o servidor declarou servir (Saimo leg fallback). */
+  servedAudio?: "dub" | "leg" | "unknown";
 }
 
 function headFromChunks(chunks: Uint8Array[]): Uint8Array | null {
@@ -1098,7 +1130,7 @@ export async function fetchDownloadBody(input: {
   fetchFn?: typeof fetch;
   effectiveType?: string;
   saveData?: boolean;
-  beforeBody?: (info: { totalBytes: number; contentType: string | null }) => Promise<boolean>;
+  beforeBody?: (info: { totalBytes: number; contentType: string | null; servedAudio?: "dub" | "leg" | "unknown" }) => Promise<boolean | string>;
   onProgress?: (receivedBytes: number, totalBytes: number) => void;
 }): Promise<DownloadTransferResult | null> {
   const fetchFn = input.fetchFn || fetch;
@@ -1115,11 +1147,21 @@ export async function fetchDownloadBody(input: {
     throw downloadHttpError(probe.status);
   }
   const contentType = probe.headers.get("Content-Type");
+  const servedAudioHeader = probe.headers.get("X-PlayInfinity-Saimo-Audio");
+  const servedAudio = servedAudioHeader === "leg" ? "leg" as const
+    : servedAudioHeader === "dub" ? "dub" as const : undefined;
   const encoded = Boolean(probe.headers.get("Content-Encoding"));
+  let fetchUrl = input.url;
+  const runBeforeBody = async (info: { totalBytes: number; contentType: string | null; servedAudio?: "dub" | "leg" | "unknown" }) => {
+    if (!input.beforeBody) return true;
+    const verdict = await input.beforeBody(info);
+    if (typeof verdict === "string" && verdict) fetchUrl = verdict;
+    return Boolean(verdict);
+  };
 
   if (probe.status !== 206) {
     const totalBytes = encoded ? 0 : parseInt(probe.headers.get("Content-Length") || "0", 10) || 0;
-    if (input.beforeBody && !(await input.beforeBody({ totalBytes, contentType }))) {
+    if (!(await runBeforeBody({ totalBytes, contentType, servedAudio }))) {
       try { await probe.body?.cancel(); } catch {}
       return null;
     }
@@ -1146,6 +1188,7 @@ export async function fetchDownloadBody(input: {
       connections: 1,
       rangeSupported: false,
       reusedBytes: 0,
+      servedAudio,
     };
   }
 
@@ -1156,13 +1199,13 @@ export async function fetchDownloadBody(input: {
   // 206 sem total: segmentos sequenciais até vir curto/416. Paralelo
   // sem saber onde o arquivo termina montaria buraco, não velocidade.
   if (probeRange.total === null) {
-    if (input.beforeBody && !(await input.beforeBody({ totalBytes: 0, contentType }))) return null;
+    if (!(await runBeforeBody({ totalBytes: 0, contentType, servedAudio }))) return null;
     const chunks: Uint8Array[] = [];
     let received = 0;
     for (let start = 0; ; start += DOWNLOAD_SEGMENT_BYTES) {
       const end = start + DOWNLOAD_SEGMENT_BYTES - 1;
       const response = await fetchDownloadRange({
-        fetchFn, url: input.url, signal: input.signal, range: `bytes=${start}-${end}`,
+        fetchFn, url: fetchUrl, signal: input.signal, range: `bytes=${start}-${end}`,
       });
       if (response.status === 416 && start > 0) break;
       if (response.status !== 206) {
@@ -1198,11 +1241,12 @@ export async function fetchDownloadBody(input: {
       connections: 1,
       rangeSupported: true,
       reusedBytes: 0,
+      servedAudio,
     };
   }
 
   const totalBytes = probeRange.total;
-  if (input.beforeBody && !(await input.beforeBody({ totalBytes, contentType }))) return null;
+  if (!(await runBeforeBody({ totalBytes, contentType, servedAudio }))) return null;
   const segments = planDownloadSegments(totalBytes);
   // Parcial só reusa com MESMA fonte+áudio (chave canônica, sem o
   // ticket que muda a cada retry), mesmo tamanho total e mesmo
@@ -1270,7 +1314,7 @@ export async function fetchDownloadBody(input: {
         const start = segment.start + state.bytes;
         const response = await fetchDownloadRange({
           fetchFn,
-          url: input.url,
+          url: fetchUrl,
           signal: failureController.signal,
           range: `bytes=${start}-${segment.end}`,
         });
@@ -1353,6 +1397,7 @@ export async function fetchDownloadBody(input: {
     connections,
     rangeSupported: true,
     reusedBytes,
+    servedAudio,
   };
 }
 
@@ -1869,12 +1914,19 @@ export function downloadAudioRank(audio: string | undefined | null): number {
  * StreamTape vai como `streamtape:<fileId>` — a rota /api/download
  * dele exige o mesmo ticket Plus (nada de stream aberto).
  */
-export function buildDownloadCandidateUrls(
+export function downloadAudioKind(audio: string | undefined | null): "dub" | "leg" | "unknown" {
+  const rank = downloadAudioRank(audio);
+  return rank === 0 ? "dub" : rank === 2 ? "leg" : "unknown";
+}
+
+export interface DownloadCandidate { url: string; audio: "dub" | "leg" | "unknown" }
+
+export function buildDownloadCandidates(
   data: EncontreiResult | null | undefined,
   fileName: string,
   apiBase: string,
   speedByProvider?: DownloadProviderSpeeds,
-): string[] {
+): DownloadCandidate[] {
   if (!data) return [];
   const raw: Array<{ provider: "mixdrop" | "streamtape" | "saimo"; fileId: string; audio: string; order: number }> = [];
   const push = (provider: "mixdrop" | "streamtape" | "saimo", fileId: string | null | undefined, audio: string | undefined) => {
@@ -1886,14 +1938,15 @@ export function buildDownloadCandidateUrls(
     if (!valid) return;
     raw.push({ provider, fileId: clean, audio: audio || "", order: raw.length });
   };
+  // Lista E campos soltos: live com download_sources só-Saimo não
+  // pode esconder o MixDrop/StreamTape recém-achado (dedupe abaixo).
   if (data.download_sources?.length) {
     for (const source of data.download_sources) push(source.provider, source.fileId, source.audio);
-  } else {
-    push("mixdrop", data.mixdrop, data.server_audio?.mixdrop || data.audio);
-    push("mixdrop", data.mixdrop_encontrei, data.server_audio?.mixdrop || data.audio);
-    push("mixdrop", data.mixdrop_vizer, data.server_audio?.mixdrop || data.audio);
-    push("streamtape", data.streamtape, data.server_audio?.streamtape || data.audio);
   }
+  push("mixdrop", data.mixdrop, data.server_audio?.mixdrop || data.audio);
+  push("mixdrop", data.mixdrop_encontrei, data.server_audio?.mixdrop || data.audio);
+  push("mixdrop", data.mixdrop_vizer, data.server_audio?.mixdrop || data.audio);
+  push("streamtape", data.streamtape, data.server_audio?.streamtape || data.audio);
   const seen = new Set<string>();
   const speeds = speedByProvider ||
     (typeof readDownloadProviderSpeeds === "function" ? readDownloadProviderSpeeds() : {});
@@ -1918,8 +1971,20 @@ export function buildDownloadCandidateUrls(
       a.order - b.order)
     .map((c) => {
       const target = c.provider === "streamtape" ? `streamtape:${c.fileId}` : c.fileId;
-      return `${apiBase}/api/download?url=${encodeURIComponent(target)}&filename=${encodeURIComponent(fileName)}`;
+      return {
+        url: `${apiBase}/api/download?url=${encodeURIComponent(target)}&filename=${encodeURIComponent(fileName)}`,
+        audio: downloadAudioKind(c.audio),
+      };
     });
+}
+
+export function buildDownloadCandidateUrls(
+  data: EncontreiResult | null | undefined,
+  fileName: string,
+  apiBase: string,
+  speedByProvider?: DownloadProviderSpeeds,
+): string[] {
+  return buildDownloadCandidates(data, fileName, apiBase, speedByProvider).map((c) => c.url);
 }
 
 function availabilityFromLookup(
@@ -1927,13 +1992,16 @@ function availabilityFromLookup(
   fileName: string,
 ): DownloadAvailability {
   const apiBase = getApiBaseUrl() || ORACLE_PROXY_BASE;
-  const downloadUrls = buildDownloadCandidateUrls(data, fileName, apiBase);
+  const candidates = buildDownloadCandidates(data, fileName, apiBase);
+  const downloadUrls = candidates.map((c) => c.url);
   if (!downloadUrls.length) return { available: false };
   return {
     available: true,
     mixdropUrl: data?.mixdrop || undefined,
     directDownloadUrl: downloadUrls[0],
     downloadUrls,
+    audio: candidates[0].audio,
+    downloadCandidateAudios: Object.fromEntries(candidates.map((c) => [c.url, c.audio])),
     fileName,
   };
 }
@@ -1947,7 +2015,7 @@ export async function checkMovieDownloadAvailability(
   opts?: { audio?: "dub" | "leg" | "unknown"; quality?: string },
 ): Promise<DownloadAvailability> {
   try {
-    const data = await findMovieByTmdbId(tmdbId);
+    const data = await findMovieByTmdbId(tmdbId, false, title);
     return availabilityFromLookup(data, sanitizeDownloadFileName(title, undefined, undefined, opts));
   } catch (err) {
     console.warn("[DownloadService] Erro ao verificar disponibilidade de filme:", err);
@@ -1966,7 +2034,7 @@ export async function checkEpisodeDownloadAvailability(
   opts?: { audio?: "dub" | "leg" | "unknown"; quality?: string },
 ): Promise<DownloadAvailability> {
   try {
-    const data = await findEpisode(tmdbId, season, episode);
+    const data = await findEpisode(tmdbId, season, episode, false, seriesTitle);
     return availabilityFromLookup(data, sanitizeDownloadFileName(seriesTitle, season, episode, opts));
   } catch (err) {
     console.warn("[DownloadService] Erro ao verificar disponibilidade de episódio:", err);
@@ -2233,7 +2301,7 @@ export async function probeDownloadPlayable(
 export const DOWNLOAD_PLUS_REQUIRED_EVENT = "playinfinity:download_plus_required";
 
 export type DownloadAuthorization =
-  | { ok: true; url: string }
+  | { ok: true; url: string; expiresAt?: number }
   | { ok: false; code: string; error: string };
 
 /** Endpoint de ticket + parâmetros a partir da URL de download. */
@@ -2297,6 +2365,7 @@ export async function authorizeDownloadUrl(
       return {
         ok: true,
         url: data.downloadUrl.startsWith("/") ? `${request.origin}${data.downloadUrl}` : data.downloadUrl,
+        expiresAt: Number(data.expiresAt) > 0 ? Number(data.expiresAt) : undefined,
       };
     }
     const code = typeof data?.code === "string" ? data.code : `HTTP_${response.status}`;
@@ -2335,6 +2404,12 @@ export function downloadAuthorizationErrorLabel(code: string): string {
  * na DownloadsPage com a skin Netflix — exatamente como o streaming.
  * OBS: por decisão de produto, o navegador NÃO recebe mais o arquivo bruto.
  */
+/** Sonda web pré-clique: só clica em cópia que responde mídia. */
+export function isWebDownloadProbeOk(status: number, contentType: string | null): boolean {
+  if (status !== 200 && status !== 206) return false;
+  return !/text\/html|application\/json/i.test(contentType || "");
+}
+
 export function triggerDirectDownload(
   url: string,
   fileName?: string,
@@ -2366,6 +2441,12 @@ export function triggerDirectDownload(
     preserveDownloadProgress?: boolean;
     /** Cópias/servidores alternativos p/ rotacionar num 502. */
     downloadUrls?: string[];
+    downloadCandidateAudios?: Record<string, "dub" | "leg" | "unknown">;
+    /** Interno: renovações de ticket / retries segurando parcial. */
+    ticketRenewals?: number;
+    partialHttpRetries?: number;
+    ticketRenewalBytes?: number;
+    partialHttpBytes?: number;
   }
 ): boolean {
   const intentValidNow = () => downloadIntentStillValid(
@@ -2414,10 +2495,35 @@ export function triggerDirectDownload(
     // ticket registra "external" e clica — sem direito, nada de
     // registro fingindo download e o card do Plus abre pelo evento.
     void (async () => {
-      const authorized = await authorizeDownloadUrl(url, { automatic: meta?.automatic });
-      if (authorized.ok === false) {
-        console.warn(`[downloadService] Download não autorizado (${authorized.code}): ${authorized.error}`);
+      // Fallback web: sonda 1 byte de cada cópia (ticket reusável,
+      // amarrado ao arquivo) e só clica na que responde mídia —
+      // 502 na primeira rotaciona em vez de baixar .mp4 de erro.
+      const candidates = [...new Set([url, ...(meta?.downloadUrls || [])].filter(Boolean))];
+      let authorized: DownloadAuthorization | null = null;
+      let chosenUrl = url;
+      for (const candidate of candidates) {
+        const attempt = await authorizeDownloadUrl(candidate, { automatic: meta?.automatic });
+        if (attempt.ok === false) { authorized = attempt; break; }
+        try {
+          const probe = await fetch(attempt.url, { headers: { Range: "bytes=0-0" } });
+          const ok = isWebDownloadProbeOk(probe.status, probe.headers.get("Content-Type"));
+          try { await probe.body?.cancel(); } catch {}
+          if (ok) { authorized = attempt; chosenUrl = candidate; break; }
+          console.warn(`[downloadService] Cópia web respondeu ${probe.status}, tentando outra fonte…`);
+        } catch {
+          console.warn("[downloadService] Sonda web falhou, tentando outra fonte…");
+        }
+      }
+      if (!authorized || authorized.ok === false) {
+        if (authorized?.ok === false) {
+          console.warn(`[downloadService] Download não autorizado (${authorized.code}): ${authorized.error}`);
+        } else {
+          console.warn("[downloadService] Nenhuma cópia respondeu p/ download no navegador.");
+        }
         return;
+      }
+      if (meta && chosenUrl !== url) {
+        meta.audio = meta.downloadCandidateAudios?.[chosenUrl] ?? "unknown";
       }
       if (meta && (meta.intentProfileId || meta.intentProfileKind) && !intentValidNow()) {
         return;
@@ -2434,7 +2540,7 @@ export function triggerDirectDownload(
           type: meta.type,
           season: meta.season,
           episode: meta.episode,
-          directDownloadUrl: url, // sem ticket: re-download pede outro
+          directDownloadUrl: chosenUrl, // sem ticket: re-download pede outro
           fileName: resolvedFileName,
           posterUrl: meta.posterUrl,
           backdropUrl: meta.backdropUrl,
@@ -2579,12 +2685,28 @@ export function triggerDirectDownload(
     // cancelar/remover (geração muda) nem após fechar o aviso flutuante.
     const scheduleRetry = (err: unknown): boolean => {
       const attempt = meta.stallRetryAttempt || 0;
+      const bytesNow = activeDownloadBytes.get(id) || activeDownloads.get(id)?.bytesReceived || 0;
+      // Parcial reusável de verdade: cache cuja chave casa com ESTA
+      // cópia+áudio. Bytes da UI sem parcial (sem Range) não seguram.
+      const partial = getPartialDownloadCache(id);
+      let reusableBytes = 0;
+      if (partial && downloadPartialCacheKeysMatch(partial.cacheKey, downloadPartialCacheKey(url, meta.audio))) {
+        for (const seg of partial.segments.values()) reusableBytes += seg.bytes || seg.chunks?.reduce((a,c)=>a+c.length,0) || 0;
+        partial.updatedAt = Date.now(); // fila de retry não expira o parcial
+      }
+      // Progresso desde a última renovação/hold zera o contador:
+      // download longo que avança renova ticket quantas vezes precisar.
+      const ticketRenewals = bytesNow > (meta.ticketRenewalBytes || 0) ? 0 : (meta.ticketRenewals || 0);
+      const partialHttpRetries = bytesNow > (meta.partialHttpBytes || 0) ? 0 : (meta.partialHttpRetries || 0);
       const plan = planDownloadRetry({
         err,
         attempt,
         currentUrl: url,
         candidateUrls: meta.downloadUrls,
-        bytesReceived: activeDownloadBytes.get(id) || activeDownloads.get(id)?.bytesReceived || 0,
+        bytesReceived: bytesNow,
+        reusableBytes,
+        ticketRenewals,
+        partialHttpRetries,
       });
       if (!plan) return false;
       console.warn(
@@ -2599,6 +2721,17 @@ export function triggerDirectDownload(
         if (!active || active.status === "completed" || active.status === "error") return;
         triggerDirectDownload(plan.url, fileName, {
           ...meta,
+          // Rotação muda a cópia: áudio do destino manda, nunca o
+          // da cópia anterior (dub morto -> leg sem aviso era o bug).
+          audio: plan.rotated
+            ? (meta.downloadCandidateAudios?.[plan.url] ?? "unknown")
+            : meta.audio,
+          ticketRenewals: ticketRenewals + (plan.ticketRenewal ? 1 : 0),
+          ticketRenewalBytes: plan.ticketRenewal ? bytesNow : (meta.ticketRenewalBytes || 0),
+          partialHttpRetries: plan.partialHttpRetry
+            ? partialHttpRetries + 1
+            : (plan.rotated ? 0 : partialHttpRetries),
+          partialHttpBytes: plan.partialHttpRetry ? bytesNow : (meta.partialHttpBytes || 0),
           stallRetryAttempt: attempt + 1,
           preserveDownloadProgress: !plan.rotated,
         });
@@ -2617,15 +2750,13 @@ export function triggerDirectDownload(
         // para a deleção não varrer o arquivo novo.
         await awaitPendingBlobDeletes(id);
         if (!isCurrent()) return;
-        // Ticket em paralelo com a fila: quando o slot abre, a
-        // transferência começa sem somar o RTT da autorização. Ticket
-        // vale 4h e continua amarrado a este arquivo/usuário.
-        const authorizedPromise = authorizeDownloadUrl(url, { automatic: meta.automatic });
+        // Ticket só DEPOIS do slot: emitido antes da fila, envelhecia
+        // esperando (download longo na fila nascia com ticket velho).
         releaseSlot = await downloadLimiter.acquire(abortController.signal, id);
         if (!isCurrent()) return;
         updateActiveDownload(id, { status: "starting", speed: "Conectando…", progress: 0 });
 
-        const authorized = await authorizedPromise;
+        const authorized = await authorizeDownloadUrl(url, { automatic: meta.automatic });
         if (!isCurrent()) return;
         if (authorized.ok === false) {
           console.warn(`[downloadService] Download não autorizado (${authorized.code}): ${authorized.error}`);
@@ -2634,7 +2765,7 @@ export function triggerDirectDownload(
           if (authorized.code === "NETWORK" &&
               scheduleRetry({ name: "TypeError", authorizationNetwork: true })) return;
           if (authorized.code === "DOWNLOAD_AUTH_UNAVAILABLE" &&
-              scheduleRetry({ name: "DownloadHttpError", status: 503 })) return;
+              scheduleRetry({ name: "DownloadHttpError", status: 503, authorizationUnavailable: true })) return;
           markDownloadFailed(downloadAuthorizationErrorLabel(authorized.code));
           return;
         }
@@ -2781,6 +2912,20 @@ export function triggerDirectDownload(
             effectiveType: connection?.effectiveType,
             saveData: Boolean(connection?.saveData),
             beforeBody: async (info) => {
+              // Servidor declarou o áudio REAL (Saimo dub morto ->
+              // leg): registro/meta acompanham, legenda é buscada
+              // e nada de "dublado" fingido no card.
+              if (info.servedAudio && info.servedAudio !== meta.audio) {
+                meta.audio = info.servedAudio;
+                updateActiveDownload(id, { audio: info.servedAudio });
+                const history = getDownloadHistory();
+                const idx = history.findIndex((h) => h.id === id);
+                if (idx >= 0 && history[idx].audio !== info.servedAudio) {
+                  history[idx] = { ...history[idx], audio: info.servedAudio };
+                  safeLocalStorage.setItem(DOWNLOAD_HISTORY_STORAGE_KEY, JSON.stringify(history));
+                  window.dispatchEvent(new CustomEvent("playinfinity:downloads_updated", { detail: history }));
+                }
+              }
               contentLength = info.totalBytes;
               contentType = info.contentType;
               updateActiveDownload(id, {
@@ -2810,6 +2955,13 @@ export function triggerDirectDownload(
                 releaseHeavySlot = await heavyDownloadLimiter.acquire(abortController.signal, id);
                 if (!isCurrent()) return false;
                 updateActiveDownload(id, { status: "downloading", speed: "Conectando…" });
+                // Fila pesada envelheceu o ticket: faltando <30min,
+                // re-autoriza e os segmentos usam a URL nova.
+                if (authorized.expiresAt && authorized.expiresAt - Date.now() < 30 * 60 * 1000) {
+                  const fresh = await authorizeDownloadUrl(url, { automatic: meta.automatic });
+                  if (!isCurrent()) return false;
+                  if (fresh.ok) return fresh.url;
+                }
               }
               return true;
             },

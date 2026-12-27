@@ -168,15 +168,18 @@
         const p = elstBox.start + elstBox.headerSize;
         const version = bytes[p];
         const entries = u32(bytes, p + 4);
-        if (entries > 0) {
+        // Todas as entradas: empty edit (media_time=-1) no início não
+        // apaga o priming da entrada seguinte.
+        for (let i = 0; i < entries; i++) {
+          let mediaTime;
           if (version === 1) {
-            // entry v1: segment_duration u64 @8, media_time s64 @16, rate s32 @24
-            const hi = s32(bytes, p + 16), lo = u32(bytes, p + 20);
-            track.elstMediaTime = hi === 0 ? lo : (hi < 0 ? -1 : hi * 4294967296 + lo);
+            const off = p + 8 + i * 20;
+            const hi = s32(bytes, off + 8), lo = u32(bytes, off + 12);
+            mediaTime = hi === 0 ? lo : (hi < 0 ? -1 : hi * 4294967296 + lo);
           } else {
-            // entry v0: segment_duration u32 @8, media_time s32 @12, rate s32 @16
-            track.elstMediaTime = s32(bytes, p + 12);
+            mediaTime = s32(bytes, p + 12 + i * 12);
           }
+          if (mediaTime >= 0) { track.elstMediaTime = mediaTime; break; }
         }
       }
     }
@@ -282,7 +285,10 @@
       let idx = 0;
       for (let i = 0; i < n; i++) {
         const count = u32(bytes, p + 8 + i * 8);
-        const offset = version === 1 ? s32(bytes, p + 12 + i * 8) : u32(bytes, p + 12 + i * 8);
+        let offset = version === 1 ? s32(bytes, p + 12 + i * 8) : u32(bytes, p + 12 + i * 8);
+        // ctts v0 é unsigned no spec, mas arquivo com offset negativo
+        // embrulha pra >2^31 — reinterpretar como s32 (senão PTS gigante).
+        if (version !== 1 && offset > 2147483647) offset -= 4294967296;
         for (let j = 0; j < count && idx < cttsOffsets.length; j++) cttsOffsets[idx++] = offset;
       }
     }
@@ -310,6 +316,19 @@
       }
     }
     if (sampleIdx !== sampleCount) throw new Error('mse_chunk_map_incomplete');
+    // Apresentação = CTS - elst (priming AAC/B-frames): sem compensar,
+    // init sem edts deslocava PTS do track (skew A/V, início fora do 0).
+    // CTS negativo são (<2s, início) desloca o track inteiro; tfdt não
+    // mexe (DTS-elst no início viraria u64 gigante).
+    {
+      const elst = track.elstMediaTime > 0 ? track.elstMediaTime : 0;
+      let minCts = Infinity;
+      for (const sm of samples) { sm.cts -= elst; if (sm.cts < minCts) minCts = sm.cts; }
+      if (minCts < 0 && minCts > -2 * track.timescale) {
+        for (const sm of samples) sm.cts -= minCts;
+      }
+      track.hasCtts = samples.some(function (sm) { return sm.cts !== sm.dts; });
+    }
     track.samples = samples;
     track.duration = track.duration || dts;
   }
@@ -626,6 +645,44 @@
    * spanBytes: bytes do arquivo cobrindo [spanStart, spanStart+len).
    * Retorna { data, windowEndSec, samplesVideo, samplesAudio } ou null se vazia.
    */
+  /**
+   * Ranges de arquivo da janela, por track/run contíguo: MP4
+   * não-intercalado (vídeo inteiro, depois áudio) NÃO vira um Range
+   * único de centenas de MB — gaps >128KB separam fetches.
+   */
+  function computeWindowRanges(parsed, t0Sec, t1Sec) {
+    const plan = planWindow(parsed, t0Sec, t1Sec);
+    if (!plan) return null;
+    const video = pickMseVideoTrack(parsed.tracks);
+    const audio = pickMseAudioTrack(parsed.tracks);
+    const raw = [];
+    if (video && plan.videoStartIdx >= 0) {
+      for (let i = plan.videoStartIdx; i < video.samples.length; i++) {
+        const sm = video.samples[i];
+        if (sm.dts >= plan.videoEndDts) break;
+        raw.push([sm.offset, sm.offset + sm.size]);
+      }
+    }
+    if (audio) {
+      const lo = plan.audioLo * audio.timescale, hi = plan.audioHi * audio.timescale;
+      const idx = firstSampleAtOrAfter(audio.samples, lo);
+      for (let i = idx; i < audio.samples.length; i++) {
+        const sm = audio.samples[i];
+        if (sm.dts >= hi) break;
+        raw.push([sm.offset, sm.offset + sm.size]);
+      }
+    }
+    if (!raw.length) return null;
+    raw.sort(function (a, b) { return a[0] - b[0]; });
+    const ranges = [];
+    for (const r of raw) {
+      const last = ranges[ranges.length - 1];
+      if (last && r[0] - last.end <= 128 * 1024) last.end = Math.max(last.end, r[1]);
+      else ranges.push({ start: r[0], end: r[1] });
+    }
+    return ranges;
+  }
+
   function buildFragment(parsed, spanBytes, spanStart, t0Sec, t1Sec, seq) {
     const video = pickMseVideoTrack(parsed.tracks);
     const audio = pickMseAudioTrack(parsed.tracks);
@@ -633,7 +690,7 @@
     const plan = planWindow(parsed, t0Sec, t1Sec);
     if (!plan) return null;
 
-    // NOTA: ignoramos o elst (priming) — igual ao ffmpeg empty_moov. O MSE
+    // elst já compensado no CTS (parseStbl). O MSE
     // descarta media segments que não abrem com sync sample; o alinhamento
     // por GOP (plan) já garante isso.
     const trackWindows = [];
@@ -664,7 +721,17 @@
     const audioTw = trackWindows.find(function (tw) { return tw.track.handler === 'soun'; });
     const videoParts = [], audioParts = [];
     let videoLen = 0, audioLen = 0;
+    // spanBytes: Uint8Array contíguo legado OU partes [{start,bytes}]
+    // dos ranges por track (sample nunca cruza parte: gap separa).
+    const parts = Array.isArray(spanBytes) ? spanBytes : null;
     const take = function (s) {
+      if (parts) {
+        for (const part of parts) {
+          const from = s.offset - part.start;
+          if (from >= 0 && from + s.size <= part.bytes.length) return part.bytes.subarray(from, from + s.size);
+        }
+        throw new Error('mse_span_out_of_range');
+      }
       const from = s.offset - spanStart, to = from + s.size;
       if (from < 0 || to > spanBytes.length) throw new Error('mse_span_out_of_range');
       return spanBytes.subarray(from, to);
@@ -894,7 +961,8 @@
     let seqNum = 1;
     let fetchingWindow = false;
     let fetchEpoch = 0;
-    let fetchController = null;
+    const fetchControllers = new Set();
+    const abortAllFetches = function () { for (const c of fetchControllers) { try { c.abort(); } catch (e) {} } };
     let lastAppendedEndSec = 0;
     let durationSec = 0;
     let timers = [];
@@ -925,7 +993,7 @@
       // cima do src nativo — engine zumbi brigando pelo <video>.
       if (engine.destroyed) throw new Error('mse_destroyed');
       const controller = new AbortController();
-      fetchController = controller;
+      fetchControllers.add(controller);
       const timer = setTimeout(function () { controller.abort(); }, timeoutMs || opts.segmentTimeoutMs);
       try {
         const response = await fetch(url, {
@@ -948,7 +1016,7 @@
         return await readWithIdle(response, controller, stopCheck);
       } finally {
         clearTimeout(timer);
-        if (fetchController === controller) fetchController = null;
+        fetchControllers.delete(controller);
       }
     }
 
@@ -1143,14 +1211,38 @@
       setTimeout(function () {
         if (engine.destroyed || token !== restoringToken) return;
         if (pendingRestore !== null) { tick(); return; }
+        // preFetch em voo: NÃO libera o guard (tick duplicava a janela
+        // do preFetch e anexava duplicado). Rearma sem zerar o relógio.
+        if (resetPending || activeReset) {
+          setTimeout(function () {
+            if (engine.destroyed || token !== restoringToken) return;
+            if (pendingRestore !== null) { tick(); return; }
+            if (resetPending || activeReset) { armRestoringEscapeKeep(); return; }
+            restoring = false;
+          }, 1000);
+          return;
+        }
         restoring = false;
       }, 6000);
+    }
+
+    function armRestoringEscapeKeep() {
+      const token = restoringToken;
+      setTimeout(function () {
+        if (engine.destroyed || token !== restoringToken) return;
+        if (pendingRestore !== null) { tick(); return; }
+        if (resetPending || activeReset) { armRestoringEscapeKeep(); return; }
+        restoring = false;
+      }, 1000);
     }
 
     /** Seek explícito do usuário vence restore/reset pendente: sem
      *  cancelar, o tryApply tardio puxava o usuário de volta pro alvo
      *  antigo (ou o preFetch velho anexava por cima do seek). */
     function cancelPendingRestore() {
+      fetchEpoch++;
+      abortAllFetches();
+      fetchingWindow = false;
       pendingRestore = null;
       resetPending = null;
       activeReset = null;
@@ -1159,34 +1251,16 @@
       restoreWindowsLoaded = 0;
     }
 
-    function computeSpan(t0, t1) {
-      // mesma janela GOP-alinhada do buildFragment — o span cobre exatamente
-      // as samples que vão pro fragmento
-      const plan = planWindow(parsed, t0, t1);
-      if (!plan) return null;
-      const video = pickMseVideoTrack(parsed.tracks);
-      const audio = pickMseAudioTrack(parsed.tracks);
-      let spanStart = Infinity, spanEnd = -1;
-      if (video && plan.videoStartIdx >= 0) {
-        for (let i = plan.videoStartIdx; i < video.samples.length; i++) {
-          const s = video.samples[i];
-          if (s.dts >= plan.videoEndDts) break;
-          if (s.offset < spanStart) spanStart = s.offset;
-          if (s.offset + s.size > spanEnd) spanEnd = s.offset + s.size;
-        }
-      }
-      if (audio) {
-        const lo = plan.audioLo * audio.timescale, hi = plan.audioHi * audio.timescale;
-        const idx = firstSampleAtOrAfter(audio.samples, lo);
-        for (let i = idx; i < audio.samples.length; i++) {
-          const s = audio.samples[i];
-          if (s.dts >= hi) break;
-          if (s.offset < spanStart) spanStart = s.offset;
-          if (s.offset + s.size > spanEnd) spanEnd = s.offset + s.size;
-        }
-      }
-      return spanEnd < 0 ? null : { spanStart: spanStart, spanEnd: spanEnd };
+    async function fetchWindowParts(t0, t1) {
+      const ranges = computeWindowRanges(parsed, t0, t1);
+      if (!ranges) return null;
+      const parts = await Promise.all(ranges.map(async function (r) {
+        const bytes = await fetchRange(r.start, r.end - 1, opts.segmentTimeoutMs);
+        return { start: r.start, bytes: bytes };
+      }));
+      return parts;
     }
+
 
     function setupMse() {
       if (engine.destroyed) return;
@@ -1231,12 +1305,12 @@
           let fragQueued = false;
           if (result) {
             try {
-              const frag = buildFragment(parsed, result.bytes, result.spanStart, rp.startAt, rp.startAt + rp.winSec, seqNum++);
+              const frag = buildFragment(parsed, result.parts || result.bytes, result.spanStart || 0, rp.startAt, rp.startAt + rp.winSec, seqNum++);
               if (frag) {
                 pendingRestore = (rp.startAt >= rp.restoreTime && rp.startAt < frag.windowEndSec - 0.25)
                   ? rp.startAt
                   : rp.restoreTime; // ponto exato dentro do GOP já decodificável
-                if (nextWindowStart > frag.windowEndSec + 0.25) {
+                if (nextWindowStart >= frag.windowEndSec - 0.25) {
                   // PreFetch lento (>escape): o scheduler já carregou a
                   // janela do alvo e passou dela. Anexar duplicado e
                   // rebobinar nextWindowStart recarregava janelas já
@@ -1498,6 +1572,9 @@
 
     function tick() {
       if (engine.destroyed || !sb || fetchingWindow) return;
+      // preFetch do reset em voo é dono da janela alvo: scheduler não
+      // duplica (escape de 6s liberava e vinha append duplicado).
+      if ((resetPending || activeReset) && pendingRestore === null) return;
       if (pendingRestore !== null) {
         // Restore pendente manda no scheduler (mesmo se o escape já
         // liberou o restoring): só carrega a janela que cobre o alvo,
@@ -1543,11 +1620,10 @@
       const t0 = nextWindowStart;
       const t1 = t0 + winSec;
       try {
-        const span = computeSpan(t0, t1);
-        if (!span) { eosQueued = true; maybeEos(); return; }
-        const bytes = await fetchRange(span.spanStart, span.spanEnd - 1, opts.segmentTimeoutMs);
+        const parts = await fetchWindowParts(t0, t1);
+        if (!parts) { eosQueued = true; maybeEos(); return; }
         if (epoch !== fetchEpoch || engine.destroyed) return;
-        const fragment = buildFragment(parsed, bytes, span.spanStart, t0, t1, seqNum++);
+        const fragment = buildFragment(parsed, parts, 0, t0, t1, seqNum++);
         if (!fragment) { eosQueued = true; maybeEos(); return; }
         engine.stats.windows++;
         if (pendingRestore !== null) restoreWindowsLoaded++;
@@ -1620,10 +1696,8 @@
 
         // Invalida a época de busca anterior para evitar sobrescrita por fetch defasado
         fetchEpoch++;
-        if (fetchController) {
-          try { fetchController.abort(); } catch (e) {}
-          fetchingWindow = false;
-        }
+        abortAllFetches();
+        fetchingWindow = false;
 
         // Descarta blocos antigos enfileirados
         appendQueue.length = 0;
@@ -1696,10 +1770,9 @@
       const preFetch = (async function () {
         try {
           if (!plan) return null;
-          const span = computeSpan(t0, t0 + winSec);
-          if (!span) return null;
-          const bytes = await fetchRange(span.spanStart, span.spanEnd - 1, opts.segmentTimeoutMs);
-          return { bytes: bytes, spanStart: span.spanStart };
+          const parts = await fetchWindowParts(t0, t0 + winSec);
+          if (!parts) return null;
+          return { parts: parts };
         } catch (e) { return null; }
       })();
       resetPending = { startAt: t0, winSec: winSec, restoreTime: restoreTime, preFetch: preFetch };
@@ -1764,7 +1837,7 @@
             if (!near) {
               // Forçar o ponto atual abandona qualquer restore antigo.
               if (pendingRestore !== null && Math.abs(cur - pendingRestore) > 1) cancelPendingRestore();
-              if (fetchController) { try { fetchController.abort(); } catch (e) {} fetchingWindow = false; }
+              abortAllFetches(); fetchingWindow = false;
               const plan = planWindow(parsed, cur, cur + opts.segmentSeconds);
               nextWindowStart = plan ? plan.startSec : Math.max(0, cur);
               eosQueued = false;
@@ -1774,7 +1847,7 @@
           }
         } else seekStuckSince = 0;
       } else seekStuckSince = 0;
-      if (restoring && video.seeking && now - (restoringSince || now) > 3000) restoring = false;
+      if (restoring && video.seeking && !resetPending && !activeReset && now - (restoringSince || now) > 3000) restoring = false;
       // progresso de playback zera o circuit breaker de resets
       if (Math.abs(cur - lastLoopMarkTime) > 0.5) { resetLoopCount = 0; lastLoopMarkTime = cur; }
       let hasBuffer = false;
@@ -1803,7 +1876,7 @@
       for (const t of timers) clearInterval(t);
       timers = [];
       if (seekDebounce) clearTimeout(seekDebounce);
-      if (fetchController) { try { fetchController.abort(); } catch (e) {} }
+      abortAllFetches();
       off();
       try {
         if (sb) {
@@ -1882,6 +1955,7 @@
     _planEvictionRanges: planEvictionRanges,
     _restoreSeekTarget: restoreSeekTarget,
     _planRestoreTick: planRestoreTick,
+    _computeWindowRanges: computeWindowRanges,
     _BoxWriter: BoxWriter,
   };
 

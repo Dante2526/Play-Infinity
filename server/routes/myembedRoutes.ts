@@ -267,19 +267,7 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>VIP Player - ${(() => {
-    const raw = ajaxData.data?.title;
-    const text = typeof raw === "string"
-      ? raw
-      : (raw && typeof raw === "object"
-          ? String(raw["pt-BR"] || raw.pt || raw.name || raw.title || raw.original || "")
-          : "");
-    return (text.trim() || "Play Infinity")
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
-  })()}</title>
+  <title>VIP Player - ${String(ajaxData.data?.title || "Play Infinity").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")}</title>
   ${OPAQUE_ORIGIN_SHIM_TAG}
   <style>
     html, body {
@@ -946,6 +934,7 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
               }
               if (v) {
                 try { v.currentTime = t; } catch(err) {}
+                if (e.data.resumePlay) _userPauseIntent = false;
                 if (e.data.resumePlay || (e.data.wasPlaying !== false && !v.paused)) {
                   v.play().catch(function() {});
                 }
@@ -971,6 +960,7 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
             }
             if (v) {
               try { v.currentTime = newTarget; } catch(err) {}
+              if (e.data.resumePlay) _userPauseIntent = false;
               if (e.data.resumePlay || (e.data.wasPlaying !== false && !v.paused)) {
                 v.play().catch(function() {});
               }
@@ -1697,7 +1687,7 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
               case 'SEEK': case 'seek': case 'SEEK_ABSOLUTE':
                 _initialSeekPending = false;
                 var t = typeof e.data.time === 'number' ? e.data.time : e.data.targetTime;
-                if (typeof t === 'number' && !isNaN(t)) { v.currentTime = t; sendStatus(); }
+                if (typeof t === 'number' && !isNaN(t)) { v.currentTime = t; if (e.data.resumePlay && v.paused) v.play().catch(function(){}); sendStatus(); }
                 break;
               case 'SEEK_RELATIVE':
                 _initialSeekPending = false;
@@ -1705,6 +1695,7 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
                 var relTarget = typeof e.data.time === 'number' && isFinite(e.data.time)
                   ? e.data.time : v.currentTime + delta;
                 v.currentTime = Math.max(0, Math.min(relTarget, (v.duration || 99999)));
+                if (e.data.resumePlay && v.paused) v.play().catch(function(){});
                 sendStatus();
                 break;
               case 'SET_PLAYBACK_RATE': case 'setPlaybackRate':

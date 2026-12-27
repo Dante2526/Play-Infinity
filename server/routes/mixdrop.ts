@@ -456,7 +456,7 @@ const router = Router();
             }
           </style>
           <script src="${ARTPLAYER_ASSET_URL}"></script>
-          <script src="/mp4-mse-engine.js?v=8"></script>
+          <script src="/mp4-mse-engine.js?v=9"></script>
         </head>
         <body>
           <div id="artplayer-container"></div>
@@ -1677,6 +1677,9 @@ const router = Router();
 
               var _mixdropStatusInterval = setInterval(function() { var _v = document.querySelector("video"); var _slow = document.hidden || (_v && _v.paused && !_v.ended); window.__piStatusTick = (window.__piStatusTick || 0) + 1; if (_slow && window.__piStatusTick % 7 !== 0) return; sendStatus(); }, 300);
               window.addEventListener("pagehide", function() { clearInterval(_mixdropStatusInterval); });
+              // Metadados (inclusive do fallback MSE→nativo) avisam na
+              // hora, sem lag do intervalo pausado comendo a graça.
+              if (art.video) art.video.addEventListener("loadedmetadata", function() { sendStatus(); });
 
               // Auto-Healer A/V Sync para MixDrop
               (function initAVSyncMixdrop() {
@@ -2471,9 +2474,8 @@ const router = Router();
       // Sanitiza filename (remove caracteres problemáticos pra header)
       const safeFilename = filename.replace(/[^\w\.\- ]/g, '_').substring(0, 200);
 
-      // Seta headers pra forçar download (em vez de tocar no navegador)
-      res.setHeader("Content-Disposition", `attachment; filename="${safeFilename}"`);
-      res.setHeader("Content-Type", "video/mp4");
+      // Content-Disposition só no commit (upstream validado):
+      // presetado, sobrevivia no 502 e baixava .mp4 de erro.
       res.setHeader("Access-Control-Allow-Origin", "*");
       res.setHeader("Cache-Control", "no-store");
       res.setHeader("X-Accel-Buffering", "no");
@@ -2655,6 +2657,8 @@ const router = Router();
           return res.status(502).send("CDN não entregou o arquivo.");
         }
         res.status(framing.status);
+        res.setHeader("Content-Type", "video/mp4");
+        res.setHeader("Content-Disposition", `attachment; filename="${safeFilename}"`);
         res.setHeader("Accept-Ranges", "bytes");
         if (framing.contentLength !== null) {
           res.setHeader("Content-Length", String(framing.contentLength));

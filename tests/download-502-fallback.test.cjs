@@ -12,7 +12,7 @@ const read = (rel) => fs.readFileSync(path.join(__dirname, '..', rel), 'utf8');
 
 const dl = loadProduction(
   'src/services/downloadService.ts',
-  ['planDownloadRetry', 'buildDownloadCandidateUrls', 'downloadAudioRank', 'DOWNLOAD_HTTP_MAX_RETRIES', 'isRetryableDownloadError', 'downloadRetryDelayMs', 'downloadRetryLabel', 'DOWNLOAD_STALL_MAX_RETRIES'],
+  ['planDownloadRetry', 'downloadAudioKind', 'buildDownloadCandidates', 'buildDownloadCandidateUrls', 'downloadAudioRank', 'DOWNLOAD_HTTP_MAX_RETRIES', 'isRetryableDownloadError', 'downloadRetryDelayMs', 'downloadRetryLabel', 'DOWNLOAD_STALL_MAX_RETRIES'],
   {},
 );
 
@@ -96,7 +96,7 @@ test('servidor: StreamTape atrás do ticket e MixDrop renova em 429/5xx', () => 
   const tape = read('server/routes/streamtapeRoutes.ts');
   assert.match(tape, /streamtapeRouter\.get\("\/api\/download"/);
   assert.match(tape, /authorizeDownloadRequest\(req, rawUrl\)/);
-  assert.match(tape, /Content-Disposition/);
+  assert.match(tape, /downloadFilename: safeFilename/); // anexo só após validar mídia no proxy
   const mix = read('server/routes/mixdrop.ts');
   assert.match(mix, /claimId: rawUrl/);
   assert.match(mix, /\[401, 403, 404, 410, 429, 500, 502, 503, 504\]/);

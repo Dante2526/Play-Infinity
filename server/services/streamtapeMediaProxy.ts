@@ -25,6 +25,8 @@ export async function proxyStreamtapeMedia(req: Request, res: Response, options:
   invalidate?: (fileId: string, url: string, status: number) => void;
   timeoutMs?: number;
   observe?: (ok: boolean, latencyMs?: number) => void;
+  /** Download: anexo só quando a mídia validou (erro não vira .mp4). */
+  downloadFilename?: string;
 }) {
   if (!allowedMediaUrl(options.url)) { res.status(400).end('URL de streaming inválida.'); return; }
   const timeoutMs = options.timeoutMs ?? 15000;
@@ -135,6 +137,9 @@ export async function proxyStreamtapeMedia(req: Request, res: Response, options:
         }
       }
       res.status(framing?.ok ? framing.status : upstream.status);
+      if (framing?.ok && options.downloadFilename) {
+        res.setHeader('Content-Disposition', `attachment; filename="${options.downloadFilename}"`);
+      }
       res.setHeader('Cache-Control', 'no-store');
       res.setHeader('Access-Control-Allow-Origin', '*');
       res.setHeader('X-Accel-Buffering', 'no');

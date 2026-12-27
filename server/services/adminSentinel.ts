@@ -1,4 +1,9 @@
 import { getAdminDb, getAdminMessaging, getAdminFieldValue } from "../firebaseAdmin";
+import {
+  createFirestoreDocCache,
+  readSystemSettingsDoc,
+  systemSettingsCache,
+} from "./firestoreDocCache";
 import { isDeadFcmTokenError } from "./pushPayload";
 import { probeLiveStreamUrl } from "../routes/iptv";
 import {
@@ -28,7 +33,7 @@ import {
   type SentinelBadge,
 } from "./sentinelShared";
 import { getEncontreiResolverStatus } from "./encontreiResolver";
-import { getVizerCatalogStatus } from "./catalogueSources";
+import { getVizerCatalogStatus, getEncontreiCatalogStatus } from "./catalogueSources";
 import { checkVizerHealth } from "./vizerDomains";
 import {
   INITIAL_LIVE_CHANNELS,
@@ -410,6 +415,7 @@ async function persistCycleState(): Promise<void> {
       },
       { merge: true }
     );
+    cycleDocCache.invalidate(SENTINEL_CYCLE_DOC);
   } catch (err: any) {
     console.warn("[AdminSentinel] Falha ao persistir ciclo no Firestore:", err?.message || err);
   }
@@ -429,12 +435,19 @@ function mergeNumberMap(target: Map<string, number>, raw: any, keep: "max" | "mi
   return merged;
 }
 
-async function readCycleDoc(): Promise<any | null> {
-  const db = getAdminDb();
-  if (!db) return null;
+// Cache do doc do ciclo (TTL 45s + stale-if-error + backoff): o poll de
+// check-now lia este doc a cada 15s = 5.760 leituras/dia só pra descobrir
+// que ninguém pediu nada — um dos drenos da quota estourada em
+// 2026-12-26. Agora a primária escuta o doc (listener abaixo, 1 leitura
+// inicial + 1 por escrita) e o poll virou fallback de 5min sem listener;
+// status da secundária (poll do painel a cada 30s) também sai do cache.
+const cycleDocCache = createFirestoreDocCache({ ttlMs: 45_000 });
+
+async function readCycleDoc(force = false): Promise<any | null> {
+  if (!getAdminDb()) return null;
   try {
-    const snap = await db.collection("system_settings").doc(SENTINEL_CYCLE_DOC).get();
-    return snap.exists ? snap.data() || {} : {};
+    const snap = await cycleDocCache.get(SENTINEL_CYCLE_DOC, { force });
+    return snap.exists ? snap.data || {} : {};
   } catch (err: any) {
     console.warn("[AdminSentinel] Falha ao ler ciclo do Firestore:", err?.message || err);
     return null;
@@ -442,7 +455,7 @@ async function readCycleDoc(): Promise<any | null> {
 }
 
 async function restoreCycleState(): Promise<void> {
-  const data = await readCycleDoc();
+  const data = await readCycleDoc(true);
   if (!data) return;
   try {
     // Mescla conservadora: maior streak, detectedAt/downSince mais antigos
@@ -555,11 +568,12 @@ async function updateSharedField(
   const db = getAdminDb();
   if (!db) return false;
   try {
-    const data = (await readCycleDoc()) || {};
+    const data = (await readCycleDoc(true)) || {};
     await db
       .collection("system_settings")
       .doc(SENTINEL_CYCLE_DOC)
       .set({ [field]: merge(data[field]), savedAt: Date.now() }, { merge: true });
+    cycleDocCache.primeMerge(SENTINEL_CYCLE_DOC, { [field]: merge(data[field]) });
     return true;
   } catch (err: any) {
     console.warn(`[AdminSentinel] Falha ao atualizar campo ${field} do ciclo:`, err?.message || err);
@@ -780,6 +794,13 @@ export async function registerAdminPushToken(token: string, userEmail?: string):
   if (!db) return false;
 
   try {
+    // Token já registrado (cache de 5min): nada a fazer. Sem isto, cada
+    // abertura do painel gravava o doc E varria a coleção usuarios
+    // inteira (select continua contando 1 leitura/doc) só pra
+    // desvincular legado — dreno de quota a cada visita ao /admin.
+    const known = await getAdminPushTokens().catch(() => [] as string[]);
+    if (known.includes(cleanToken)) return true;
+
     const FieldValue = getAdminFieldValue();
     const arrayUnion = FieldValue ? FieldValue.arrayUnion : (val: any) => [val];
 
@@ -824,6 +845,7 @@ export async function registerAdminPushToken(token: string, userEmail?: string):
       }
     }
 
+    adminPushTokensCache.invalidate("admin_push_tokens");
     console.log("[AdminSentinel] Token de push do Painel Admin registrado com sucesso.");
     return true;
   } catch (err: any) {
@@ -838,17 +860,18 @@ export async function registerAdminPushToken(token: string, userEmail?: string):
  * `naylanmoreira350@gmail.com`), garantindo que o aplicativo de conta comum de assistir
  * nunca receba alertas técnicos do Painel Admin (Vizer, Encontrei, Canais, Bugs).
  */
+const adminPushTokensCache = createFirestoreDocCache({ ttlMs: 5 * 60 * 1000 });
+
 export async function getAdminPushTokens(): Promise<string[]> {
-  const db = getAdminDb();
-  if (!db) return [];
+  if (!getAdminDb()) return [];
 
   const tokens = new Set<string>();
 
   try {
     // Lê EXCLUSIVAMENTE do cofre do Painel Admin (registrado ao abrir /admin no navegador)
-    const settingsDoc = await db.collection("system_settings").doc("admin_push_tokens").get();
+    const settingsDoc = await adminPushTokensCache.get("admin_push_tokens");
     if (settingsDoc.exists) {
-      const data = settingsDoc.data();
+      const data = settingsDoc.data;
       const rawList = Array.isArray(data?.webTokens) && data.webTokens.length > 0
         ? data.webTokens
         : Array.isArray(data?.tokens)
@@ -1420,6 +1443,20 @@ async function updateBlockedChannelIds(add: string[], remove: string[]): Promise
       if (add.length > 0) {
         await ref.set({ blockedChannelIds: FieldValue.arrayUnion(...add) }, { merge: true });
       }
+      // Cache compartilhado acompanha a escrita (sem reler o doc).
+      const cached = systemSettingsCache.peek("live_channels");
+      if (cached?.data) {
+        const current: string[] = Array.isArray(cached.data.blockedChannelIds)
+          ? cached.data.blockedChannelIds
+          : [];
+        systemSettingsCache.primeMerge("live_channels", {
+          blockedChannelIds: Array.from(
+            new Set([...current.filter((id) => !remove.includes(id)), ...add]),
+          ),
+        });
+      } else {
+        systemSettingsCache.invalidate("live_channels");
+      }
       return true;
     }
     const snap = await ref.get();
@@ -1428,6 +1465,7 @@ async function updateBlockedChannelIds(add: string[], remove: string[]): Promise
       : [];
     const next = Array.from(new Set([...current.filter((id) => !remove.includes(id)), ...add]));
     await ref.set({ blockedChannelIds: next }, { merge: true });
+    systemSettingsCache.primeMerge("live_channels", { blockedChannelIds: next });
     return true;
   } catch (err: any) {
     console.warn("[AdminSentinel] Falha ao atualizar blockedChannelIds:", err?.message || err);
@@ -1505,9 +1543,9 @@ async function currentSourceTotals(): Promise<Record<string, number>> {
   let customServersMap: CustomServersMap = {};
   if (db) {
     try {
-      const snap = await db.collection("system_settings").doc("live_channels").get();
+      const snap = await readSystemSettingsDoc("live_channels");
       if (snap.exists) {
-        const data = snap.data();
+        const data = snap.data;
         if (Array.isArray(data?.blockedChannelIds)) blockedIds = data.blockedChannelIds;
         if (data?.customServers && typeof data.customServers === "object") customServersMap = data.customServers;
       }
@@ -1995,9 +2033,9 @@ async function processDeferredRechecks(items: DeferredRecheck[], skipPush = fals
       if (!db) throw new Error("Firebase Admin não inicializado (db = null)");
       let blockedIds: string[] = [];
       let customServersMap: CustomServersMap = {};
-      const snap = await db.collection("system_settings").doc("live_channels").get();
+      const snap = await readSystemSettingsDoc("live_channels");
       if (snap.exists) {
-        const data = snap.data();
+        const data = snap.data;
         if (Array.isArray(data?.blockedChannelIds)) blockedIds = data.blockedChannelIds;
         if (data?.customServers && typeof data.customServers === "object") {
           customServersMap = data.customServers;
@@ -2110,9 +2148,9 @@ export async function runSentinelCheck(forcePush = false, skipPush = false, manu
 
     if (db) {
       try {
-        const settingsSnap = await db.collection("system_settings").doc("live_channels").get();
+        const settingsSnap = await readSystemSettingsDoc("live_channels");
         if (settingsSnap.exists) {
-          const sData = settingsSnap.data();
+          const sData = settingsSnap.data;
           if (Array.isArray(sData?.blockedChannelIds)) blockedIds = sData.blockedChannelIds;
           if (sData?.customServers && typeof sData.customServers === "object") {
             customServersMap = sData.customServers;
@@ -2426,7 +2464,8 @@ export async function runSentinelCheck(forcePush = false, skipPush = false, manu
     }
 
     // =========================================================================
-    // 3.2 DOMÍNIO DO VIZER (mudança real alerta já; timeout exige 3 rodadas)
+    // 3.2 DOMÍNIO DO VIZER — só descoberta (primário é o Encontrei):
+    // troca de domínio/falha é warning, nunca erro de catálogo.
     // =========================================================================
     try {
       const vizerRes: any = await checkVizerHealth({ timeoutMs: 20000, phaseTimeoutMs: 14000 });
@@ -2453,9 +2492,9 @@ export async function runSentinelCheck(forcePush = false, skipPush = false, manu
                 ? `🌐 Vizer mudou de domínio${newDomain ? ` para ${newDomain}` : ""}!`
                 : "⚠️ Catálogo do Vizer Inacessível!",
               message: isDomainChange
-                ? `O Vizer redirecionou para um novo domínio (${newDomain || "não homologado"}). Toque para atualizar no painel.`
-                : `O catálogo do Vizer falhou em ${nextStreak} verificações seguidas (${vizerRes.error || "Offline"}). O acervo local continua operando normalmente.`,
-              level: isDomainChange ? "error" : "warning",
+                ? `O Vizer (só descoberta de estreia/episódio fundo) redirecionou para um novo domínio (${newDomain || "não homologado"}). O catálogo primário Encontrei não é afetado; estreia nova pode demorar a aparecer até atualizar.`
+                : `O Vizer (só descoberta) falhou em ${nextStreak} verificações seguidas (${vizerRes.error || "Offline"}). O catálogo primário Encontrei e o acervo local continuam operando normalmente.`,
+              level: "warning",
               actionTab: "health",
               actionUrl: "/admin?tab=health",
               detectedAt: now,
@@ -2475,9 +2514,33 @@ export async function runSentinelCheck(forcePush = false, skipPush = false, manu
     }
 
     // =========================================================================
-    // 3.3 CATÁLOGO VIZER EM MEMÓRIA (vazio = arquivo ausente/corrompido)
+    // 3.3 CATÁLOGOS EM MEMÓRIA (vazio = arquivo ausente/corrompido).
+    // Encontrei é o primário: vazio é erro. Vizer é só descoberta: warning.
     // =========================================================================
     try {
+      const encCatAlertId = "system:encontrei_catalog_empty";
+      const encCat = getEncontreiCatalogStatus();
+      if (encCat.movies === 0 && encCat.episodes === 0) {
+        upsertAlert(
+          {
+            id: encCatAlertId,
+            category: "system",
+            title: "📂 Catálogo primário Encontrei está vazio na memória!",
+            message:
+              "O catálogo primário Encontrei carregou 0 filmes e 0 episódios — provável arquivo .db/.json ausente ou corrompido. Verifique deploy e o data/ da VPS.",
+            level: "error",
+            actionTab: "health",
+            actionUrl: "/admin?tab=health",
+            detectedAt: now,
+            metadata: { movies: encCat.movies, episodes: encCat.episodes, series: encCat.series },
+          },
+          now
+        );
+      } else {
+        activeAlerts.delete(encCatAlertId);
+        notifiedState.delete(encCatAlertId);
+        dismissals.delete(encCatAlertId);
+      }
       const vizerCatAlertId = "system:vizer_catalog_empty";
       const cat = getVizerCatalogStatus();
       const isEmpty = cat.movies === 0 && cat.episodes === 0;
@@ -2486,10 +2549,10 @@ export async function runSentinelCheck(forcePush = false, skipPush = false, manu
           {
             id: vizerCatAlertId,
             category: "system",
-            title: "📂 Catálogo do Vizer está vazio na memória!",
+            title: "📂 Catálogo de descoberta Vizer está vazio na memória",
             message:
-              "O catálogo do Vizer carregou 0 filmes e 0 episódios — provável arquivo .db/.json ausente ou corrompido. Verifique deploy e o data/ da VPS.",
-            level: "error",
+              "O catálogo de descoberta Vizer carregou 0 filmes e 0 episódios — provável arquivo .db/.json ausente ou corrompido. O primário Encontrei segue operando; só estreia/episódio fundo fica sem descoberta.",
+            level: "warning",
             actionTab: "health",
             actionUrl: "/admin?tab=health",
             detectedAt: now,
@@ -2503,7 +2566,7 @@ export async function runSentinelCheck(forcePush = false, skipPush = false, manu
         dismissals.delete(vizerCatAlertId);
       }
     } catch (err: any) {
-      console.warn("[AdminSentinel] Falha ao checar catálogo do Vizer na memória:", err?.message);
+      console.warn("[AdminSentinel] Falha ao checar catálogos em memória:", err?.message);
     }
 
     // =========================================================================
@@ -2671,7 +2734,7 @@ export async function requestSentinelCheck(forcePush = false): Promise<SentinelC
     requestedByInstance: sentinelInstanceId(),
   }));
 
-  // Sem espera bloqueante: a primária executa no poll de 15s e grava o
+  // Sem espera bloqueante: a primária executa ao receber (listener) e grava o
   // snapshot ao fim da bateria; o painel acompanha pelo status.
   return {
     status: await getSentinelStatusShared(),
@@ -2685,9 +2748,8 @@ export async function requestSentinelCheck(forcePush = false): Promise<SentinelC
   };
 }
 
-async function pollCheckRequests(): Promise<void> {
+async function handleCheckRequestData(data: any): Promise<void> {
   if (!isPrimaryInstance() || probingActive()) return;
-  const data = await readCycleDoc();
   const request = data?.checkRequest;
   if (!request || typeof request.requestedAt !== "number") return;
   if (request.requestedAt <= lastHandledCheckRequestAt) return;
@@ -2702,6 +2764,47 @@ async function pollCheckRequests(): Promise<void> {
     ...(current || {}),
     fulfilledAt: Date.now(),
   }));
+}
+
+async function pollCheckRequests(): Promise<void> {
+  if (!isPrimaryInstance() || probingActive()) return;
+  await handleCheckRequestData(await readCycleDoc(true));
+}
+
+// Listener do doc do ciclo na primária: check-now da secundária chega na
+// hora sem poll de leitura (era 1 leitura/15s = 5.760/dia). Erro do
+// listener (ex.: quota) agenda religar em 10min — nunca loop de retry —
+// e o poll de fallback (5min) cobre o intervalo.
+let cycleListenerActive = false;
+function startCycleDocListener(): void {
+  if (cycleListenerActive || !isPrimaryInstance()) return;
+  const db = getAdminDb();
+  if (!db) return;
+  try {
+    cycleListenerActive = true;
+    const unsubscribe = db
+      .collection("system_settings")
+      .doc(SENTINEL_CYCLE_DOC)
+      .onSnapshot(
+        (snap: any) => {
+          const data = snap?.exists ? snap.data() || {} : {};
+          cycleDocCache.prime(SENTINEL_CYCLE_DOC, snap?.exists ? data : null);
+          handleCheckRequestData(data).catch((err) =>
+            console.warn("[AdminSentinel] Falha ao tratar check-now do listener:", err),
+          );
+        },
+        (err: any) => {
+          cycleListenerActive = false;
+          try { unsubscribe?.(); } catch { /* já morto */ }
+          console.warn("[AdminSentinel] Listener do ciclo caiu (religa em 10min):", err?.message || err);
+          const retry = setTimeout(startCycleDocListener, 10 * 60 * 1000);
+          retry.unref?.();
+        },
+      );
+  } catch (err: any) {
+    cycleListenerActive = false;
+    console.warn("[AdminSentinel] Falha ao assinar doc do ciclo:", err?.message || err);
+  }
 }
 
 /**
@@ -2734,9 +2837,13 @@ export function startAdminSentinel(): void {
     runSentinelCheck(false, false).catch((err) => console.warn("[AdminSentinel] Falha na verificação periódica:", err));
   }, CHECK_INTERVAL_MS);
 
-  // Solicitações de verificação manual vindas da instância secundária.
+  // Solicitações de verificação manual vindas da instância secundária:
+  // listener em tempo real; poll de 5min só como fallback sem listener
+  // (o poll de 15s lia o Firestore 5.760x/dia e ajudou a estourar a quota).
+  startCycleDocListener();
   const pollTimer = setInterval(() => {
+    if (cycleListenerActive) return;
     pollCheckRequests().catch((err) => console.warn("[AdminSentinel] Falha no poll de check-now:", err));
-  }, 15_000);
+  }, 5 * 60 * 1000);
   pollTimer.unref?.();
 }

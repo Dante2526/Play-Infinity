@@ -176,6 +176,7 @@ export function AdminPopupsReferrals({ usersList }: { usersList: ClientUser[] })
                 <span className="text-xs font-black uppercase tracking-wider text-white/50">
                   {popup.template === "referral" ? "Indicação (com link do cliente)"
                     : popup.template === "comics" ? "Quadrinhos (botão ativa o teste de 30 min e abre a página de HQ)"
+                    : popup.template === "voice" ? "Modo de voz (explicação do assistente; desligar esconde o card)"
                     : popup.template === "news" ? "Exemplo: novidade"
                     : popup.template === "maintenance" ? "Exemplo: manutenção"
                     : popup.template === "plus" ? "Exemplo: Plano Plus"

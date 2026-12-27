@@ -275,7 +275,12 @@ export function AdminPage({ onBack }: AdminPageProps) {
   useEffect(() => {
     if (isAdmin) {
       loadStats();
-      const interval = setInterval(loadStats, 60000); // Atualiza a cada 1 minuto
+      // 5min e só com a aba visível: cada recarga lê a coleção de
+      // clientes inteira (+ cofre) — a cada 1min isso drenava a quota
+      // diária de leituras do Firestore (RESOURCE_EXHAUSTED 2026-12-26).
+      const interval = setInterval(() => {
+        if (typeof document === "undefined" || !document.hidden) loadStats();
+      }, 5 * 60000);
       return () => clearInterval(interval);
     }
   }, [isAdmin]);

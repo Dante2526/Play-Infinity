@@ -1341,9 +1341,11 @@ export function handleSaimoProxyIframe(req: Request, res: Response): void | Resp
           }
         }
         if (d.type === "SEEK" && v && typeof d.targetTime === "number") {
+          if (d.resumePlay) { userPaused = false; pausedAtMs = null; }
           var seekTarget = clampSeekTarget(d.targetTime, v.duration);
           if (v.readyState >= 1) {
             v.currentTime = seekTarget;
+            if (d.resumePlay && v.paused) autoPlay();
             sendStatus();
           } else {
             initialSeek = seekTarget;
@@ -1351,9 +1353,11 @@ export function handleSaimoProxyIframe(req: Request, res: Response): void | Resp
           }
         }
         if (d.type === "SEEK_ABSOLUTE" && v && typeof d.time === "number") {
+          if (d.resumePlay) { userPaused = false; pausedAtMs = null; }
           var absTarget = clampSeekTarget(d.time, v.duration);
           if (v.readyState >= 1) {
             v.currentTime = absTarget;
+            if (d.resumePlay && v.paused) autoPlay();
             sendStatus();
           } else {
             initialSeek = absTarget;
@@ -1361,12 +1365,14 @@ export function handleSaimoProxyIframe(req: Request, res: Response): void | Resp
           }
         }
         if (d.type === "SEEK_RELATIVE" && v && typeof d.seconds === "number") {
+          if (d.resumePlay) { userPaused = false; pausedAtMs = null; }
           var relBase = v.readyState >= 1 ? (v.currentTime || 0) : (initialSeek || v.currentTime || 0);
           var relTarget = typeof d.time === "number" && isFinite(d.time)
           ? clampSeekTarget(d.time, v.duration)
           : clampSeekTarget(relBase + d.seconds, v.duration);
           if (v.readyState >= 1) {
             v.currentTime = relTarget;
+            if (d.resumePlay && v.paused) autoPlay();
           } else {
             initialSeek = relTarget;
             appliedInitial = false;
@@ -1430,7 +1436,7 @@ saimoRouter.get("/api/saimo-proxy-iframe", handleSaimoProxyIframe);
  * cai naturalmente na outra família (o iframe tem a escada de retry que
  * troca o protocolo do lado do player quando isso acontece).
  */
-export async function handleSaimoStream(req: Request, res: Response, opts?: { mp4Only?: boolean }): Promise<void | Response> {
+export async function handleSaimoStream(req: Request, res: Response, opts?: { mp4Only?: boolean; downloadFilename?: string }): Promise<void | Response> {
   const rawId = req.query.id;
   const params = validateSaimoPlaybackParams(req.query.type, req.query.s, req.query.e);
   if (!params.ok) {
@@ -1790,6 +1796,9 @@ export async function handleSaimoStream(req: Request, res: Response, opts?: { mp
             clientAborted.signal.removeEventListener("abort", onAbort);
             markSourceOk(streamUrl, !isHlsSourceUrl(streamUrl));
             res.status(206);
+            if (opts?.downloadFilename) {
+              res.setHeader("Content-Disposition", `attachment; filename="${opts.downloadFilename}"`);
+            }
             res.setHeader("Content-Type", contentType || "video/mp4");
             res.setHeader("Accept-Ranges", "bytes");
             res.setHeader("Content-Length", String(peekBuf.length));
@@ -1883,6 +1892,9 @@ export async function handleSaimoStream(req: Request, res: Response, opts?: { mp
       }
       const commitMp4Headers = () => {
         res.status(framing.status);
+        if (opts?.downloadFilename) {
+          res.setHeader("Content-Disposition", `attachment; filename="${opts.downloadFilename}"`);
+        }
         res.setHeader("Content-Type", contentType || "video/mp4");
         res.setHeader("Accept-Ranges", "bytes");
         if (framing.contentLength !== null) {
@@ -2083,12 +2095,11 @@ saimoRouter.get("/api/download", async (req: Request, res: Response, next) => {
   }
   const filename = String(req.query.filename || "video.mp4").trim() || "video.mp4";
   const safeFilename = filename.replace(/[^\w\.\- ]/g, "_").substring(0, 200);
-  res.setHeader("Content-Disposition", `attachment; filename="${safeFilename}"`);
   // Sessão estável por alvo: pin do mesmo encode entre Ranges/retomada.
   req.query = {
     id: target.id, type: target.type, audio: target.audio, prefer: "mp4",
     ...(target.season ? { s: target.season, e: target.episode } : {}),
     session: `dl-${rawUrl}`.slice(0, 64),
   } as Request["query"];
-  return handleSaimoStream(req, res, { mp4Only: true });
+  return handleSaimoStream(req, res, { mp4Only: true, downloadFilename: safeFilename });
 });

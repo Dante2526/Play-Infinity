@@ -49,6 +49,7 @@ import { EpisodeDrawer } from "./player/EpisodeDrawer";
 import { AudioSubtitleModal } from "./player/AudioSubtitleModal";
 import { NextEpisodePrompt } from "./player/NextEpisodePrompt";
 import { ScrubPreviewCard } from "./player/ScrubPreviewCard";
+import { QualityBadge } from "./player/QualityBadge";
 import { useSubtitleAppearance } from "../hooks/useSubtitleAppearance";
 import { subtitleAppearanceStyle } from "../utils/subtitleAppearance";
 import { resolvePlayerShortcut, PLAYER_SHORTCUTS_HELP } from "../utils/playerKeyboardShortcuts";
@@ -3386,6 +3387,13 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     ? `S${season}:E${episode}`
     : `"${title || "Filme"}"`;
 
+  // Título de baixo (mobile, opção 3): acima da barra de progresso, com
+  // espaço de sobra — série mostra nome + episódio (no topo só cabia o
+  // S1:E1) e filme vai sem as aspas do formato central.
+  const bottomTitleText = isSeries
+    ? `${title || "Série"} · S${season}:E${episode}`
+    : (title || "Filme");
+
   // Ocultar controles nativos em players externos é resolvido bloqueando eventos de ponteiro no iframe,
   // permitindo que a Skin Netflix seja a única UI interativa (z-index superior).
 
@@ -3510,7 +3518,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
       {autoplayMutedBanner && (
         <button
           onClick={handleEnableSound}
-          className="absolute bottom-24 sm:bottom-28 left-1/2 -translate-x-1/2 z-50 flex items-center gap-2 px-4 py-2.5 rounded-full bg-black/90 border border-amber-400/50 text-white text-[11px] sm:text-xs font-bold shadow-2xl hover:bg-neutral-900 hover:border-amber-400 transition-all active:scale-95 cursor-pointer animate-in fade-in slide-in-from-bottom-3 duration-300 pointer-events-auto max-w-[92%]"
+          className="absolute bottom-36 sm:bottom-28 [@media(max-height:500px)]:bottom-36 left-1/2 -translate-x-1/2 z-50 flex items-center gap-2 px-4 py-2.5 rounded-full bg-black/90 border border-amber-400/50 text-white text-[11px] sm:text-xs font-bold shadow-2xl hover:bg-neutral-900 hover:border-amber-400 transition-all active:scale-95 cursor-pointer animate-in fade-in slide-in-from-bottom-3 duration-300 pointer-events-auto max-w-[92%]"
           title="Ativar som"
         >
           <VolumeX className="w-4 h-4 text-amber-400 shrink-0" />
@@ -3662,6 +3670,25 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
             handleUserActivity();
           }}
         >
+        {/* TÍTULO EMBAIXO (mobile, opção 3 do Near): acima da barra de
+            progresso, topo só com botões. Mesma condição que esconde o
+            título central da SkinTopBar (largura <640px OU altura
+            ≤500px — celular em paisagem). Badges de qualidade/CAM e
+            controles nativos acompanham o título. Sem rolagem, uma
+            linha truncada; pointer-events-none p/ não roubar toque do
+            scrubber nem dos gestos. */}
+        <div className="hidden max-sm:flex [@media(max-height:500px)]:flex items-center gap-2 px-3 sm:px-6 md:px-8 w-full min-w-0 pointer-events-none mb-0.5">
+          <span className="text-white text-sm font-semibold tracking-wide drop-shadow truncate min-w-0">
+            {bottomTitleText}
+          </span>
+          <QualityBadge quality={quality} isCam={isCam} className="inline-flex shrink-0" />
+          {isEffectiveExternal && (
+            <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/40 shadow-sm shrink-0">
+              Controles Nativos
+            </span>
+          )}
+        </div>
+
         {/* LINHA DA TIMELINE (SCRUBBER) - apenas para players integrados */}
         {!isEffectiveExternal && (
           <div className="px-3 sm:px-6 md:px-8 w-full flex items-center gap-2.5 sm:gap-4 mb-1 sm:mb-2">

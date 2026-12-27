@@ -255,8 +255,9 @@ router.get("/api/native-player", async (req, res) => {
             target = Math.max(0, Math.min(target, (video.duration || 99999)));
             /* Deferido: o loadedmetadata aplica initialTime — sem
                atualizar, o seek do usuário era sobrescrito. */
+            if (cmd.resumePlay) resumePlayIntent = true;
             if (resumeSeekPending && video.readyState < 1) initialTime = target;
-            else video.currentTime = target;
+            else { video.currentTime = target; if (cmd.resumePlay && video.paused) playOrMutedFallback(); }
           }
         }
         else if (cmd.type === 'SKIP_INTRO') {

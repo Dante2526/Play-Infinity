@@ -227,7 +227,8 @@ export function lookupResponseHasSource(data: any): boolean {
   if (!data || typeof data !== 'object' || data.error) return false;
   if (data.playable === true || data.available === true) return true;
   if (entryServers(data).length > 0) return true;
-  return LOOKUP_SOURCE_KEYS.some((key) => truthySource(data[key]));
+  return LOOKUP_SOURCE_KEYS.some((key) => truthySource(data[key]))
+    || (Array.isArray(data.download_sources) && data.download_sources.length > 0);
 }
 
 export interface RuntimeSnapshot {

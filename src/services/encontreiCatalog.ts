@@ -31,7 +31,8 @@ export const ENCONTREI_POSITIVE_TTL_MS = 10 * 60 * 1000;
 export function encontreiResultHasSource(result: EncontreiResult | null): boolean {
   return Boolean(result && (
     result.mixdrop || result.mixdrop_encontrei || result.mixdrop_vizer ||
-    result.streamtape || result.doodstream || result.byse
+    result.streamtape || result.doodstream || result.byse ||
+    (result.download_sources && result.download_sources.length > 0)
   ));
 }
 export function encontreiCacheTtlMs(result: EncontreiResult | null): number {

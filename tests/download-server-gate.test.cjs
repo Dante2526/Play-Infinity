@@ -235,7 +235,7 @@ test('fiação: rota de ticket existe e o GET autoriza ANTES de resolver o arqui
   assert.ok(authAt > 0 && resolveAt > authAt, 'autorização antes de qualquer resolução upstream');
   // Cliente pede ticket nos dois caminhos (web <a> e fetch nativo).
   const service = read('src/services/downloadService.ts');
-  assert.ok((service.match(/authorizeDownloadUrl\(url[,)]/g) || []).length >= 2);
+  assert.ok((service.match(/authorizeDownloadUrl\((url|candidate)[,)]/g) || []).length >= 2);
   // 403 do servidor abre o card do Plus existente.
   assert.ok(read('src/components/PlusDownloadGate.tsx').includes('DOWNLOAD_PLUS_REQUIRED_EVENT'));
 });

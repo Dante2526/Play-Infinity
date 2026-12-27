@@ -105,7 +105,7 @@ test('consumidores importam direto dos services novos', () => {
   assert.match(read('server/routes/adminOps.ts'), /getEncontreiResolverStatus \} from "\.\.\/services\/encontreiResolver"/);
   assert.match(read('server/routes/adminOps.ts'), /from "\.\.\/services\/catalogueSources"/);
   assert.match(read('server/services/adminSentinel.ts'), /getEncontreiResolverStatus \} from "\.\/encontreiResolver"/);
-  assert.match(read('server/services/adminSentinel.ts'), /getVizerCatalogStatus \} from "\.\/catalogueSources"/);
+  assert.match(read('server/services/adminSentinel.ts'), /getVizerCatalogStatus, getEncontreiCatalogStatus \} from "\.\/catalogueSources"/);
 });
 
 test('encontreiResolver: once dedup + negative cache e status do breaker', async () => {

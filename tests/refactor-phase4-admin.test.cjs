@@ -56,7 +56,9 @@ test('pai mantém timing: setUsersList, setStats, catch e finally do loading', (
   assert.match(adminPage, /const migratedExpiredIdsRef = useRef<Set<string>>\(new Set\(\)\);/);
   assert.match(adminPage, /const migratedFeeIdsRef = useRef<Set<string>>\(new Set\(\)\);/);
   assert.doesNotMatch(service, /new Set<string>\(\)/);
-  // Intervalo de 1 minuto e fiação existentes intactos.
-  assert.match(adminPage, /setInterval\(loadStats, 60000\)/);
+  // Intervalo de 5 minutos só com aba visível (quota Firestore
+  // 2026-12-26: recarga a cada 1min lia a coleção inteira) e fiação intacta.
+  assert.match(adminPage, /5 \* 60000/);
+  assert.doesNotMatch(adminPage, /setInterval\(loadStats, 60000\)/);
   assert.match(adminPage, /onUsersChanged: loadStats,/);
 });

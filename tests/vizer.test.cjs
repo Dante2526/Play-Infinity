@@ -27,14 +27,16 @@ test('health and resolver share the current configured domain order', async () =
   const calls = [];
   global.fetch = async raw => { calls.push(raw); return new Response(listing); };
   const result = await api.checkVizerHealth();
-  assert.equal(calls[0], 'https://www.vizer.guru/series/online/');
+  assert.equal(calls[0], 'https://www.vizer.futbol/series/online/');
   assert.equal(result.url, api.VIZER_DOMAINS[0]); assert.equal(result.status, 'ONLINE');
   assert.equal(api.getVizerWorkingDomain(), result.url);
 });
 test('a failed primary falls back and the working domain becomes preferred by later resolver calls', async () => {
-  global.fetch = async raw => raw.includes('www.vizer.guru') ? new Response('', { status: 503 }) : new Response(listing);
+  global.fetch = async raw => raw.includes('www.vizer.futbol') ? new Response('', { status: 503 }) : new Response(listing);
   const result = await api.checkVizerHealth();
-  assert.equal(result.status, 'ONLINE'); assert.equal(result.url, 'https://vizer.guru');
+  // Um host por família primeiro: www.futbol 503 cai pra próxima família
+  // (guru), não pro apex do mesmo domínio; apex só na segunda passada.
+  assert.equal(result.status, 'ONLINE'); assert.equal(result.url, 'https://www.vizer.guru');
   assert.equal(api.getVizerDomainOrder()[0], result.url);
 });
 test('migration redirects report the actual validated domain rather than the old configured URL', async () => {
@@ -166,4 +168,56 @@ test('one live playerData response refreshes all startup hints and preserves aud
   await api.getByseSources(999431,undefined,undefined,'Example',true);const hints=api.getPlaybackCataloguePresence(999431);
   assert.equal(hints.srv_mixdrop.listed,true);assert.equal(hints.srv_streamtape.listed,true);assert.equal(hints.srv_byse.listed,true);assert.equal(hints.srv_mixdrop.audioPriority,0);assert.equal(hints.srv_byse.audioPriority,2);
  }finally{if(cookie===undefined)delete process.env.ENCONTREI_COOKIE;else process.env.ENCONTREI_COOKIE=cookie;}
+});
+
+test('guru pendurado (301 + timeout) não come o deadline: futbol prova e status não fica 301', async () => {
+  api.rememberVizerDomain('https://www.vizer.guru');
+  const calls = [];
+  global.fetch = async (raw, { signal }) => {
+    calls.push(raw);
+    if (raw.includes('vizer.guru')) {
+      if (raw.startsWith('https://www.vizer.guru')) return new Response(null, { status: 301, headers: { location: 'https://vizer.guru/series/online/' } });
+      return new Promise((resolve, reject) => {
+        const stop = () => reject(new Error('timeout'));
+        if (signal.aborted) stop(); else signal.addEventListener('abort', stop, { once: true });
+      });
+    }
+    return new Response(listing);
+  };
+  const keepAlive = setInterval(() => {}, 10);
+  try {
+    const result = await api.checkVizerHealth({ timeoutMs: 1000, phaseTimeoutMs: 60 });
+    assert.equal(result.status, 'ONLINE');
+    assert.equal(result.url, 'https://www.vizer.futbol');
+    assert.ok(!calls.some(u => u.startsWith('https://vizer.guru/series') && calls.indexOf(u) > calls.findIndex(x => x.includes('futbol'))), 'apex guru já visitado via redirect não é re-sondado');
+  } finally { clearInterval(keepAlive); }
+});
+
+test('prova no primeiro chunk encerra a leitura sem esperar o corpo inteiro', async () => {
+  global.fetch = async () => new Response(new ReadableStream({
+    start(controller) { controller.enqueue(new TextEncoder().encode(listing)); /* nunca fecha */ },
+  }));
+  const result = await Promise.race([
+    api.checkVizerHealth({ timeoutMs: 2000, phaseTimeoutMs: 1000 }),
+    new Promise(resolve => setTimeout(() => resolve({ status: 'PENDURADO' }), 500)),
+  ]);
+  assert.equal(result.status, 'ONLINE');
+});
+
+test('domínio novo detectado não é apagado pelo timeout dos demais', async () => {
+  global.fetch = async (raw, { signal }) => {
+    if (raw.startsWith('https://www.vizer.futbol')) return new Response(null, { status: 301, headers: { location: 'https://www.vizer.example/series/online/' } });
+    return new Promise((resolve, reject) => {
+      const stop = () => reject(new Error('timeout'));
+      if (signal.aborted) stop(); else signal.addEventListener('abort', stop, { once: true });
+    });
+  };
+  const keepAlive = setInterval(() => {}, 10);
+  try {
+    const result = await api.checkVizerHealth({ timeoutMs: 300, phaseTimeoutMs: 40 });
+    assert.equal(result.status, 'OFFLINE');
+    assert.equal(result.detectedNewDomain, 'https://www.vizer.example');
+    assert.match(result.error, /domínio não configurado/);
+    assert.equal(result.statusCode, 0);
+  } finally { clearInterval(keepAlive); }
 });

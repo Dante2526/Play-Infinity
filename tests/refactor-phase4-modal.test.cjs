@@ -176,7 +176,7 @@ test('fiação: modal usa hook + função pura; núcleo permanece no modal', () 
   const servers = read('src/services/playerServers.ts');
 
   assert.match(modal, /import \{ useEpisodeNavigation \} from "\.\.\/hooks\/useEpisodeNavigation";/);
-  assert.match(modal, /import \{ buildPlayerServers, type PlayerServerItem \} from "\.\.\/services\/playerServers";/);
+  assert.match(modal, /import \{ buildPlayerServers, withSaimoSessionParam, type PlayerServerItem \} from "\.\.\/services\/playerServers";/);
   assert.match(modal, /useMemo\(\(\): PlayerServerItem\[\] => buildPlayerServers\(\{/);
   // Wrapper fino no modal (auditoria 10): captura a pausa intencional
   // da troca de episódio/temporada e delega o núcleo ao hook

@@ -3,10 +3,38 @@ import { getAdminDb } from "../firebaseAdmin.js";
 import { verifyFirebaseUserToken } from "../middlewares/requireAdminAuth.js";
 import {
   PasswordVaultUnavailableError,
+  invalidateDecryptedPasswordsCache,
   migrateLegacyPasswords,
   readAllDecryptedPasswords,
   storeUserPassword,
 } from "../services/passwordVault.js";
+
+// A migração varre usuarios + users inteiros (2N leituras). Rodava a
+// CADA GET /api/admin/credenciais — e o painel recarregava a lista a
+// cada minuto: 2N leituras/min só de migração já concluída, dreno
+// direto da quota (RESOURCE_EXHAUSTED em 2026-12-26). Agora: sucesso
+// vale 24h, falha tenta de novo em 1h, e o boot já migra na subida.
+let nextMigrationAt = 0;
+let migrationInFlight: Promise<void> | null = null;
+
+async function migrateLegacyThrottled(db: any): Promise<void> {
+  if (Date.now() < nextMigrationAt) return;
+  if (migrationInFlight) return migrationInFlight;
+  migrationInFlight = (async () => {
+    try {
+      const result = await migrateLegacyPasswords(db);
+    nextMigrationAt = Date.now() + (result.skippedNoKey ? 60 * 60 * 1000 : 24 * 60 * 60 * 1000);
+      nextMigrationAt = Date.now() + (result.skippedNoKey ? 60 * 60 * 1000 : 24 * 60 * 60 * 1000);
+      if (result.migrated > 0 || result.cleaned > 0) invalidateDecryptedPasswordsCache(db);
+    } catch (err) {
+      nextMigrationAt = Date.now() + 60 * 60 * 1000;
+      console.warn("[passwordVault] Migração oportunista falhou:", err);
+    } finally {
+      migrationInFlight = null;
+    }
+  })();
+  return migrationInFlight;
+}
 
 /**
  * Rotas do cofre de senhas dos clientes.
@@ -90,11 +118,8 @@ passwordVaultRouter.get("/api/admin/credenciais", async (_req: Request, res: Res
     if (!db) {
       return res.status(500).json({ success: false, error: "Banco de dados indisponível" });
     }
-    // Migração oportunista: abrir o painel conclui a transição do
-    // legado (idempotente; sem chave, readAll abaixo responde 503).
-    await migrateLegacyPasswords(db).catch((err) => {
-      console.warn("[passwordVault] Migração oportunista falhou:", err);
-    });
+    // Migração oportunista com throttle (ver migrateLegacyThrottled).
+    await migrateLegacyThrottled(db);
     const { passwords, errors } = await readAllDecryptedPasswords(db);
     return res.json({ success: true, passwords, errors });
   } catch (err) {

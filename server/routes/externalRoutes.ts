@@ -35,7 +35,7 @@ import { claimLiveRefreshCooldown, isLiveRetryRefreshQuery } from "../utils/live
 import { embedProbeCacheControl, handleEmbedPlayerRequest, probeEmbedPlayer } from "../services/embedPlayerProxy";
 import { syncSaimoAllDeduped } from "../services/saimoCatalogScraper";
 import { createOpaqueProxyToken } from "../utils/helpers";
-import { getAdminDb } from "../firebaseAdmin";
+import { readSystemSettingsDoc } from "../services/firestoreDocCache";
 import { requireAdminAuth } from "../middlewares/requireAdminAuth";
 import { isLiveChannelBlocked, liveChannelIdentityKey } from "../../src/data/liveChannels";
 import { BLOCKED_EXTERNAL_CHANNELS } from "../services/blockedLiveChannels";
@@ -229,30 +229,23 @@ router.get("/api/admin/external-catalog", (_req, res) => {
 
 let activeSourceTests = 0;
 
-// Bloqueados (Firestore system_settings/live_channels) com cache curto:
-// a rota pública NÃO entrega canal bloqueado/removido pelo Byte — antes
-// o filtro era só no cliente e qualquer consumidor da API via o canal
-// oculto. Falha de leitura usa o último valor conhecido (nunca libera
-// tudo por erro transitório depois de já ter lido uma vez).
-let blockedIdsCache: { ids: string[]; at: number } | null = null;
+// Bloqueados (Firestore system_settings/live_channels) via cache
+// compartilhado (TTL 2min + stale-if-error + backoff — ver
+// firestoreDocCache.ts): a rota pública NÃO entrega canal
+// bloqueado/removido pelo Byte. O cache de 30s/worker anterior lia o
+// doc até ~5.760x/dia e ajudou a estourar a quota de leituras
+// (RESOURCE_EXHAUSTED em 2026-12-26); agora são no máximo ~720/dia
+// por worker com tráfego contínuo, e erro de quota serve o último
+// valor conhecido sem martelar o Firestore.
 async function loadBlockedChannelIds(): Promise<string[]> {
-  if (blockedIdsCache && Date.now() - blockedIdsCache.at < 30_000) return blockedIdsCache.ids;
-  const db = getAdminDb();
-  if (!db) return blockedIdsCache?.ids || [];
   try {
-    // Deadline curto: catálogo não pode pendurar esperando o Firestore.
-    const snap = await Promise.race([
-      db.collection("system_settings").doc("live_channels").get(),
-      new Promise<never>((_, reject) => setTimeout(() => reject(new Error("timeout lendo bloqueados")), 3000)),
-    ]);
-    const ids = snap.exists && Array.isArray(snap.data()?.blockedChannelIds)
-      ? snap.data().blockedChannelIds.filter((id: unknown) => typeof id === "string")
+    const snap = await readSystemSettingsDoc("live_channels");
+    return snap.exists && Array.isArray(snap.data?.blockedChannelIds)
+      ? snap.data.blockedChannelIds.filter((id: unknown) => typeof id === "string")
       : [];
-    blockedIdsCache = { ids, at: Date.now() };
-    return ids;
   } catch (err: any) {
     console.warn("[live-channels] Falha ao ler bloqueados:", err?.message || err);
-    return blockedIdsCache?.ids || [];
+    return [];
   }
 }
 // Lista estática de mortos confirmados também casa por identidade:

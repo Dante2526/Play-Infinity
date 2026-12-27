@@ -5,7 +5,7 @@
  * ({ enabled, trialEnabled, siteUrl, graphqlUrl, jonEnabled,
  * mangaEnabled, jonSiteUrl, mangaSiteUrl, updatedAt, updatedBy }),
  * lida pelo
- * servidor com cache curto (15s) e FAIL-OPEN: doc ausente, Firestore
+ * servidor com cache curto (60s; era 15s e ajudava a drenar a quota de leituras) e FAIL-OPEN: doc ausente, Firestore
  * fora/sem credencial ou timeout = HQ ligado nos domínios padrão/env —
  * erro nosso nunca derruba os quadrinhos de quem pagou. Só um
  * `enabled:false` lido de verdade desliga (rotas /api/hq/* = 503
@@ -41,7 +41,10 @@ const KITSUNE_DEFAULT_SITE_URL = "https://kitsuneyako.com";
 const FLIX_DEFAULT_SITE_URL = "https://mangaflix.net";
 
 export const HQ_SETTINGS_DOC = "hq_settings"; // system_settings/hq_settings
-const SETTINGS_TTL_MS = 15 * 1000;
+const SETTINGS_TTL_MS = 60 * 1000;
+// Falha de leitura (quota estourada etc.): não re-tentar a cada TTL —
+// backoff igual ao firestoreDocCache, servindo último valor/padrões.
+const ERROR_BACKOFF_MS = 5 * 60 * 1000;
 const READ_TIMEOUT_MS = 2500;
 const WRITE_TIMEOUT_MS = 5000;
 const DEFAULT_PAGE_CACHE_MAX_BYTES = 2 * 1024 * 1024 * 1024;
@@ -120,6 +123,7 @@ export interface HqSettingsDeps {
   dbProvider?: () => any | null;
   now?: () => number;
   ttlMs?: number;
+  errorBackoffMs?: number;
   readTimeoutMs?: number;
   cacheDir?: string;
   applyEnv?: (siteUrl: string | null, graphqlUrl: string | null) => void;
@@ -233,6 +237,7 @@ export function createHqSettingsService(deps: HqSettingsDeps = {}) {
   const dbProvider = deps.dbProvider || defaultDbProvider;
   const now = deps.now || Date.now;
   const ttlMs = deps.ttlMs ?? SETTINGS_TTL_MS;
+  const errorBackoffMs = deps.errorBackoffMs ?? ERROR_BACKOFF_MS;
   const readTimeoutMs = deps.readTimeoutMs ?? READ_TIMEOUT_MS;
   // Env original do processo, capturado antes de qualquer aplicação —
   // é pra ele que um campo null restaura.
@@ -352,7 +357,7 @@ export function createHqSettingsService(deps: HqSettingsDeps = {}) {
     return Number.isFinite(n) && n > 0 ? Math.floor(n) : DEFAULT_PAGE_CACHE_MAX_BYTES;
   };
 
-  let cache: { at: number; snapshot: Omit<HqSettingsSnapshot, "cacheAgeMs"> } | null = null;
+  let cache: { at: number; validForMs: number; snapshot: Omit<HqSettingsSnapshot, "cacheAgeMs"> } | null = null;
   let inflight: Promise<HqSettingsSnapshot> | null = null;
   let lastApplied: { site: string; graphql: string; jon: string; manga: string; kami: string; orange: string; oxe: string; kitsune: string; flix: string } | null = null;
 
@@ -565,8 +570,12 @@ export function createHqSettingsService(deps: HqSettingsDeps = {}) {
         lastError: warnings.length ? warnings.join(" ") : null,
       });
     } catch (err: any) {
-      const message = `Falha ao ler hq_settings: ${err?.message || err}`;
-      console.warn("[hqSettings]", message);
+      const raw = String(err?.message || err);
+      console.warn("[hqSettings] Falha ao ler hq_settings:", raw);
+      const quota = /RESOURCE_EXHAUSTED|quota exceeded/i.test(raw) || err?.code === 8;
+      const message = quota
+        ? "Quota diária de leituras do Firestore estourada — valendo a última configuração conhecida (ou os padrões, se ainda não houve leitura). Nova tentativa automática em alguns minutos; nada precisa ser feito."
+        : `Falha ao ler hq_settings: ${raw}`;
       if (cache) {
         // Último valor conhecido manda (desligado continua desligado
         // em falha transitória); só sem leitura nenhuma é fail-open.
@@ -577,7 +586,7 @@ export function createHqSettingsService(deps: HqSettingsDeps = {}) {
   }
 
   async function getSettings(force = false): Promise<HqSettingsSnapshot> {
-    if (!force && cache && now() - cache.at < ttlMs) {
+    if (!force && cache && now() - cache.at < cache.validForMs) {
       return { ...cache.snapshot, cacheAgeMs: now() - cache.at };
     }
     if (!inflight) {
@@ -585,7 +594,11 @@ export function createHqSettingsService(deps: HqSettingsDeps = {}) {
         try {
           const snapshot = await load();
           applySnapshot(snapshot);
-          cache = { at: now(), snapshot };
+          // Leitura falhou (source default/last-known com erro): segura
+          // o backoff inteiro sem bater no Firestore de novo. Doc
+          // ausente (sem erro) e aviso de domínio seguem no TTL curto.
+          const readFailed = snapshot.source !== "firestore" && !!snapshot.lastError;
+          cache = { at: now(), validForMs: readFailed ? errorBackoffMs : ttlMs, snapshot };
           return { ...snapshot, cacheAgeMs: 0 };
         } finally {
           inflight = null;
@@ -692,7 +705,7 @@ export function createHqSettingsService(deps: HqSettingsDeps = {}) {
       lastError: null,
     });
     const domainsChanged = applySnapshot(snapshot);
-    cache = { at: now(), snapshot };
+    cache = { at: now(), validForMs: ttlMs, snapshot };
     return { snapshot: { ...snapshot, cacheAgeMs: 0 }, domainsChanged };
   }
 

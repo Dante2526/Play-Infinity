@@ -3,14 +3,14 @@
  *
  * Config mora em `system_settings/app_popups` (leitura p/ autenticado,
  * escrita só admin — regra já publicada). Sem config salva valem os
- * templates abaixo: indicação e quadrinhos ligados (pedido do dono), os
+ * templates abaixo: indicação, quadrinhos e modo de voz ligados (pedido do dono), os
  * demais são exemplos desligados que o admin habilita e edita quando quiser.
  *
  * Frequência: aparece ao entrar no app; fechar some naquela sessão
  * (sessionStorage) e volta na próxima entrada — sem reabrir na navegação.
  */
 
-export type AppPopupTemplate = "referral" | "comics" | "news" | "maintenance" | "plus" | "custom";
+export type AppPopupTemplate = "referral" | "comics" | "voice" | "news" | "maintenance" | "plus" | "custom";
 
 export interface AppPopupConfig {
   id: string;
@@ -41,6 +41,14 @@ export const DEFAULT_APP_POPUPS: AppPopupConfig[] = [
     title: "Novidade: Quadrinhos Marvel e DC",
     body: "Agora você lê quadrinhos da Marvel e da DC direto no Play Infinity. Cliente Play Infinity pode testar a leitura por 30 minutos, uma vez — o teste começa ao tocar em Quero ver. Quem está no teste grátis de 30 minutos também lê dentro dele. Depois, a leitura é do Plano Plus, por R$ 17/mês no Pix, ou do vitalício.",
     ctaLabel: "Quero ver",
+  },
+  {
+    id: "voz",
+    template: "voice",
+    enabled: true,
+    title: "Novidade: controle por voz",
+    body: "Toque no microfone do player ou da busca e fale o comando: “pausar”, “continuar”, “avança 30 segundos”, “próximo episódio”, “pular abertura” ou o nome do filme, série ou canal. Com a permissão do microfone concedida, você também pode dizer “Infinity” para chamar o assistente. É opcional: sem microfone (como em muitas TVs) o app funciona normal pelo toque ou controle remoto.",
+    ctaLabel: "Entendi",
   },
   {
     id: "novidade",
@@ -76,7 +84,7 @@ export const DEFAULT_APP_POPUPS: AppPopupConfig[] = [
   },
 ];
 
-const TEMPLATES: AppPopupTemplate[] = ["referral", "comics", "news", "maintenance", "plus", "custom"];
+const TEMPLATES: AppPopupTemplate[] = ["referral", "comics", "voice", "news", "maintenance", "plus", "custom"];
 
 /** Mescla a config salva sobre os templates (campo inválido cai no padrão). */
 export function mergeAppPopupsConfig(raw: any): AppPopupConfig[] {

@@ -54,7 +54,7 @@ import { decideNextEpisodePrefetch, audioFromPriority, prefetchTransitionImage, 
 import { serverProvidesOwnSubtitle, subtitleRestoreKey } from "../utils/subtitleSync";
 import { useSeasonEpisodes } from "../hooks/useSeasonEpisodes";
 import { useEpisodeNavigation } from "../hooks/useEpisodeNavigation";
-import { buildPlayerServers, type PlayerServerItem } from "../services/playerServers";
+import { buildPlayerServers, withSaimoSessionParam, type PlayerServerItem } from "../services/playerServers";
 import { isCurrentPlayerMessageSource, waitForPlayerLookup } from "../utils/playerFrameMessages";
 import { loadPlayerPrefs, updatePlayerPrefs, normalizePlaybackRate, resolveReconnectServerKey, createSlowConnectionState, observeSlowConnection, tickSlowConnection, introSkipSeconds, nextEpisodeTarget, AUTOPLAY_COUNTDOWN_SECONDS, type PlayerPrefs, type IntroMarker } from "../utils/playerPrefs";
 import { getOfflineEpisodeIndex, markDownloadIncompatible } from "../services/downloadService";
@@ -1464,7 +1464,7 @@ export function VideoPlayerModal({
   // (factory do useMemo executa no render) — depois dele era TDZ e
   // derrubava o modal inteiro (ReferenceError em produção).
   const saimoSessionRef = useRef<{ key: string; session: string }>({ key: "", session: "" });
-  const saimoSessionKey = `${effectiveMovieId || tmdbId || resolvedId}:${season}:${episode}`;
+  const saimoSessionKey = `${effectiveMovieId || tmdbId || resolvedId}`; // por título: pinKey separa episódio/áudio/prefer; estável entre episódios evita desencontro navegação/preparado
   if (saimoSessionRef.current.key !== saimoSessionKey) {
     saimoSessionRef.current = {
       key: saimoSessionKey,
@@ -1473,6 +1473,15 @@ export function VideoPlayerModal({
         : `saimo_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 12)}`,
     };
   }
+
+  // URLs pré-resolvidas do health vêm sem session= (cache compartilhado);
+  // carimba a sessão do modal ao guardar no plano — cobre abertura,
+  // retry, episódio e próximo preparado num ponto só.
+  const stampSaimoUrls = (urls: Record<string, string>) => {
+    const out = { ...urls };
+    for (const k of Object.keys(out)) if (k.startsWith('srv_saimo')) out[k] = withSaimoSessionParam(out[k], saimoSessionRef.current.session);
+    return out;
+  };
 
   // Servidores oficiais homologados (construção pura em services/playerServers.ts, Fase 4):
   // MixDrop/WatchPlayer/VIP como fallbacks, BYSE primeiro.
@@ -1709,7 +1718,7 @@ export function VideoPlayerModal({
     const prevPlan=startupPlanRef.current?.identity===identity?startupPlanRef.current:null;
     startupPlanRef.current={identity,
       candidates:prevPlan?[...new Set([...prevPlan.candidates,...result.candidates])]:result.candidates,
-      urls:prevPlan?{...prevPlan.urls,...result.urls}:result.urls,
+      urls:prevPlan?{...prevPlan.urls,...stampSaimoUrls(result.urls)}:stampSaimoUrls(result.urls),
       hints:mergedHints,
       // Preferência explícita guardada no plano: a cascata
       // (nextStartupKey) lidera a cauda inconclusiva com ela.
@@ -2232,7 +2241,7 @@ export function VideoPlayerModal({
         episode: target.episode,
         selected: result.selected,
         candidates: result.candidates,
-        urls: result.urls,
+        urls: stampSaimoUrls(result.urls),
         hints: result.hints,
         health: capturedHealth,
         preferredServerKey: selectedServerKey,
@@ -3777,6 +3786,12 @@ export function VideoPlayerModal({
   // Ao abrir o modal ou mudar mídia: prioriza o Player 1 (WatchPlayer) com skin Netflix
   useEffect(() => {
     if (isOpen) {
+      // Nova abertura/mudança de mídia = novo frame: bump gera
+      // frameClockKey novo (relógios de startup não herdam o tempo
+      // de um frame anterior com URL byte-idêntica sem cb=, ex.
+      // pré-resolvida do health) e reativa as guardas anti-tick/
+      // erro residual de 1,5s/3s.
+      bumpTransitionEpoch();
       // Abertura explícita do título: se ele tinha sido removido do
       // Continue Assistindo (supressão anti-ressurreição da sessão
       // anterior/mini-player), reassistir volta a gravar progresso.
@@ -4745,7 +4760,12 @@ export function VideoPlayerModal({
           const graceFrameKey = `${activeIframeUrlRef.current || ""}:${transitionEpochRef.current}`;
           if (mseNativeGraceFrameRef.current !== graceFrameKey) {
             mseNativeGraceFrameRef.current = graceFrameKey;
-            mseNativeGraceUntilRef.current = Date.now() + 4500;
+            // Retomado (?t=): MP4 sem faststart exige Ranges sequenciais
+            // (head→moov na cauda) no mesmo nó que já provou lento no
+            // MSE — 4,5s matava antes dos metadados. 9s na retomada
+            // (4,5 MSE + 9 = 13,5 < main 14s com alternativa).
+            const mseGraceMs = lastKnownTimeRef.current > 2 ? 9000 : 4500;
+            mseNativeGraceUntilRef.current = Date.now() + mseGraceMs;
             // O load nativo invalida metadados/autoplay do elemento MSE:
             // duration antiga não pode segurar o watchdog como "vivo",
             // nem candidato de gesto velho declarar capa sobre o nativo
@@ -4770,7 +4790,7 @@ export function VideoPlayerModal({
             // rearm) recheca no fim da graça — sem isto, limpar
             // gesto/pausa aqui deixava o frame sem watchdog nenhum.
             mseNativeGraceRearmRef.current?.(graceFrameKey);
-            console.info(`[VideoPlayerModal] MSE→nativo (${selectedServerKey}): graça de 4,5s pro nativo entregar metadados.`);
+            console.info(`[VideoPlayerModal] MSE→nativo (${selectedServerKey}): graça de ${mseGraceMs / 1000}s pro nativo entregar metadados.`);
           }
         }
       } else if (event.data.type === "WATCHPLAY_INTRO_ACTIVE") {
@@ -5739,6 +5759,9 @@ export function VideoPlayerModal({
       cleanUrl.startsWith("/api/native-player") ||
       cleanUrl.endsWith(".mp4")
     ) {
+      // Mesmo URL do frame atual: sem bump o relógio persistente
+      // herdaria o tempo do frame anterior (watchdog em 100ms).
+      if (resolveStreamIframeUrl(cleanUrl) === activeIframeUrlRef.current) bumpTransitionEpoch();
       setActiveIframeUrl(resolveStreamIframeUrl(cleanUrl));
       setExtractedSource(cleanUrl);
       if (!isSkinSupportedServerKey(selectedServerKey)) {
@@ -5756,6 +5779,7 @@ export function VideoPlayerModal({
       if (extractEpoch !== serverSelectionEpochRef.current) return;
 
       if (data.success && data.playerUrl) {
+        if (resolveStreamIframeUrl(data.playerUrl) === activeIframeUrlRef.current) bumpTransitionEpoch();
         setActiveIframeUrl(resolveStreamIframeUrl(data.playerUrl));
         setExtractedSource(data.playerUrl);
         if (!isSkinSupportedServerKey(selectedServerKey)) {

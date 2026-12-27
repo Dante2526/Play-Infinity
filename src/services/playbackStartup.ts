@@ -364,6 +364,31 @@ export function prefetchPlaybackCandidates(input: { id: string; type: 'movie' | 
   void promise.then(v => { if (!v && candidatesPrefetch?.promise === promise) candidatesPrefetch = null; });
 }
 
+/**
+ * Probe Saimo pode provar a mídia oposta (HLS caiu, MP4 vivo): a URL
+ * sai com prefer=mp4 sob srv_saimo_hls. Re-key pra chave da mídia
+ * provada alinha rótulo/isMatch/perfil de retomada/prefer da renovação.
+ */
+export function rekeySaimoSelection(
+  selected: string | undefined,
+  candidates: string[],
+  urls: Record<string, string>,
+  health: ServerHealthMap,
+): { selected: string | undefined; candidates: string[]; urls: Record<string, string> } {
+  if (selected !== 'srv_saimo_hls' && selected !== 'srv_saimo_mp4') return { selected, candidates, urls };
+  const kind = health[selected]?.mediaKind;
+  const opposite = selected === 'srv_saimo_hls' ? 'srv_saimo_mp4' : 'srv_saimo_hls';
+  const wantKind = opposite === 'srv_saimo_mp4' ? 'mp4' : 'hls';
+  if (kind !== wantKind) return { selected, candidates, urls };
+  const nextUrls = { ...urls };
+  if (nextUrls[selected] && !nextUrls[opposite]) nextUrls[opposite] = nextUrls[selected];
+  return {
+    selected: opposite,
+    candidates: candidates.map(k => k === selected ? opposite : k),
+    urls: nextUrls,
+  };
+}
+
 export async function preparePlaybackStartup(
   input: StartupInput,
   signal: AbortSignal,
@@ -816,7 +841,9 @@ export async function preparePlaybackStartup(
     }
   }
 
-  return { selected: selection.selected, candidates: selection.candidates, hints, urls };
+
+  const rekeyed = rekeySaimoSelection(selection.selected, selection.candidates, urls, health);
+  return { selected: rekeyed.selected, candidates: rekeyed.candidates, hints, urls: rekeyed.urls };
 }
 
 export function nextStartupKey(keys: string[], attempted: Set<string>, rawHealth: ServerHealthMap, hints?: Record<string, CatalogueHint>, preferred?: string) {

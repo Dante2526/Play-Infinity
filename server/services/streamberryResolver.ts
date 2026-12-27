@@ -1614,15 +1614,17 @@ export function buildStreamberryWrapperHtml(
       }
     }
     if (d.type === "SEEK" && v && typeof d.targetTime === "number") {
+      if (d.resumePlay) { userPaused = false; pausedAtMs = null; }
       var seekTarget = clampSeekTarget(d.targetTime);
-      if (v.readyState >= 1) { v.currentTime = seekTarget; sendStatus(); }
+      if (v.readyState >= 1) { v.currentTime = seekTarget; if (d.resumePlay && v.paused) autoPlay(); sendStatus(); }
       else { initialSeek = seekTarget; appliedInitial = false; }
     }
     if (d.type === "SEEK_ABSOLUTE" && v && typeof d.time === "number") {
+      if (d.resumePlay) { userPaused = false; pausedAtMs = null; }
       var absTarget = clampSeekTarget(d.time);
       if (v.readyState >= 1) {
         v.currentTime = absTarget;
-        if (d.resumePlay && v.paused && !userPaused) { autoPlay(); }
+        if (d.resumePlay && v.paused) { autoPlay(); }
         sendStatus();
       } else {
         initialSeek = absTarget;
@@ -1630,13 +1632,14 @@ export function buildStreamberryWrapperHtml(
       }
     }
     if (d.type === "SEEK_RELATIVE" && v && typeof d.seconds === "number") {
+      if (d.resumePlay) { userPaused = false; pausedAtMs = null; }
       var relBase = v.readyState >= 1 ? (v.currentTime || 0) : (initialSeek || v.currentTime || 0);
       var relTarget = typeof d.time === "number" && isFinite(d.time)
           ? clampSeekTarget(d.time)
           : clampSeekTarget(relBase + d.seconds);
       if (v.readyState >= 1) { v.currentTime = relTarget; }
       else { initialSeek = relTarget; appliedInitial = false; }
-      if (d.resumePlay && v.paused && !userPaused) { autoPlay(); }
+      if (d.resumePlay && v.paused) { autoPlay(); }
       sendStatus();
     }
     if (d.type === "SKIP_INTRO" && v) {

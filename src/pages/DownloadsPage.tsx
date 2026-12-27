@@ -146,7 +146,9 @@ export function DownloadsPage({
         quality: item.quality,
         profileId: item.profileId,
         isAnime: item.isAnime,
-        audio: item.audio
+        audio: item.audio,
+        certification: item.certification,
+        adult: item.adult
       });
     }
     setTravelQueue(getTravelQueue());
@@ -252,9 +254,13 @@ export function DownloadsPage({
         backdropUrl: historyItem.backdropUrl,
         quality: historyItem.quality,
         profileId: historyItem.profileId,
+        profileKind: historyItem.profileKind,
+        certification: historyItem.certification,
+        adult: historyItem.adult,
         isAnime: historyItem.isAnime,
-        audio: historyItem.audio,
+        audio: info.audio ?? historyItem.audio,
         downloadUrls: info.downloadUrls,
+        downloadCandidateAudios: info.downloadCandidateAudios,
         intentProfileId,
         intentProfileKind
       });

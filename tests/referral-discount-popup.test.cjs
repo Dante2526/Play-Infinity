@@ -231,7 +231,7 @@ test('valores cheios por plano/método e teto mínimo da cobrança', () => {
   assert.deepEqual(RD.computeDiscountedValue(2.5), { discountedValue: 1, discount: 1.5 });
 });
 
-test('pop-ups: indicação e quadrinhos ligados por padrão, exemplos desligados, fechar some na sessão', () => {
+test('pop-ups: indicação, quadrinhos e voz ligados por padrão, exemplos desligados, fechar some na sessão', () => {
   const defaults = POP.mergeAppPopupsConfig(null);
   assert.equal(defaults.find((p) => p.id === 'indicacao').enabled, true);
   const quadrinhos = defaults.find((p) => p.id === 'quadrinhos');
@@ -243,7 +243,7 @@ test('pop-ups: indicação e quadrinhos ligados por padrão, exemplos desligados
   assert.match(quadrinhos.body, /teste começa ao tocar em Quero ver/, 'clique que ativa é avisado');
   assert.match(quadrinhos.body, /Plano Plus/);
   assert.match(quadrinhos.body, /R\$ 17\/mês/);
-  assert.deepEqual(defaults.filter((p) => p.enabled).map((p) => p.id), ['indicacao', 'quadrinhos']);
+  assert.deepEqual(defaults.filter((p) => p.enabled).map((p) => p.id), ['indicacao', 'quadrinhos', 'voz']);
   assert.ok(defaults.length >= 6);
 
   // Config antiga salva sem o quadrinhos: ele entra pelo padrão ligado.
@@ -263,9 +263,10 @@ test('pop-ups: indicação e quadrinhos ligados por padrão, exemplos desligados
 
   const dismissed = new Set([POP.popupDismissKey('u1', merged.find((p) => p.id === 'manutencao'))]);
   const visible = POP.visibleAppPopups(merged, 'u1', (k) => dismissed.has(k));
-  assert.equal(visible.length, 0);
-  // Outro usuário / nova sessão: aparece de novo.
-  assert.equal(POP.visibleAppPopups(merged, 'u2', () => false).length, 1);
+  // Manutenção fechada na sessão; sobra só o card de voz (ligado por padrão).
+  assert.deepEqual(visible.map((p) => p.id), ['voz']);
+  // Outro usuário / nova sessão: manutenção volta (voz + manutenção).
+  assert.deepEqual(POP.visibleAppPopups(merged, 'u2', () => false).map((p) => p.id), ['voz', 'manutencao']);
 });
 
 test('fiação: pagamento concede, webhook revoga, checkout aplica, admin lista, app mostra', () => {

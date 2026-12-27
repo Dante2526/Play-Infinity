@@ -1847,8 +1847,8 @@ export default function App() {
         downloadProfileId: ownDownload.profileId,
         activeProfileId: readActiveProfileId(),
         registeredProfileId: registered?.profileId,
-        registeredCertificationAge: certificationAge(registered?.certification),
-      }) && allowedBy(registered?.certification || null, null)) {
+        registeredCertificationAge: certificationAge(registered?.certification ?? ownDownload.certification),
+      }) && ownDownload.adult !== true && allowedBy(registered?.certification || ownDownload.certification || null, null)) {
         return true;
       }
     }

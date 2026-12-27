@@ -28,7 +28,6 @@ import {
   checkEpisodeDownloadAvailability,
   checkMovieDownloadAvailability,
   clearDownloadExclusion,
-  getActiveDownload,
   getActiveDownloads,
   getDownloadExclusions,
   getDownloadHistory,
@@ -229,6 +228,8 @@ export function addToTravelQueue(input: {
   profileId?: string;
   isAnime?: boolean;
   audio?: "dub" | "leg" | "unknown";
+  certification?: string;
+  adult?: boolean;
   validityDays?: number;
 }): TravelQueueItem {
   const id =
@@ -254,6 +255,8 @@ export function addToTravelQueue(input: {
     quality: input.quality,
     isAnime: input.isAnime ?? downloaded?.isAnime,
     audio: input.audio ?? downloaded?.audio,
+    certification: input.certification ?? downloaded?.certification,
+    adult: input.adult ?? downloaded?.adult,
     addedAt: now,
     validityDays,
     ...(downloaded?.hasOfflineBlob
@@ -279,7 +282,7 @@ export function getTravelWarnings(now = Date.now()): Array<{
   status: TravelItemStatus;
 }> {
   const downloads = new Map(getDownloadHistory().map((d) => [d.id, d]));
-  const activeId = getActiveDownload()?.id;
+  const activeIds = activeDownloadIds();
   return getTravelQueue()
     .map((item) => ({
       item,
@@ -287,7 +290,7 @@ export function getTravelWarnings(now = Date.now()): Array<{
         item,
         now,
         !!downloads.get(item.id)?.hasOfflineBlob,
-        activeId === item.id,
+        activeIds.has(item.id),
       ),
     }))
     .filter(({ status }) => status === "expiring" || status === "expired");
@@ -411,10 +414,11 @@ async function startDownloadFor(input: {
     quality: input.quality,
     profileId: input.profileId,
     isAnime: input.isAnime,
-    audio: input.audio,
+    audio: info.audio ?? input.audio,
     certification: input.certification,
     adult: input.adult,
     downloadUrls: info.downloadUrls,
+    downloadCandidateAudios: info.downloadCandidateAudios,
     // Item 39: automático negado pelo servidor (plano revogado/
     // vencido depois do cache local) fica dormente em silêncio —
     // card do Plus só nasce de clique ("baixar agora"/renovar manual).
@@ -561,7 +565,6 @@ export async function runSmartDownloadScan(): Promise<void> {
     const state = loadState();
     const downloads = getDownloadHistory();
     const downloadsById = new Map(downloads.map((d) => [d.id, d]));
-    const activeId = getActiveDownload()?.id || null;
     const conn = connectionSnapshot();
 
     // (8) preferência da nuvem (1x por conta) + audiência direcionada.
@@ -597,7 +600,7 @@ export async function runSmartDownloadScan(): Promise<void> {
     const travelPlan = planTravelQueue({
       items: queue,
       offlineReady,
-      downloadingId: downloadInProgress() ? activeId : null,
+      downloadingIds: activeDownloadIds(),
       now,
     });
 
@@ -702,7 +705,7 @@ export async function runSmartDownloadScan(): Promise<void> {
     for (const id of plan.deleteIds) {
       // Nunca apagar o que está baixando nem o que está na fila de
       // viagem (validade manda nele, não o apagar-assistido).
-      if (activeDownloadIds().has(id) || id === activeId || travelIds.has(id)) continue;
+      if (activeDownloadIds().has(id) || travelIds.has(id)) continue;
       // Tocando agora (reassistindo o concluído): adia p/ próxima varredura.
       if (removeDownloadFromHistory(id, { manual: false })) {
         recordTelemetry(state, "watched_deleted");

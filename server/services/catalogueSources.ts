@@ -31,10 +31,30 @@ export function getVizerCatalogStatus() {
   return { movies: getVizerMovieIndex().size, episodes: getVizerEpisodeIndex().size, series: getVizerSeriesSeasonsIndex().size };
 }
 
-/** Espelho do getVizerCatalogStatus para o catálogo encontrei (fallback, mais filmes). */
+/** Catálogo primário (Encontrei: domínio estável, mais filmes). */
 export function getEncontreiCatalogStatus() {
   loadCatalogs();
   return { movies: getEncontreiMovieIndex().size, episodes: getEncontreiEpisodeIndex().size, series: getEncontreiSeriesSeasonsIndex().size };
+}
+
+/**
+ * Hierarquia de catálogo (decisão do dono, 2026-12-26): Encontrei é a
+ * fonte primária live (domínio estável, mais filmes); Vizer é só
+ * descoberta (estreia/episódio fundo) — o domínio dele troca a cada
+ * poucos dias e não pode segurar lookup nem pintar o painel de erro.
+ * Vizer live só é consultado quando o primário não resolveu, quando só
+ * há áudio não-dublado provado (busca de dublado PT-BR continua) ou em
+ * refresh explícito. Cópia local do Vizer já indexada entra sem rede.
+ */
+export function shouldConsultVizerLive(
+  primary: { audio?: string } | null | undefined,
+  hasVizerIndexSource: boolean,
+  refresh = false,
+): boolean {
+  if (refresh) return true;
+  if (hasVizerIndexSource) return false;
+  if (!primary) return true;
+  return !/dublad/i.test(primary.audio || '');
 }
 
 /** Read both catalogue copies independently, including StreamTape-only entries.
@@ -138,12 +158,12 @@ async function getCatalogueMediaSources(provider: 'streamtape' | 'mixdrop', id: 
       { source: 'vizer' as const, entry: tv ? getVizerEpisodeIndex().get(epKey) : getVizerMovieIndex().get(id),
         live: () => tv ? resolveVizerEpisode(id, season!, episode!, name) : resolveVizerMovie(id, name) },
     ];
-    const results = await Promise.all(lookups.map(async lookup => {
+    const runLookup = async (lookup: typeof lookups[number], consultLive = true) => {
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
         const entry = refresh ? null : lookup.entry;
         const entryId = cleanCatalogFileId(entry?.servers?.[provider]);
-        const live = entryId ? null : await Promise.race([
+        const live = entryId || !consultLive ? null : await Promise.race([
           lookup.live(), new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 9000); }),
         ]);
         const liveFileId = entryId ? null : cleanCatalogFileId(live?.[provider]);
@@ -151,8 +171,15 @@ async function getCatalogueMediaSources(provider: 'streamtape' | 'mixdrop', id: 
         return fileId ? { fileId, source: lookup.source, discovered: Boolean(liveFileId), audio: (live as any)?.server_audio?.[provider] || entry?.server_audio?.[provider] || entry?.audio || live?.audio || lookup.entry?.audio || '' } : null;
       } catch { return null; }
       finally { clearTimeout(timer); }
-    }));
-    const found = results.filter((value): value is NonNullable<typeof value> => !!value);
+    };
+    // Encontrei primário primeiro; Vizer (descoberta) só entra live se o
+    // primário não resolveu dublado — domínio trocado/lento do Vizer não
+    // segura mais lookup que o Encontrei já resolveu. Cópia local do
+    // Vizer segue entrando sem rede como fallback de rotação.
+    const primary = await runLookup(lookups[0]);
+    const vizerIndexId = cleanCatalogFileId(lookups[1].entry?.servers?.[provider]);
+    const vizer = await runLookup(lookups[1], shouldConsultVizerLive(primary, Boolean(vizerIndexId), refresh));
+    const found = [primary, vizer].filter((value): value is NonNullable<typeof value> => !!value);
     // Evidência live nova alimenta o liveDiscovered compartilhado (melhor
     // áudio primeiro, PT-BR); fileId só de índice não é pinado por 6h.
     const bestDiscovered = found.filter(value => value.discovered)
@@ -345,12 +372,14 @@ export async function getByseSources(id: number, season?: number, episode?: numb
   if (cachedByse) {
     return [{ fileId: cachedByse, audio: cachedLive?.server_audio?.byse || '', source: 'encontrei' as const }];
   }
-  const found = (await Promise.all((['encontrei', 'vizer'] as const).map(async source => {
+  const runSource = async (source: 'encontrei' | 'vizer', consultLive = true) => {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const work = async () => {
       const entry = source === 'encontrei' ? (tv ? getEncontreiEpisodeIndex().get(key) : getEncontreiMovieIndex().get(id)) : (tv ? getVizerEpisodeIndex().get(key) : getVizerMovieIndex().get(id));
       const entryByse = cleanCatalogFileId(entry?.servers?.byse);
       if (!refresh && entryByse) return { fileId: entryByse, audio: entry.server_audio?.byse || entry.audio || '', source };
+      // Vizer demovido a descoberta: sem consulta live, só a cópia local.
+      if (!consultLive) return entryByse ? { fileId: entryByse, audio: entry.server_audio?.byse || entry.audio || '', source } : null;
       let raw: any;
       if (source === 'encontrei') {
         if (tv) {
@@ -403,7 +432,11 @@ export async function getByseSources(id: number, season?: number, episode?: numb
     };
     try { return await Promise.race([work(), new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 12000); })]); }
     catch { return null; } finally { clearTimeout(timer); }
-  }))).filter((x): x is NonNullable<typeof x> => !!x).sort((a,b) => Number(a.audio !== 'Dublado') - Number(b.audio !== 'Dublado'));
+  };
+  const primaryByse = await runSource('encontrei');
+  const vizerEntryByse = cleanCatalogFileId((tv ? getVizerEpisodeIndex().get(key) : getVizerMovieIndex().get(id))?.servers?.byse);
+  const vizerByse = await runSource('vizer', shouldConsultVizerLive(primaryByse, Boolean(vizerEntryByse), refresh));
+  const found = [primaryByse, vizerByse].filter((x): x is NonNullable<typeof x> => !!x).sort((a,b) => Number(a.audio !== 'Dublado') - Number(b.audio !== 'Dublado'));
 
   // 3ª fonte live de catálogo (Streamberry, sem cookie, 0.38s da VPS):
   // acionada apenas quando encontrei + vizer não retornaram BYSE e há título informado.

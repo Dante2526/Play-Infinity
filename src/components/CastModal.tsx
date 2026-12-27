@@ -763,10 +763,10 @@ export const CastModal: React.FC<CastModalProps> = ({ onClose, streamUrl, title,
         let mixdropFileId: string | null = null;
 
         if (mediaDetails.mediaType === 'series' && mediaDetails.season && mediaDetails.episode) {
-          const res = await findEpisode(mediaDetails.tmdbId, mediaDetails.season, mediaDetails.episode);
+          const res = await findEpisode(mediaDetails.tmdbId, mediaDetails.season, mediaDetails.episode, false, title || undefined);
           mixdropFileId = res?.mixdrop || null;
         } else {
-          const res = await findMovieByTmdbId(mediaDetails.tmdbId);
+          const res = await findMovieByTmdbId(mediaDetails.tmdbId, false, title || undefined);
           mixdropFileId = res?.mixdrop || null;
         }
 

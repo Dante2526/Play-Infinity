@@ -46,7 +46,7 @@ let _encontreiSeriesSeasonsIndex: Map<number, number[]> | SqliteSeriesSeasonsInd
 let _encontreiLastMtime = 0;
 let _encontreiSqliteStore: EncontreiSqliteStore | null = null;
 
-// Catálogo vizer (PRIMÁRIO, mais episódios)
+// Catálogo vizer (DESCOBERTA: estreia/episódio fundo; primário é o Encontrei)
 // Quando SQLite disponível (Node 24+), os 3 índices abaixo viram adaptadores
 // que consultam vizer-catalog.db (READ-ONLY) — ver tryLoadVizerSqlite().
 let _vizerCatalog: any = null;

@@ -192,6 +192,6 @@ test('fallback MSE->nativo preserva velocidade nos dois wrappers', () => {
     const src = read(rel);
     assert.match(src, /savedRate/);
     assert.match(src, /playbackRate = savedRate/);
-    assert.match(src, /mp4-mse-engine\.js\?v=8/);
+    assert.match(src, /mp4-mse-engine\.js\?v=9/);
   }
 });

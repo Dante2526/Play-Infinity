@@ -54,9 +54,77 @@ function saveLocalChannelSettings(settings: LiveChannelSettings) {
 }
 
 /**
- * Busca configurações do Firestore com fallback local
+ * Estado compartilhado do listener: App (player aberto), LiveTvPage e
+ * AdminLiveChannels assinavam o MESMO doc ao mesmo tempo — 3 listeners
+ * e 3x a leitura inicial + cada atualização. Agora é 1 listener por
+ * aba com refcount; fetch usa o valor compartilhado/cache local fresco
+ * em vez de getDoc extra (o admin fazia fetch + subscribe = 2 leituras).
+ * Erro do listener (ex.: quota RESOURCE_EXHAUSTED) entra em backoff de
+ * 5min: novas assinaturas servem o cache local sem recriar listener
+ * martelando o Firestore.
+ */
+const SETTINGS_FRESH_MS = 2 * 60 * 1000;
+const LISTENER_ERROR_BACKOFF_MS = 5 * 60 * 1000;
+let sharedSettings: LiveChannelSettings | null = null;
+let sharedSettingsAt = 0;
+let sharedUnsubscribe: (() => void) | null = null;
+let listenerErrorUntil = 0;
+const settingsSubscribers = new Set<(settings: LiveChannelSettings) => void>();
+
+function publishSettings(settings: LiveChannelSettings) {
+  sharedSettings = settings;
+  sharedSettingsAt = Date.now();
+  saveLocalChannelSettings(settings);
+  settingsSubscribers.forEach((cb) => {
+    try { cb(settings); } catch { /* assinante quebrado não derruba os outros */ }
+  });
+}
+
+function ensureSharedListener(): void {
+  if (sharedUnsubscribe || Date.now() < listenerErrorUntil) return;
+  try {
+    const ref = doc(db, SETTINGS_DOC_PATH, SETTINGS_DOC_ID);
+    sharedUnsubscribe = onSnapshot(
+      ref,
+      (snap) => {
+        if (snap.exists()) {
+          const data = snap.data() as LiveChannelSettings;
+          publishSettings({
+            blockedChannelIds: Array.isArray(data.blockedChannelIds) ? data.blockedChannelIds : [],
+            customServers: data.customServers || {},
+            updatedAt: data.updatedAt,
+            updatedBy: data.updatedBy
+          });
+        } else {
+          publishSettings(DEFAULT_SETTINGS);
+        }
+      },
+      (err) => {
+        console.warn("[liveChannelService] Erro no listener do Firestore:", err);
+        sharedUnsubscribe = null;
+        listenerErrorUntil = Date.now() + LISTENER_ERROR_BACKOFF_MS;
+        const local = getLocalChannelSettings();
+        settingsSubscribers.forEach((cb) => {
+          try { cb(local); } catch { /* idem */ }
+        });
+      }
+    );
+  } catch (e) {
+    console.warn("[liveChannelService] Falha ao criar snapshot listener:", e);
+    listenerErrorUntil = Date.now() + LISTENER_ERROR_BACKOFF_MS;
+  }
+}
+
+/**
+ * Busca configurações: valor compartilhado fresco ou cache local
+ * recente vencem sem leitura; só sem nada fresco vai ao Firestore
+ * (1 getDoc, que também alimenta o estado compartilhado).
  */
 export async function fetchLiveChannelSettings(): Promise<LiveChannelSettings> {
+  if (sharedSettings && Date.now() - sharedSettingsAt < SETTINGS_FRESH_MS) {
+    return sharedSettings;
+  }
+  if (Date.now() < listenerErrorUntil) return getLocalChannelSettings();
   try {
     const ref = doc(db, SETTINGS_DOC_PATH, SETTINGS_DOC_ID);
     const snap = await getDoc(ref);
@@ -68,48 +136,37 @@ export async function fetchLiveChannelSettings(): Promise<LiveChannelSettings> {
         updatedAt: data.updatedAt,
         updatedBy: data.updatedBy
       };
-      saveLocalChannelSettings(merged);
+      publishSettings(merged);
       return merged;
     }
+    publishSettings(DEFAULT_SETTINGS);
+    return DEFAULT_SETTINGS;
   } catch (e) {
     console.warn("[liveChannelService] Erro ao buscar configurações do Firestore, usando cache:", e);
+    listenerErrorUntil = Date.now() + LISTENER_ERROR_BACKOFF_MS;
   }
   return getLocalChannelSettings();
 }
 
 /**
- * Assina atualizações em tempo real do Firestore para canais bloqueados e servidores customizados
+ * Assina atualizações em tempo real (listener único compartilhado).
+ * Entrega o valor conhecido na hora, se houver.
  */
 export function subscribeLiveChannelSettings(callback: (settings: LiveChannelSettings) => void): () => void {
-  try {
-    const ref = doc(db, SETTINGS_DOC_PATH, SETTINGS_DOC_ID);
-    return onSnapshot(
-      ref,
-      (snap) => {
-        if (snap.exists()) {
-          const data = snap.data() as LiveChannelSettings;
-          const merged: LiveChannelSettings = {
-            blockedChannelIds: Array.isArray(data.blockedChannelIds) ? data.blockedChannelIds : [],
-            customServers: data.customServers || {},
-            updatedAt: data.updatedAt,
-            updatedBy: data.updatedBy
-          };
-          saveLocalChannelSettings(merged);
-          callback(merged);
-        } else {
-          callback(DEFAULT_SETTINGS);
-        }
-      },
-      (err) => {
-        console.warn("[liveChannelService] Erro no listener do Firestore:", err);
-        callback(getLocalChannelSettings());
-      }
-    );
-  } catch (e) {
-    console.warn("[liveChannelService] Falha ao criar snapshot listener:", e);
-    callback(getLocalChannelSettings());
-    return () => {};
+  settingsSubscribers.add(callback);
+  ensureSharedListener();
+  if (sharedSettings) {
+    try { callback(sharedSettings); } catch { /* idem */ }
+  } else if (Date.now() < listenerErrorUntil) {
+    try { callback(getLocalChannelSettings()); } catch { /* idem */ }
   }
+  return () => {
+    settingsSubscribers.delete(callback);
+    if (settingsSubscribers.size === 0 && sharedUnsubscribe) {
+      sharedUnsubscribe();
+      sharedUnsubscribe = null;
+    }
+  };
 }
 
 /**
@@ -126,8 +183,8 @@ export async function toggleChannelBlock(channelId: string, blocked: boolean, ad
     updatedAt: new Date().toISOString(),
     updatedBy: adminEmail || "admin"
   }, { merge: true });
-  const current = getLocalChannelSettings();
-  saveLocalChannelSettings({
+  const current = sharedSettings || getLocalChannelSettings();
+  publishSettings({
     ...current,
     blockedChannelIds: blocked
       ? Array.from(new Set([...current.blockedChannelIds, channelId]))
@@ -153,11 +210,11 @@ export async function saveChannelCustomServers(
     updatedAt: new Date().toISOString(),
     updatedBy: adminEmail || "admin"
   }, { merge: true });
-  const current = getLocalChannelSettings();
+  const current = sharedSettings || getLocalChannelSettings();
   const updatedCustomServers = { ...current.customServers };
   if (servers && servers.length > 0) updatedCustomServers[channelId] = servers;
   else delete updatedCustomServers[channelId];
-  saveLocalChannelSettings({ ...current, customServers: updatedCustomServers });
+  publishSettings({ ...current, customServers: updatedCustomServers });
 }
 
 /**

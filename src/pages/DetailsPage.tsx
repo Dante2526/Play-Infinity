@@ -1430,10 +1430,10 @@ export function DetailsPage({
     downloadProfileId: ownKidsDownload.profileId,
     activeProfileId: readActiveProfileId(),
     registeredProfileId: registeredKidsCert?.profileId,
-    registeredCertificationAge: certificationAge(registeredKidsCert?.certification),
+    registeredCertificationAge: certificationAge(registeredKidsCert?.certification ?? ownKidsDownload.certification),
   }) && isAllowedForKids({
-    certification: registeredKidsCert?.certification,
-    adult: item.adult === true,
+    certification: registeredKidsCert?.certification ?? ownKidsDownload.certification,
+    adult: item.adult === true || ownKidsDownload.adult === true,
   }) && isKidsSafe({ ...item, isAnime: isAnimeItem, isDorama: isDoramaItem }));
   const kidsGate = kidsDownloadProven ? "allowed" as const : kidsGateRaw;
   // Prova nova (catálogo/TMDB liberou): registra p/ o modo avião.
@@ -1768,7 +1768,12 @@ export function DetailsPage({
           posterUrl: item.posterUrl || item.imageUrl,
           backdropUrl: item.backdropUrl,
           quality: "HD",
+          isAnime: isAnimeItem,
+          audio: info.audio,
+          certification,
+          adult: item.adult === true || tmdbDetails?.adult === true,
           downloadUrls: info.downloadUrls,
+          downloadCandidateAudios: info.downloadCandidateAudios,
           intentProfileId: intent.profileId,
           intentProfileKind: intent.profileKind
         });
@@ -2160,7 +2165,12 @@ export function DetailsPage({
                           posterUrl: item.posterUrl || item.imageUrl,
                           backdropUrl: item.backdropUrl,
                           quality: item.quality || "HD",
+                          isAnime: isAnimeItem,
+                          audio: movieDownloadInfo.audio,
+                          certification,
+                          adult: item.adult === true || tmdbDetails?.adult === true,
                           downloadUrls: movieDownloadInfo.downloadUrls,
+                          downloadCandidateAudios: movieDownloadInfo.downloadCandidateAudios,
                           intentProfileId: intent.profileId,
                           intentProfileKind: intent.profileKind
                         });
