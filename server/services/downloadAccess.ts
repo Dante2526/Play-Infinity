@@ -30,6 +30,10 @@
  *    streaming, fora deste escopo): nada aqui libera guest.
  *  - Falha de leitura do Firestore = 503 (fecha, mas com código
  *    próprio p/ o cliente não mostrar card do Plus p/ quem é Plus).
+ *    Admin verificado decide SEM ler o Firestore (quota estourada não
+ *    pode travar o dono) e Plus/vitalício já provado neste processo
+ *    usa o último doc bom por até 24h se a leitura falhar (quota),
+ *    rederivando o vencimento a cada pedido; sem prova anterior, 503.
  */
 import { deriveStatus, isAdminEmail } from "../../src/utils/subscriptionStatus";
 import { signProxyUrl, verifyProxySignature } from "../utils/helpers";
@@ -178,29 +182,101 @@ export function bearerTokenOf(req: any): string {
     : "";
 }
 
+/** Doc bom reaproveitado sem reler (download repetido/segmentos). */
+export const DOWNLOAD_PLAN_CACHE_TTL_MS = 5 * 60 * 1000;
+/** Último doc bom ainda prova Plus/vitalício se o Firestore cair/quota. */
+export const DOWNLOAD_PLAN_STALE_MS = 24 * 60 * 60 * 1000;
+/** Após erro de leitura, não martela o Firestore a cada retry. */
+export const DOWNLOAD_PLAN_ERROR_BACKOFF_MS = 5 * 60 * 1000;
+
+interface DownloadPlanCacheEntry {
+  data: Record<string, unknown> | null;
+  at: number;
+  errorAt: number;
+  inflight: Promise<DownloadAuthResult> | null;
+}
+const downloadPlanCache = new Map<string, DownloadPlanCacheEntry>();
+
+function resultFromPlanData(
+  uid: string,
+  data: Record<string, unknown> | null,
+  email?: string | null,
+  emailVerified?: boolean,
+): DownloadAuthResult {
+  const decision = decideDownloadAccess(data, email, emailVerified);
+  return decision.allowed
+    ? { ok: true, uid, via: "bearer", reason: decision.reason }
+    : plusRequired();
+}
+
 /**
  * Decide pelo doc do usuário: `usuarios` é o padrão; legado que só
  * existe em `users` decide lá (mesma regra de pagamentos/trial).
  * Banco indisponível/erro de leitura fecha com 503 próprio — nunca
  * libera no escuro, nunca diz "sem Plus" p/ quem talvez seja Plus.
+ * Exceções provadas: admin verificado não precisa do doc; Plus/
+ * vitalício já lido neste processo usa o último doc bom (≤24h) se a
+ * leitura falhar — o vencimento é rederivado, então Plus que venceu
+ * no meio não continua baixando pelo cache.
  */
 async function decideForUser(uid: string, email?: string | null, emailVerified?: boolean): Promise<DownloadAuthResult> {
-  try {
-    const db = getAdminDb();
-    if (!db) return authUnavailable();
-    let snap = await db.collection("usuarios").doc(uid).get();
-    if (!snap.exists) {
-      const legacy = await db.collection("users").doc(uid).get();
-      if (legacy.exists) snap = legacy;
+  // Dono/admin verificado: a regra já decide sem doc. Ler o Firestore
+  // antes só fazia a quota estourada travar quem tem direito vitalício
+  // (Harry Potter E2 preso em "Servidor respondeu 503" em 2026-12-26).
+  if (emailVerified === true && isAdminEmail(email)) {
+    return { ok: true, uid, via: "bearer", reason: "vitalicio" };
+  }
+  const now = Date.now();
+  let entry = downloadPlanCache.get(uid);
+  if (entry && now - entry.at < DOWNLOAD_PLAN_CACHE_TTL_MS) {
+    const cached = resultFromPlanData(uid, entry.data, email, emailVerified);
+    // Só o permitido usa o atalho: negado relê (upgrade acabou de
+    // acontecer não pode ficar preso no cache por 5min).
+    if (cached.ok) return cached;
+  }
+  if (entry?.errorAt && now - entry.errorAt < DOWNLOAD_PLAN_ERROR_BACKOFF_MS) {
+    if (entry.at && now - entry.at <= DOWNLOAD_PLAN_STALE_MS) {
+      const stale = resultFromPlanData(uid, entry.data, email, emailVerified);
+      if (stale.ok) return stale;
     }
-    const decision = decideDownloadAccess(snap.exists ? snap.data() : null, email, emailVerified);
-    return decision.allowed
-      ? { ok: true, uid, via: "bearer", reason: decision.reason }
-      : plusRequired();
-  } catch (err) {
-    console.warn("[downloadAccess] Falha ao confirmar plano:", (err as any)?.message || err);
     return authUnavailable();
   }
+  if (entry?.inflight) return entry.inflight;
+  if (!entry) {
+    if (downloadPlanCache.size >= 5000) {
+      const oldest = downloadPlanCache.keys().next().value;
+      if (oldest) downloadPlanCache.delete(oldest);
+    }
+    entry = { data: null, at: 0, errorAt: 0, inflight: null };
+    downloadPlanCache.set(uid, entry);
+  }
+  const current = entry;
+  current.inflight = (async (): Promise<DownloadAuthResult> => {
+    try {
+      const db = getAdminDb();
+      if (!db) throw new Error("Firebase Admin não inicializado (db = null)");
+      let snap = await db.collection("usuarios").doc(uid).get();
+      if (!snap.exists) {
+        const legacy = await db.collection("users").doc(uid).get();
+        if (legacy.exists) snap = legacy;
+      }
+      current.data = snap.exists ? snap.data() : null;
+      current.at = Date.now();
+      current.errorAt = 0;
+      return resultFromPlanData(uid, current.data, email, emailVerified);
+    } catch (err) {
+      current.errorAt = Date.now();
+      console.warn("[downloadAccess] Falha ao confirmar plano:", (err as any)?.message || err);
+      if (current.at && Date.now() - current.at <= DOWNLOAD_PLAN_STALE_MS) {
+        const stale = resultFromPlanData(uid, current.data, email, emailVerified);
+        if (stale.ok) return stale;
+      }
+      return authUnavailable();
+    } finally {
+      current.inflight = null;
+    }
+  })();
+  return current.inflight;
 }
 
 /**

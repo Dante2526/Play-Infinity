@@ -101,7 +101,7 @@ test('ticket: válido p/ o arquivo, inválido p/ outro, vencido e forjado', () =
 });
 
 // Autorização completa com Firebase/Firestore injetados.
-function loadAuthorize({ users = {}, docs = {}, dbNull = false } = {}) {
+function loadAuthorize({ users = {}, docs = {}, dbNull = false, getImpl = null } = {}) {
   return loadProduction(
     'server/services/downloadAccess.ts',
     [
@@ -114,6 +114,11 @@ function loadAuthorize({ users = {}, docs = {}, dbNull = false } = {}) {
       'authRequired',
       'plusRequired',
       'authUnavailable',
+      'DOWNLOAD_PLAN_CACHE_TTL_MS',
+      'DOWNLOAD_PLAN_STALE_MS',
+      'DOWNLOAD_PLAN_ERROR_BACKOFF_MS',
+      'downloadPlanCache',
+      'resultFromPlanData',
       'decideForUser',
       'authorizeDownloadTicketIssue',
       'authorizeDownloadRequest',
@@ -128,6 +133,7 @@ function loadAuthorize({ users = {}, docs = {}, dbNull = false } = {}) {
         collection: (name) => ({
           doc: (uid) => ({
             get: async () => {
+              if (getImpl) return getImpl(name, uid);
               const data = docs[`${name}/${uid}`];
               return { exists: !!data, data: () => data };
             },
@@ -210,6 +216,7 @@ test('cliente: pedido de ticket a partir da URL e rótulos de erro', () => {
   const client = loadProduction('src/services/downloadService.ts', [
     'downloadTicketRequestFor',
     'downloadAuthorizationErrorLabel',
+    'downloadRetryLabel',
   ]);
   assert.deepEqual(
     client.downloadTicketRequestFor('https://play-infinity.stream/api/download?url=abc123&filename=Filme.mp4'),
@@ -224,6 +231,11 @@ test('cliente: pedido de ticket a partir da URL e rótulos de erro', () => {
   assert.equal(client.downloadTicketRequestFor('https://x.com/api/download'), null);
   assert.match(client.downloadAuthorizationErrorLabel('PLUS_REQUIRED'), /Plus/);
   assert.match(client.downloadAuthorizationErrorLabel('AUTH_REQUIRED'), /login/i);
+  // 503 de autorização não é "servidor de vídeo respondeu 503".
+  assert.match(
+    client.downloadRetryLabel({ name: 'DownloadHttpError', status: 503, authorizationUnavailable: true }),
+    /Plano não confirmado/,
+  );
 });
 
 test('fiação: rota de ticket existe e o GET autoriza ANTES de resolver o arquivo', () => {
@@ -238,4 +250,57 @@ test('fiação: rota de ticket existe e o GET autoriza ANTES de resolver o arqui
   assert.ok((service.match(/authorizeDownloadUrl\((url|candidate)[,)]/g) || []).length >= 2);
   // 403 do servidor abre o card do Plus existente.
   assert.ok(read('src/components/PlusDownloadGate.tsx').includes('DOWNLOAD_PLUS_REQUIRED_EVENT'));
+});
+
+
+test('quota do Firestore não trava admin verificado nem Plus já provado', async () => {
+  const adminEmail = sub.ADMIN_EMAILS[0];
+  // Admin verificado decide sem ler o doc: db indisponível não vira 503.
+  const adminAuth = loadAuthorize({
+    users: { 'tok-admin': { uid: 'u-admin', email: adminEmail, emailVerified: true } },
+    dbNull: true,
+  });
+  assert.equal((await adminAuth.authorizeDownloadTicketIssue(reqWith({ token: 'tok-admin' }))).ok, true);
+  // Admin NÃO verificado continua sem atalho.
+  const unverified = loadAuthorize({
+    users: { 'tok-admin2': { uid: 'u-admin2', email: adminEmail, emailVerified: false } },
+    dbNull: true,
+  });
+  assert.equal((await unverified.authorizeDownloadTicketIssue(reqWith({ token: 'tok-admin2' }))).status, 503);
+
+  // Plus provado 1x; depois a leitura estoura quota: último doc bom
+  // libera, com backoff (sem reler a cada retry do card).
+  let reads = 0;
+  let quota = false;
+  const plusAuth = loadAuthorize({
+    users: { 'tok-plus': { uid: 'u-plus', email: 'plus@x.com' } },
+    getImpl: async () => {
+      reads += 1;
+      if (quota) throw new Error('8 RESOURCE_EXHAUSTED: Quota exceeded');
+      return { exists: true, data: () => plusAtivo };
+    },
+  });
+  assert.equal((await plusAuth.authorizeDownloadTicketIssue(reqWith({ token: 'tok-plus' }))).ok, true);
+  quota = true;
+  // Dentro do TTL nem relê.
+  assert.equal((await plusAuth.authorizeDownloadTicketIssue(reqWith({ token: 'tok-plus' }))).ok, true);
+  assert.equal(reads, 1);
+  // Passado o TTL, a leitura estoura quota e o último doc bom libera;
+  // o retry seguinte usa backoff sem reler.
+  plusAuth.downloadPlanCache.get('u-plus').at -= plusAuth.DOWNLOAD_PLAN_CACHE_TTL_MS + 1000;
+  assert.equal((await plusAuth.authorizeDownloadTicketIssue(reqWith({ token: 'tok-plus' }))).ok, true);
+  assert.equal(reads, 2);
+  assert.equal((await plusAuth.authorizeDownloadTicketIssue(reqWith({ token: 'tok-plus' }))).ok, true);
+  assert.equal(reads, 2);
+
+  // Sem prova anterior + quota = 503 honesto (não libera no escuro),
+  // e o backoff impede martelar a leitura a cada tentativa.
+  let reads2 = 0;
+  const coldAuth = loadAuthorize({
+    users: { 'tok-plus': { uid: 'u-plus', email: 'plus@x.com' } },
+    getImpl: async () => { reads2 += 1; throw new Error('8 RESOURCE_EXHAUSTED: Quota exceeded'); },
+  });
+  assert.equal((await coldAuth.authorizeDownloadTicketIssue(reqWith({ token: 'tok-plus' }))).status, 503);
+  assert.equal((await coldAuth.authorizeDownloadTicketIssue(reqWith({ token: 'tok-plus' }))).status, 503);
+  assert.equal(reads2, 1);
 });

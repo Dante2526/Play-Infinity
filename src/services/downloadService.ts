@@ -124,10 +124,11 @@ export function isRetryableDownloadError(err: unknown): boolean {
 export function downloadRetryLabel(err: unknown): string {
   const name = (err as any)?.name;
   const status = Number((err as any)?.status) || 0;
+  if ((err as any)?.authorizationUnavailable) return "Plano não confirmado agora — aguardando para retomar…";
+  if ((err as any)?.authorizationNetwork) return "Sem conexão para confirmar o plano — aguardando…";
   if (name === "DownloadStallError") return "Rede lenta — aguardando para retomar…";
   if (name === "AbortError") return "Servidor não respondeu — aguardando para retomar…";
   if (name === "DownloadHttpError") return `Servidor respondeu ${status || "erro"} — aguardando para retomar…`;
-  if ((err as any)?.authorizationNetwork) return "Sem conexão para confirmar o plano — aguardando…";
   return "Conexão interrompida — aguardando para retomar…";
 }
 
