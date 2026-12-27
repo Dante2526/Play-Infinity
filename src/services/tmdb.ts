@@ -110,6 +110,11 @@ export interface TMDBDetails {
   last_episode_to_air?: { season_number?: number; episode_number?: number; air_date?: string | null } | null;
   last_air_date?: string;
   imdb_id?: string;
+  /** Só via append_to_response=external_ids. Filme traz imdb_id no topo;
+   * série NÃO — sem este append, details.imdb_id vinha sempre undefined
+   * em TV e as fontes de marcador por IMDb (IntroDB/SkipDB) nunca eram
+   * consultadas. lookupDetails expõe external_ids.imdb_id em imdb_id. */
+  external_ids?: { imdb_id?: string | null; tvdb_id?: number | null };
   original_title?: string;
   original_name?: string;
   origin_country?: string[];
@@ -869,6 +874,18 @@ function persistFailMemo() {
   }
 }
 
+/**
+ * Expõe external_ids.imdb_id como imdb_id top-level (contrato que
+ * DetailsPage/player já leem). Só aceita formato tt<digits>; imdb_id
+ * top-level existente (filme) nunca é sobrescrito. Pura p/ teste.
+ */
+export function exposeTmdbImdbId<T extends TMDBDetails>(details: T | null | undefined): T | null | undefined {
+  if (!details || details.imdb_id) return details;
+  const external = details.external_ids?.imdb_id;
+  if (typeof external !== 'string' || !/^tt\d+$/.test(external.trim())) return details;
+  return { ...details, imdb_id: external.trim() };
+}
+
 export const lookupDetails = async (id: number, type: 'movie' | 'tv'): Promise<DetailsLookup> => {
   const memoKey = `${type}:${id}`;
   const memo = _failMemo.get(memoKey);
@@ -891,7 +908,7 @@ export const lookupDetails = async (id: number, type: 'movie' | 'tv'): Promise<D
   // Classificação indicativa p/ perfil criança: filme usa
   // release_dates, série usa content_ratings (append por tipo).
   const detailsQueryFor = (t: 'movie' | 'tv') =>
-    `language=pt-BR&append_to_response=videos,recommendations,watch/providers,${t === 'movie' ? 'release_dates' : 'content_ratings'}&include_video_language=pt,en,null`;
+    `language=pt-BR&append_to_response=videos,recommendations,watch/providers,${t === 'movie' ? 'release_dates' : 'content_ratings,external_ids'}&include_video_language=pt,en,null`;
   const detailsQuery = detailsQueryFor(type);
   const outcome = await fetchTmdbRaw<TMDBDetails>(`${BASE_URL}/${type}/${id}?${detailsQuery}`, { silent: true });
 
@@ -907,7 +924,7 @@ export const lookupDetails = async (id: number, type: 'movie' | 'tv'): Promise<D
     const alt = await fetchTmdbRaw<TMDBDetails>(`${BASE_URL}/${other}/${id}?${detailsQueryFor(other)}`, { silent: true });
     if (alt.ok && alt.data && alt.data.id && alt.data.id !== 0) {
       crossType = other;
-      crossDetails = alt.data;
+      crossDetails = exposeTmdbImdbId(alt.data) ?? alt.data;
     }
   }
 
@@ -923,7 +940,9 @@ export const lookupDetails = async (id: number, type: 'movie' | 'tv'): Promise<D
     persistFailMemo();
   }
 
-  let result: TMDBDetails = outcome.ok && outcome.data ? outcome.data : DEFAULT_DETAILS;
+  let result: TMDBDetails = outcome.ok && outcome.data
+    ? (exposeTmdbImdbId(outcome.data) ?? outcome.data)
+    : DEFAULT_DETAILS;
 
   if (type === 'tv') {
     const validSeasons = (result?.seasons || []).filter(s => s.season_number > 0 && s.episode_count > 0);
@@ -1129,19 +1148,33 @@ export const getSeasonDetails = async (seriesId: number, seasonNumber: number): 
   // TMDB só preenche metadado do episódio que a fonte confirmou.
   const sourceRange = mapSourceSeasonToTmdb(seriesId, seasonNumber);
   if (sourceRange) {
-    const [listing, tmdbSeason] = await Promise.all([
+    // Temporada da fonte pode ATRAVESSAR temporadas do TMDB (absolutos:
+    // Steven T1/T3, Naruto T1) — busca todos os trechos, não só o 1º.
+    const rangeSegments = sourceRange.segments?.length
+      ? sourceRange.segments
+      : [{ sourceEpisodeStart: 1, tmdbSeason: sourceRange.tmdbSeason, episodeOffset: sourceRange.episodeOffset, episodeCount: sourceRange.episodeCount }];
+    const [listing, ...tmdbSeasons] = await Promise.all([
       fetchTmdbRaw<{ episodes: number[] }>(`${getApiBaseUrl()}/api/catalog-season?tmdb_id=${seriesId}&season=${seasonNumber}`, { silent: true, cache: false }),
-      fetchTmdbRaw<Season>(`${BASE_URL}/tv/${seriesId}/season/${sourceRange.tmdbSeason}?language=pt-BR`, { silent: true }),
+      ...rangeSegments.map((seg) =>
+        fetchTmdbRaw<Season>(`${BASE_URL}/tv/${seriesId}/season/${seg.tmdbSeason}?language=pt-BR`, { silent: true })),
     ]);
+    const tmdbSeason = tmdbSeasons[0];
     const numbers = listing.ok && Array.isArray(listing.data?.episodes)
       ? [...new Set(listing.data.episodes.filter(n => Number.isInteger(n) && n > 0 && n <= 9999))].sort((a, b) => a - b)
       : [];
-    const tmdbByNumber = new Map<number, Episode>(
-      (tmdbSeason.ok && tmdbSeason.data?.episodes ? tmdbSeason.data.episodes : [])
-        .map(ep => [ep.episode_number, ep]),
-    );
+    const tmdbBySegment = rangeSegments.map((seg, i) => ({
+      seg,
+      byNumber: new Map<number, Episode>(
+        (tmdbSeasons[i]?.ok && tmdbSeasons[i].data?.episodes ? tmdbSeasons[i].data.episodes : [])
+          .map(ep => [ep.episode_number, ep]),
+      ),
+    }));
     const enrich = (n: number): Episode => {
-      const meta = tmdbByNumber.get(sourceRange.episodeOffset + n);
+      const hit = tmdbBySegment.find(({ seg }) =>
+        n >= seg.sourceEpisodeStart
+        && (seg.episodeCount === undefined || n < seg.sourceEpisodeStart + seg.episodeCount))
+        || tmdbBySegment[tmdbBySegment.length - 1];
+      const meta = hit?.byNumber.get(hit.seg.episodeOffset + n);
       return {
         id: meta?.id ?? 0,
         name: meta?.name?.trim() ? meta.name : `Episódio ${n}`,
@@ -1171,12 +1204,14 @@ export const getSeasonDetails = async (seriesId: number, seasonNumber: number): 
         catalogEpisodes: true, episode_count: 0, episodes: [],
       };
     }
-    if (tmdbSeason.ok && tmdbSeason.data) {
-      const slice = (tmdbSeason.data.episodes || [])
-        .filter(ep => ep.episode_number > sourceRange.episodeOffset
-          && (sourceRange.episodeCount === undefined
-            || ep.episode_number <= sourceRange.episodeOffset + sourceRange.episodeCount))
-        .map(ep => enrich(ep.episode_number - sourceRange.episodeOffset));
+    if (tmdbSeason?.ok && tmdbSeason.data) {
+      const slice = tmdbBySegment.flatMap(({ seg, byNumber }) =>
+        [...byNumber.values()]
+          .filter(ep => ep.episode_number > seg.episodeOffset + seg.sourceEpisodeStart - 1
+            && (seg.episodeCount === undefined
+              || ep.episode_number < seg.episodeOffset + seg.sourceEpisodeStart + seg.episodeCount))
+          .map(ep => enrich(ep.episode_number - seg.episodeOffset)))
+        .sort((a, b) => a.episode_number - b.episode_number);
       if (slice.length > 0) {
         return {
           ...tmdbSeason.data, season_number: seasonNumber,
@@ -2228,9 +2263,15 @@ export const getTimelinePreviewImages = async (
       // Black Clover fonte T4E1 = TMDB T1E155) — resolve temporada E
       // offset do episódio antes de montar a URL de stills.
       const sourceRange = mapSourceSeasonToTmdb(tmdbId, season as number);
-      const tmdbSeason = sourceRange?.tmdbSeason
+      // Trecho certo quando a temporada da fonte atravessa o TMDB
+      // (Steven/Naruto): episódio além do 1º trecho mora em outra T.
+      const rangeSeg = sourceRange?.segments?.find((seg) =>
+        (episode as number) >= seg.sourceEpisodeStart
+        && (seg.episodeCount === undefined
+          || (episode as number) < seg.sourceEpisodeStart + seg.episodeCount));
+      const tmdbSeason = rangeSeg?.tmdbSeason ?? sourceRange?.tmdbSeason
         ?? await resolveTmdbSeasonNumber(tmdbId, season as number);
-      const tmdbEpisode = (episode as number) + (sourceRange?.episodeOffset ?? 0);
+      const tmdbEpisode = (episode as number) + (rangeSeg?.episodeOffset ?? sourceRange?.episodeOffset ?? 0);
       const epUrl = `/api/tmdb/tv/${tmdbId}/season/${tmdbSeason}/episode/${tmdbEpisode}/images`;
       const epOutcome = await fetchTmdbRaw<any>(epUrl);
       if (epOutcome.ok && Array.isArray(epOutcome.data?.stills)) {

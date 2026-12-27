@@ -5,9 +5,10 @@ import { getApiBaseUrl } from "../utils/apiBaseUrl";
 import { scrollWithinContainer } from "../utils/scrollWithinContainer";
 import { isSmartTvUserAgent } from "../utils/smartTvKeys";
 import { prewarmProviderForServerKey, triggerNextEpisodePrewarm } from "../services/nextEpisodePrewarm";
-import { buildTransitionTelemetry, canConsumePrepared, decideNextEpisodePreload, remainingSeconds, shouldAttemptPrepare, PREPARE_RENEW_MS, resolveTransitionResumeSeconds, shouldDiscardPrepared, shouldStartCountdown, nextSeekBackStreak, isSeekBackConfirmed, shouldFreezeCountdown, countdownSecondsForRemaining, shouldRearmDismissedCountdown, isInCredits, decideNextEpisodeInteraction, shouldAcceptEnded, transitionCoverLabel, COUNTDOWN_LEAD_SECONDS, TRANSITION_TELEMETRY_EVENT, type PreparedNextStartup, type TransitionOutcome, type TransitionTrigger } from "../services/nextEpisodeTransition";
+import { buildTransitionTelemetry, canConsumePrepared, decideNextEpisodePreload, remainingSeconds, shouldAttemptPrepare, PREPARE_RENEW_MS, resolveTransitionResumeSeconds, shouldDiscardPrepared, shouldStartCountdown, nextSeekBackStreak, isSeekBackConfirmed, shouldFreezeCountdown, countdownSecondsForRemaining, shouldRearmDismissedCountdown, isInCredits, decideNextEpisodeInteraction, shouldAcceptEnded, shouldResendAdvanceAutoplayPlay, transitionCoverLabel, COUNTDOWN_LEAD_SECONDS, TRANSITION_TELEMETRY_EVENT, type PreparedNextStartup, type TransitionOutcome, type TransitionTrigger } from "../services/nextEpisodeTransition";
 import { fetchEpisodeSegments, readEpisodeSegmentsCache, type SkippableSegment } from "../services/creditsMarker";
 import { mergeSkipSegments, providerIntroSegment } from "../services/introSkip";
+import { mapSourceEpisodeToTmdb } from "../utils/tmdbSourceSeasonMapping.ts";
 import { getSavedEpisodeResume, getItemPlayback, markExplicitRestartIntent, savePlaybackProgress, clearRemovedTitleSuppression } from "../services/playbackHistory";
 import {
   classifyPendingSeekTick,
@@ -245,6 +246,13 @@ export function VideoPlayerModal({
   const transitionRef = useRef<{ season: number; episode: number; startedAt: number; prepared: boolean; trigger: TransitionTrigger; markerUsed: boolean } | null>(null);
   const nextTransitionTriggerRef = useRef<TransitionTrigger>("manual");
   const preparedNextRef = useRef<PreparedNextStartup | null>(null);
+  // Garantia de autoplay do avanço: episódio-alvo que TEM que tocar
+  // sozinho (countdown/ended/comando explícito de próximo ou troca com
+  // o anterior tocando). Tick pausado-pronto pré-confirmação reenvia
+  // PLAY (shouldResendAdvanceAutoplayPlay) — o PLAY único do tick de
+  // metadados se perdia quando o autoplay do wrapper morria depois
+  // dele (StreamTape recorrente, relato 2026-12-27).
+  const advanceAutoplayRef = useRef<{ season: number; episode: number; attempts: number; lastSentAtMs: number } | null>(null);
   // Pré-busca (legenda/foto) amarrada ao plano: identidade+servidor
   // preferido+foto. Descartar o plano (troca manual de servidor, seek
   // p/ longe, fechar) descarta a pré-busca junto.
@@ -2084,6 +2092,12 @@ export function VideoPlayerModal({
       trigger: nextTransitionTriggerRef.current,
       markerUsed: creditsMarkerRef.current.startSec !== null,
     };
+    // Alvo real da garantia de autoplay (finale pode virar próxima
+    // temporada dentro da navegação, longe do alvo pedido).
+    if (advanceAutoplayRef.current) {
+      advanceAutoplayRef.current.season = targetSeason;
+      advanceAutoplayRef.current.episode = targetEpisode;
+    }
     nextTransitionTriggerRef.current = "manual";
     setTransitionCover({ season: targetSeason, episode: targetEpisode, prepared: false });
   };
@@ -2305,7 +2319,12 @@ export function VideoPlayerModal({
     // Servidor/corte entram na chave: trocar de servidor (outro corte/
     // duração) invalida intro/créditos do anterior em vez de reusar
     // marcador de outra versão. Duração em bucket de 5s anti-jitter.
-    const markerKey = `${effectiveMovieId || tmdbId || resolvedId}:${season}:${episode}:${selectedServerKey}:${Number.isFinite(duration) && duration > 0 ? Math.round(duration / 5) : 0}`;
+    // imdbId nem sempre vem do chamador (hero/continuar assistindo):
+    // os detalhes da série que o modal já busca trazem imdb_id via
+    // external_ids do TMDB — sem isto as fontes por IMDb nunca eram
+    // consultadas em série. Só aceita se for da MESMA obra.
+    const markerImdbId = imdbId || (seriesDetails && Number(seriesDetails.id) === Number(effectiveMovieId || tmdbId) ? seriesDetails.imdb_id : undefined);
+    const markerKey = `${effectiveMovieId || tmdbId || resolvedId}:${season}:${episode}:${selectedServerKey}:${markerImdbId || ""}:${Number.isFinite(duration) && duration > 0 ? Math.round(duration / 5) : 0}`;
     if (creditsMarkerRef.current.key !== markerKey) {
       creditsMarkerRef.current = { key: markerKey, startSec: null, requested: false };
       setCreditsStartSec(null);
@@ -2315,11 +2334,18 @@ export function VideoPlayerModal({
     }
     if (!creditsMarkerRef.current.requested && Number.isFinite(duration) && duration >= 60) {
       creditsMarkerRef.current.requested = true;
+      // Marcadores são indexados na numeração TMDB/IMDb, mas o app
+      // exibe a da fonte: série por partes (Black Clover fonte T5E2 =
+      // TMDB T2E2) consultava temporada inexistente nas fontes de
+      // marcador e o "Pular abertura" nunca aparecia. Mapear antes;
+      // a chave de cache do marcador também nasce da numeração certa
+      // (negativo antigo da numeração errada fica órfão, sem uso).
+      const markerEpisode = mapSourceEpisodeToTmdb(effectiveMovieId || tmdbId || null, season, episode);
       const markerQuery = {
         tmdbId: effectiveMovieId || tmdbId || null,
-        imdbId: imdbId || null,
-        season,
-        episode,
+        imdbId: markerImdbId || null,
+        season: markerEpisode.season,
+        episode: markerEpisode.episode,
         durationSec: duration,
       };
       // Offline/sem rede: marcador só do cache local, sem fetch —
@@ -2329,19 +2355,13 @@ export function VideoPlayerModal({
         if (cached && creditsMarkerRef.current.key === markerKey) {
           creditsMarkerRef.current.startSec = cached.credits?.startSec ?? null;
           setCreditsStartSec(cached.credits?.startSec ?? null);
-          setMarkerSkipSegments(mergeSkipSegments([cached.recap, cached.intro]));
+          setMarkerSkipSegments(mergeSkipSegments([cached.recap, cached.intro, cached.preview]));
         }
-      } else void fetchEpisodeSegments({
-        tmdbId: effectiveMovieId || tmdbId || null,
-        imdbId: imdbId || null,
-        season,
-        episode,
-        durationSec: duration,
-      }).then(segments => {
+      } else void fetchEpisodeSegments(markerQuery).then(segments => {
         if (creditsMarkerRef.current.key === markerKey) {
           creditsMarkerRef.current.startSec = segments.credits?.startSec ?? null;
           setCreditsStartSec(segments.credits?.startSec ?? null);
-          setMarkerSkipSegments(mergeSkipSegments([segments.recap, segments.intro]));
+          setMarkerSkipSegments(mergeSkipSegments([segments.recap, segments.intro, segments.preview]));
         }
       }).catch(() => {});
     }
@@ -4439,6 +4459,7 @@ export function VideoPlayerModal({
           lastKnownTimeRef.current = incomingTime;
         }
 
+        const metadataPlayAlreadySent = metadataStartedRef.current;
         if (incomingDuration !== null && !metadataStartedRef.current) {
           metadataStartedRef.current = true;
           // Corte diferente: duração real diverge >4% da salva =>
@@ -4512,6 +4533,39 @@ export function VideoPlayerModal({
             window.postMessage({ type: "PLAY" }, "*");
           } else if (isPaused !== false) {
             iframeRef.current?.contentWindow?.postMessage({ type: "PLAY" }, "*");
+          }
+        }
+
+        // Garantia de autoplay do avanço: episódio novo pronto e
+        // pausado pré-confirmação, sem pausa intencional, reenvia PLAY
+        // (throttle+teto no helper). Tocando desarma; PAUSE da skin
+        // registra intencional e o helper barra — nunca briga com o
+        // usuário nem com a capa de gesto já declarada.
+        {
+          const advance = advanceAutoplayRef.current;
+          if (advance && isPaused === false &&
+              advance.season === season && advance.episode === episode) {
+            advanceAutoplayRef.current = null;
+          } else if (advance && shouldResendAdvanceAutoplayPlay({
+            armed: true,
+            targetMatches: advance.season === season && advance.episode === episode,
+            playbackConfirmed: playbackConfirmedRef.current,
+            intentionalPause,
+            pausedReady: pausedReadyRef.current,
+            awaitingGesture: awaitingGestureRef.current,
+            guest: watchPartyRoleRef.current === "guest",
+            offline: isOfflineMediaRef.current,
+            documentHidden: typeof document !== "undefined" && document.visibilityState === "hidden",
+            paused: isPaused,
+            durationSec: incomingDuration,
+            readyState: isFiniteSec(data.readyState) ? data.readyState : null,
+            metadataPlaySent: metadataPlayAlreadySent,
+            attempts: advance.attempts,
+            msSinceLastSend: Date.now() - advance.lastSentAtMs,
+          })) {
+            advance.attempts += 1;
+            advance.lastSentAtMs = Date.now();
+            try { iframeRef.current?.contentWindow?.postMessage({ type: "PLAY" }, "*"); } catch { /* frame trocando */ }
           }
         }
 
@@ -5426,11 +5480,15 @@ export function VideoPlayerModal({
   // p/ avanço automático (ended/countdown), tela de fim/"Assistir
   // agora" (ordem de tocar) nem guest com host tocando (transporte
   // da sala vence a pausa local).
-  const captureEpisodeSwitchPause = () => {
+  const captureEpisodeSwitchPause = (autoplayIntent = false) => {
     const guest = watchPartyRoleRef.current === "guest";
+    // Comando explícito de próximo episódio (card da skin/tecla N/voz/
+    // MediaSession) é intenção de assistir, igual à troca manual de
+    // servidor: nunca carrega a pausa do episódio anterior, mesmo se
+    // ele já tinha acabado/pausado quando o comando chegou.
     const carry = guest
       ? watchPartyHostPausedRef.current
-      : nextTransitionTriggerRef.current !== "autoplay" && !showEndScreen && !autoplayCountdown &&
+      : !autoplayIntent && nextTransitionTriggerRef.current !== "autoplay" && !showEndScreen && !autoplayCountdown &&
         (hasIntentionalPause() || pausedAtRef.current !== null ||
           (hasPlayedRef.current && lastAdvanceRef.current.playing === false));
     intentionalPauseRef.current = carry
@@ -5438,13 +5496,20 @@ export function VideoPlayerModal({
       : null;
     pendingManualPauseRef.current = null;
     setPausedReady(false);
+    return carry;
   };
-  const handleEpisodeChange = async (newEpisode: number) => {
-    captureEpisodeSwitchPause();
+  const handleEpisodeChange = async (newEpisode: number, opts?: { autoplayIntent?: boolean }) => {
+    const carry = captureEpisodeSwitchPause(opts?.autoplayIntent === true);
+    advanceAutoplayRef.current = carry
+      ? null
+      : { season, episode: newEpisode, attempts: 0, lastSentAtMs: 0 };
     await handleEpisodeChangeRaw(newEpisode);
   };
-  const handleSeasonChange = async (newSeason: number, targetEpisode = 1) => {
-    captureEpisodeSwitchPause();
+  const handleSeasonChange = async (newSeason: number, targetEpisode = 1, opts?: { autoplayIntent?: boolean }) => {
+    const carry = captureEpisodeSwitchPause(opts?.autoplayIntent === true);
+    advanceAutoplayRef.current = carry
+      ? null
+      : { season: newSeason, episode: targetEpisode, attempts: 0, lastSentAtMs: 0 };
     await handleSeasonChangeRaw(newSeason, targetEpisode);
   };
   episodeNavHandlersRef.current = { handleEpisodeChange, handleSeasonChange };
@@ -6690,7 +6755,7 @@ export function VideoPlayerModal({
                 onAutoSkipIntroChange={(enabled) => updatePrefs({ autoSkipIntro: enabled })}
                 onSkipSegment={({ kind, fromSec, toSec }) => {
                   setLastSkippedSeconds(Math.max(1, Math.round(toSec - fromSec)));
-                  setSkipNotice(kind === "recap" ? "Recap pulado" : "Abertura pulada");
+                  setSkipNotice(kind === "recap" ? "Recap pulado" : kind === "preview" ? "Prévia pulada" : "Abertura pulada");
                   setIsIntroActive(false);
                 }}
               />

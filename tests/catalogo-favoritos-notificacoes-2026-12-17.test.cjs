@@ -13,7 +13,10 @@ const { loadProduction, ROOT } = require('./_prod-extract.cjs');
 const read = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
 
 const seasonMapping = loadProduction('src/utils/tmdbSourceSeasonMapping.ts', [
-  'SOURCE_SEASON_SPLITS',
+  'SEASON_MAPPING_SPECS',
+  'buildMapping',
+  'mappingFor',
+  'SEASON_MAPPINGS',
   'mapTmdbEpisodeToSource',
   'mapTmdbSeasonsToSource',
 ]);

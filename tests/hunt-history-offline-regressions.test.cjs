@@ -342,5 +342,5 @@ test('fiação navegação/skin: fonte Download, voz e save do guest', () => {
   assert.match(skin, /offlineNextEpisode\?:/);
   assert.match(skin, /if \(watchPartyGuestRef\.current\) return;/);
   assert.match(skin, /'AUDIO_DUBBED', 'AUDIO_SUBTITLED', 'SET_SPEED'/);
-  assert.match(skin, /onSeasonChange\(nextEpisode\.seasonNumber, nextEpisode\.episode_number\)/);
+  assert.match(skin, /onSeasonChange\(nextEpisode\.seasonNumber, nextEpisode\.episode_number, \{ autoplayIntent: true \}\)/);
 });

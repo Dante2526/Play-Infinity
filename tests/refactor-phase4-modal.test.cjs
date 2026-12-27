@@ -183,8 +183,8 @@ test('fiação: modal usa hook + função pura; núcleo permanece no modal', () 
   // (handleEpisodeChangeRaw/handleSeasonChangeRaw) — a navegação em si
   // continua fora do modal.
   assert.match(modal, /handleEpisodeChange: handleEpisodeChangeRaw, handleSeasonChange: handleSeasonChangeRaw/);
-  assert.match(modal, /const handleEpisodeChange = async \(newEpisode: number\) => \{\s*\n\s*captureEpisodeSwitchPause\(\);\s*\n\s*await handleEpisodeChangeRaw\(newEpisode\);\s*\n\s*\};/);
-  assert.match(modal, /const handleSeasonChange = async \(newSeason: number, targetEpisode = 1\) => \{\s*\n\s*captureEpisodeSwitchPause\(\);\s*\n\s*await handleSeasonChangeRaw\(newSeason, targetEpisode\);\s*\n\s*\};/);
+  assert.match(modal, /const handleEpisodeChange = async \(newEpisode: number, opts\?: \{ autoplayIntent\?: boolean \}\) => \{\s*\n\s*const carry = captureEpisodeSwitchPause\(opts\?\.autoplayIntent === true\);[\s\S]*?await handleEpisodeChangeRaw\(newEpisode\);\s*\n\s*\};/);
+  assert.match(modal, /const handleSeasonChange = async \(newSeason: number, targetEpisode = 1, opts\?: \{ autoplayIntent\?: boolean \}\) => \{\s*\n\s*const carry = captureEpisodeSwitchPause\(opts\?\.autoplayIntent === true\);[\s\S]*?await handleSeasonChangeRaw\(newSeason, targetEpisode\);\s*\n\s*\};/);
   // Núcleo da navegação segue no hook, não no wrapper.
   assert.match(nav, /const handleEpisodeChange = async \(newEpisode: number\) => \{/);
   assert.doesNotMatch(modal, /const handleSkipIntro =/);

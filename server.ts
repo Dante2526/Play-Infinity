@@ -50,6 +50,7 @@ import playTelemetryRouter from "./server/routes/playTelemetry";
 import castRouter from "./server/routes/cast";
 import tmdbProxyRouter from "./server/routes/tmdbProxy";
 import trailerRouter from "./server/routes/trailerRoutes";
+import skipMarkerRouter from "./server/routes/skipMarkerRoutes";
 import externalRouter from "./server/routes/externalRoutes";
 import saimoLiveRouter from "./server/routes/saimoLiveRoutes";
 import { hqLibraryAdminRouter, hqRouter } from "./server/routes/hqRoutes";
@@ -182,8 +183,7 @@ process.on("uncaughtException", (err) => {
     hsts: isProd ? { maxAge: 31536000, includeSubDomains: true, preload: true } : false,
     crossOriginResourcePolicy: { policy: "cross-origin" as const },
     crossOriginEmbedderPolicy: false as const,
-    crossOriginOpenerPolicy: false as const,
-    originAgentCluster: false as const
+    crossOriginOpenerPolicy: false as const
   };
 
   // 1) CSP restritiva: apenas para o app (HTML/JS próprios) fora de /api
@@ -638,6 +638,9 @@ app.use(castRouter);
 // rota antiga inline (sem cache) que ficava no fim deste arquivo.
 app.use(tmdbProxyRouter);
 app.use(trailerRouter);
+// Marcadores extras via servidor: AniSkip (mapeamento TMDB->MAL) e
+// PublicMetaDB (API key só no servidor). Sempre 200 {segments:[]|[...]}.
+app.use(skipMarkerRouter);
 // Canais externos "Saimo-style": catálogo texto populado pelo scraper
 // (canais-saimo.pages.dev) + resolução com fallback de fontes + redirect 302
 // (proxy assinado para http:// / referer — Mixed Content).

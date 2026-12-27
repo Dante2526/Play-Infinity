@@ -61,7 +61,10 @@ test('sanidade intro/recap: válido passa; tarde/longo/end fora/divergente caem'
     { kind: 'intro', startSec: 60, endSec: 150 },
   );
   assert.ok(markers.validateSkippableSegment('recap', seg(0, 45), D), 'recap no segundo 0');
-  assert.equal(markers.validateSkippableSegment('intro', seg(400, 490), D), null, 'start tarde demais (>300s)');
+  // Intro tardia proporcional (cold open longo, auditoria 2026-12-27):
+  // 400s em 45min (15%) vale; 700s (26%) continua fora.
+  assert.ok(markers.validateSkippableSegment('intro', seg(400, 490), D), 'intro tardia proporcional vale');
+  assert.equal(markers.validateSkippableSegment('intro', seg(700, 790), D), null, 'start tarde demais (>20% da duração)');
   assert.equal(markers.validateSkippableSegment('intro', seg(200, 240), 600), null, 'start >25% de episódio curto');
   assert.equal(markers.validateSkippableSegment('intro', seg(60, 400), D), null, 'segmento longo demais (>300s)');
   assert.equal(markers.validateSkippableSegment('intro', seg(60, 63), D), null, 'segmento curto demais (<5s)');
@@ -94,6 +97,7 @@ test('parse tolerante: ms, segundos, outro->credits, post-credits ignorado, conf
   assert.equal(a.segments.intro.startSec, 454.196);
   assert.equal(a.segments.credits.startSec, 2600, 'outro vira credits; post-credits não rouba o lugar');
   assert.equal(a.segments.credits.confidence, 0.92);
+  assert.deepEqual(a.segments.preview, { startSec: 2680, endSec: 2700 }, 'preview é segmento pulável (auditoria 2026-12-27)');
 
   // IntroDB.app: segundos, nomeado.
   const b = markers.parseEpisodeSegments({
@@ -113,6 +117,14 @@ test('parse tolerante: ms, segundos, outro->credits, post-credits ignorado, conf
   });
   assert.equal(c.segments.intro.confidence, 0.87);
   assert.equal(c.segments.recap, null);
+  // TheIntroDB: start_ms null = segmento desde o início (Black Clover
+  // TMDB T2E1 intro null->65030); sem isso o episódio perdia o botão.
+  const d = markers.parseEpisodeSegments({
+    intro: [{ start_ms: null, end_ms: 65030 }],
+    credits: [{ start_ms: 1339291, end_ms: null }],
+  });
+  assert.deepEqual(d.segments.intro, { startSec: 0, endSec: 65.03 });
+  assert.equal(d.segments.credits.startSec, 1339.291);
   assert.equal(markers.parseEpisodeSegments({ segments: [] }), null);
   assert.equal(markers.parseEpisodeSegments('lixo'), null);
 });
@@ -163,9 +175,9 @@ test('consenso: fonte única só com sanidade dura; cluster relaxa com limite', 
   assert.equal(single.sourcesAgreeing.intro, 1);
   assert.ok(single.segments.credits);
 
-  // Única e insã (start 400s): cai.
+  // Única e insã (start 700s em 45min): cai.
   const singleBad = markers.consensusEpisodeSegments([
-    source('theintrodb', { intro: seg(400, 490) }),
+    source('theintrodb', { intro: seg(700, 790) }),
   ], D);
   assert.equal(singleBad.segments.intro, null);
   assert.equal(singleBad.sourcesAgreeing.intro, 0);
@@ -186,14 +198,15 @@ test('consenso: fonte única só com sanidade dura; cluster relaxa com limite', 
   assert.equal(agreedAbsurd.segments.intro, null);
 });
 
-test('consenso: divergência total = sem marcador; empate decide confiança', () => {
-  // 1v1 divergente sem confiança: sem marcador (fallback atual).
+test('consenso: empate decide confiança/plausibilidade (não apaga marcador)', () => {
+  // 1v1 divergente sem confiança: plausibilidade decide (intro típica
+  // aos 60s vence a dos 200s) — antes virava sem marcador.
   const divergent = markers.consensusEpisodeSegments([
     source('theintrodb', { intro: seg(60, 150) }),
     source('introdb', { intro: seg(200, 290) }),
   ], D);
-  assert.equal(divergent.segments.intro, null);
-  assert.equal(divergent.sourcesAgreeing.intro, 0);
+  assert.deepEqual(divergent.segments.intro, { startSec: 60, endSec: 150 });
+  assert.equal(divergent.sourcesAgreeing.intro, 1);
 
   // 1v1 com confiança do SkipDB: cluster confiante vence.
   const byConfidence = markers.consensusEpisodeSegments([
@@ -203,14 +216,15 @@ test('consenso: divergência total = sem marcador; empate decide confiança', ()
   assert.deepEqual(byConfidence.segments.intro, { startSec: 60, endSec: 150 });
   assert.equal(byConfidence.sourcesAgreeing.intro, 1);
 
-  // 2v2 divergente sem confiança comparável: sem marcador.
+  // 2v2 divergente sem confiança comparável: plausibilidade decide.
   const tied22 = markers.consensusEpisodeSegments([
     source('theintrodb', { intro: seg(60, 150) }),
     source('publicmetadb', { intro: seg(62, 152) }),
     source('introdb', { intro: seg(200, 290) }),
     source('skipdb', { intro: seg(202, 292) }),
   ], D);
-  assert.equal(tied22.segments.intro, null);
+  assert.equal(tied22.segments.intro.startSec, 61);
+  assert.equal(tied22.sourcesAgreeing.intro, 2);
 
   // Fonte com duration_ms de outro corte é descartada inteira.
   const wrongCut = markers.consensusEpisodeSegments([
@@ -250,13 +264,13 @@ test('fetch: fontes em paralelo, uma fora do ar não derruba as outras; cache do
   };
   const query = { tmdbId: 42, imdbId: 'tt1234567', season: 1, episode: 2, durationSec: D };
   const result = await markers.fetchEpisodeSegments(query, { fetcher, storage, now: 1000 });
-  assert.equal(calls.length, 3, '3 fontes consultadas');
+  assert.equal(calls.length, 6, '6 fontes consultadas (3 diretas + AniSkip/PublicMetaDB/IntroHater via servidor)');
   assert.deepEqual(result.intro, { kind: 'intro', startSec: 61, endSec: 149.5, sourcesAgreeing: 2 });
   assert.equal(result.credits.startSec, 2600);
   assert.equal(result.sourcesAgreeing.credits, 1);
 
   const again = await markers.fetchEpisodeSegments(query, { fetcher, storage, now: 2000 });
-  assert.equal(calls.length, 3, 'segunda leitura vem do cache do consenso');
+  assert.equal(calls.length, 6, 'segunda leitura vem do cache do consenso');
   assert.deepEqual(again.intro, result.intro);
 
   // Cache guarda sourcesAgreeing (telemetria em buckets, sem ids).
@@ -276,9 +290,9 @@ test('fetch: todas as fontes falhando = vazio silencioso SEM cache negativo (tra
   const result = await markers.fetchEpisodeSegments(query, { fetcher, storage, now: 1000 });
   assert.equal(result.intro, null);
   assert.equal(result.credits, null);
-  assert.equal(calls, 1, 'TMDB: só theintrodb');
+  assert.equal(calls, 3, 'TMDB: theintrodb + 2 extras via servidor');
   await markers.fetchEpisodeSegments(query, { fetcher, storage, now: 2000 });
-  assert.equal(calls, 2, 'falha transitória não grava negativo de 7d: tenta de novo');
+  assert.equal(calls, 6, 'falha transitória não grava negativo de 7d: tenta de novo');
 });
 
 // ── Botão/anti-seek/auto-skip (tracker puro) ─────────────────────────────
@@ -513,7 +527,7 @@ test('wiring: skin botão flutuante/voz/tecla/auto; modal consenso+prefs; toggle
   assert.match(skin, /emitIntroSkipTelemetry\(kind, outcome/, 'telemetria buckets no pulo');
   assert.match(skin, /autoSkipIntro=\{isSeries && canControlTransport \? autoSkipIntroEnabled : undefined\}/, 'toggle só em série e p/ quem controla transporte (guest não)');
 
-  assert.match(modal, /fetchEpisodeSegments\(\{/, 'modal busca o consenso multi-fonte');
+  assert.match(modal, /fetchEpisodeSegments\(markerQuery\)/, 'modal busca o consenso multi-fonte');
   assert.match(modal, /skipSegments=\{effectiveSkipSegments\}/, 'segmentos chegam à skin');
   assert.match(modal, /autoSkipIntro=\{playerPrefs\.autoSkipIntro\}/, 'pref chega à skin');
   assert.match(modal, /onAutoSkipIntroChange=\{\(enabled\) => updatePrefs\(\{ autoSkipIntro: enabled \}\)\}/, 'toggle persiste');

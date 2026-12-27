@@ -2589,27 +2589,6 @@ export default function App() {
               <Mic className={`w-3.5 h-3.5 xl:w-4 xl:h-4 relative z-10 ${isVoiceSearchListening ? 'animate-pulse' : ''}`} />
             </button>
           )}
-          {isVoiceSearchListening && (
-            <div className="pi-site-content-in fixed top-20 left-1/2 -translate-x-1/2 z-[120] flex items-center gap-2.5 px-4 py-2.5 rounded-full bg-black/90 border border-orange-500/50 shadow-2xl text-white text-xs sm:text-sm pointer-events-none">
-              <span className="relative flex items-center justify-center w-6 h-6 rounded-full bg-orange-600/20 text-orange-500 shrink-0">
-                <span className="absolute inset-0 rounded-full bg-orange-500/30 animate-ping" />
-                <Mic className="w-3.5 h-3.5 relative z-10 animate-pulse" />
-              </span>
-              <span className="font-semibold">Ouvindo…</span>
-              <span className="text-neutral-400 truncate max-w-[50vw]">
-                {voiceSearchInterim ? `"${voiceSearchInterim}"` : 'Fale o filme, série ou canal'}
-              </span>
-            </div>
-          )}
-          {voiceSearchError && !isVoiceSearchListening && (
-            <div className="pi-site-content-in fixed top-20 left-1/2 -translate-x-1/2 z-[120] flex items-center gap-2 px-4 py-2.5 rounded-full bg-red-950/90 border border-red-500/50 shadow-2xl text-red-200 text-xs sm:text-sm">
-              <MicOff className="w-4 h-4 text-red-400 shrink-0" />
-              <span className="truncate max-w-[70vw]">{voiceSearchError}</span>
-              <button onClick={clearVoiceSearchError} className="p-0.5 hover:text-white shrink-0 cursor-pointer" title="Fechar aviso">
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-          )}
 
           {/* BOTÃO DE NOTIFICAÇÕES (DESKTOP) */}
           <button 
@@ -2662,25 +2641,25 @@ export default function App() {
 
       {/* MOBILE BRANDING ON TOP */}
       {viewState.type !== 'admin' && viewState.type !== 'privacy' && !hqReaderOpen && (
-      <div className="lg:hidden absolute top-0 left-0 w-full flex justify-between items-center px-4 pb-7 pt-[calc(var(--pi-safe-top)+0.75rem)] z-50 pointer-events-none max-w-full bg-gradient-to-b from-black/60 via-black/25 to-transparent">
+      <div className="lg:hidden absolute top-0 left-0 w-full flex justify-between items-center px-2 min-[380px]:px-4 pb-7 pt-[calc(var(--pi-safe-top)+0.75rem)] z-50 pointer-events-none max-w-full bg-gradient-to-b from-black/60 via-black/25 to-transparent">
         <div 
           tabIndex={-1}
           data-no-tv-focus="true"
-          className="font-black text-xl tracking-tighter flex items-center drop-shadow-md cursor-pointer pointer-events-auto shrink-0 select-none bg-transparent border-0 p-0 outline-none"
+          className="font-black text-base min-[380px]:text-xl tracking-tighter flex items-center drop-shadow-md cursor-pointer pointer-events-auto shrink-0 select-none bg-transparent border-0 p-0 outline-none"
           onClick={() => navigateTo({ type: 'home' })}
         >
           <span className="text-white">Play</span><span className="text-orange-500 ml-1">Infinity</span>
         </div>
         
         {/* AÇÕES NO CANTO SUPERIOR DIREITO (MOBILE) */}
-        <div className="pointer-events-auto shrink-0 flex items-center gap-1.5 sm:gap-2">
+        <div className="pointer-events-auto shrink-0 flex items-center gap-1 min-[380px]:gap-1.5 sm:gap-2">
           {/* BOTÃO DE AGENDA (MOBILE, fora do Kids: no Kids a Agenda fica no
               bottom nav, então aqui duplicaria; Quadrinhos tomou o bottom) */}
           {activeProfile.kind !== 'kids' && (
           <button
             tabIndex={0}
             onClick={() => navigateTo({ type: 'calendar' })}
-            className={`p-2 rounded-full border motion-safe:active:scale-95 transition-[background-color,color,transform] motion-reduce:transition-none shadow-md cursor-pointer ${
+            className={`p-1.5 min-[380px]:p-2 rounded-full border motion-safe:active:scale-95 transition-[background-color,color,transform] motion-reduce:transition-none shadow-md cursor-pointer ${
               viewState.type === 'calendar'
                 ? 'bg-orange-600/30 text-orange-400 border-orange-500/50 shadow-[0_0_12px_rgba(234,88,12,0.5)]'
                 : 'bg-[#161616]/90 backdrop-blur-md border-white/10 text-neutral-300 hover:text-white'
@@ -2688,7 +2667,7 @@ export default function App() {
             title="Agenda"
             aria-label="Agenda"
           >
-            <CalendarDays className="w-4 h-4 text-orange-400" />
+            <CalendarDays className="w-3.5 h-3.5 min-[380px]:w-4 min-[380px]:h-4 text-orange-400" />
           </button>
           )}
 
@@ -2696,15 +2675,36 @@ export default function App() {
           <button 
             tabIndex={0}
             onClick={() => navigateTo({ type: 'downloads' })}
-            className={`p-2 rounded-full border motion-safe:active:scale-95 transition-[background-color,color,transform] motion-reduce:transition-none shadow-md cursor-pointer ${
+            className={`p-1.5 min-[380px]:p-2 rounded-full border motion-safe:active:scale-95 transition-[background-color,color,transform] motion-reduce:transition-none shadow-md cursor-pointer ${
               viewState.type === 'downloads'
                 ? 'bg-blue-600/30 text-blue-400 border-blue-500/50 shadow-[0_0_12px_rgba(59,130,246,0.5)]'
                 : 'bg-[#161616]/90 backdrop-blur-md border-white/10 text-neutral-300 hover:text-white'
             }`}
             title="Central de Downloads"
           >
-            <ArrowDownToLine className="w-4 h-4 text-blue-400" />
+            <ArrowDownToLine className="w-3.5 h-3.5 min-[380px]:w-4 min-[380px]:h-4 text-blue-400" />
           </button>
+
+          {/* BUSCA POR VOZ (MOBILE): mesmo motor do desktop; na página de
+              busca o mic próprio do campo assume, sem duplicar captura */}
+          {isVoiceSearchSupported && viewState.type !== 'search' && (
+          <button
+            tabIndex={0}
+            onClick={toggleVoiceSearch}
+            className={`relative p-1.5 min-[380px]:p-2 rounded-full border motion-safe:active:scale-95 transition-[background-color,color,transform] motion-reduce:transition-none shadow-md cursor-pointer ${
+              isVoiceSearchListening
+                ? 'bg-gradient-to-r from-red-600 to-orange-600 text-white border-red-500/60 shadow-[0_0_15px_rgba(239,68,68,0.7)]'
+                : 'bg-[#161616]/90 backdrop-blur-md border-white/10 text-neutral-300 hover:text-orange-400'
+            }`}
+            title={isVoiceSearchListening ? "Parar de ouvir" : "Buscar por voz"}
+            aria-label={isVoiceSearchListening ? "Parar de ouvir" : "Buscar por voz"}
+          >
+            {isVoiceSearchListening && (
+              <span className="absolute inset-0 rounded-full bg-red-500/40 animate-ping pointer-events-none" />
+            )}
+            <Mic className={`w-3.5 h-3.5 min-[380px]:w-4 min-[380px]:h-4 relative z-10 ${isVoiceSearchListening ? 'animate-pulse' : ''}`} />
+          </button>
+          )}
 
           {/* BOTÃO DE NOTIFICAÇÕES (MOBILE) */}
           <button 
@@ -2718,10 +2718,10 @@ export default function App() {
               markAllNotificationsAsRead(notifs.map(n => n.id));
               setUnreadNotificationsCount(0);
             }}
-            className="relative p-2 rounded-full bg-[#161616]/90 backdrop-blur-md border border-white/10 text-neutral-300 hover:text-white motion-safe:active:scale-95 transition-[background-color,color,transform] motion-reduce:transition-none shadow-md cursor-pointer"
+            className="relative p-1.5 min-[380px]:p-2 rounded-full bg-[#161616]/90 backdrop-blur-md border border-white/10 text-neutral-300 hover:text-white motion-safe:active:scale-95 transition-[background-color,color,transform] motion-reduce:transition-none shadow-md cursor-pointer"
             title="Notificações de Episódios"
           >
-            <Bell key={unreadNotificationsCount} className={`w-4 h-4 ${unreadNotificationsCount > 0 ? 'pi-site-bell-swing' : ''}`} />
+            <Bell key={unreadNotificationsCount} className={`w-3.5 h-3.5 min-[380px]:w-4 min-[380px]:h-4 ${unreadNotificationsCount > 0 ? 'pi-site-bell-swing' : ''}`} />
             {unreadNotificationsCount > 0 && (
               <span key={`badge-${unreadNotificationsCount}`} className="pi-site-badge-pop absolute -top-1 -right-1 flex h-4 min-w-[16px] px-1 items-center justify-center rounded-full bg-orange-600 text-[10px] font-black text-white shadow-lg">
                 {unreadNotificationsCount > 9 ? '9+' : unreadNotificationsCount}
@@ -2733,18 +2733,18 @@ export default function App() {
           <button
             tabIndex={0}
             onClick={() => setProfileSwitcherOpen(true)}
-            className="p-2 rounded-full bg-[#161616]/90 backdrop-blur-md border border-white/10 text-neutral-300 hover:text-white motion-safe:active:scale-95 transition-[background-color,color,transform] motion-reduce:transition-none shadow-md cursor-pointer"
+            className="p-1.5 min-[380px]:p-2 rounded-full bg-[#161616]/90 backdrop-blur-md border border-white/10 text-neutral-300 hover:text-white motion-safe:active:scale-95 transition-[background-color,color,transform] motion-reduce:transition-none shadow-md cursor-pointer"
             title={`Perfil: ${activeProfile.name} — trocar`}
             aria-label={`Trocar de perfil (atual: ${activeProfile.name})`}
           >
-            <Users className="w-4 h-4" />
+            <Users className="w-3.5 h-3.5 min-[380px]:w-4 min-[380px]:h-4" />
           </button>
 
           <button
             tabIndex={0}
             role="button"
             onClick={handleToggleProfile}
-            className={`w-9 h-9 rounded-full bg-gradient-to-tr ${profileAvatarGradient(activeProfile.avatar)} border-[2px] flex items-center justify-center font-bold text-xs shadow-lg cursor-pointer transition-[transform,border-color,box-shadow] motion-reduce:transition-none motion-safe:active:scale-95 outline-none overflow-hidden ${
+            className={`w-8 h-8 min-[380px]:w-9 min-[380px]:h-9 rounded-full bg-gradient-to-tr ${profileAvatarGradient(activeProfile.avatar)} border-[2px] flex items-center justify-center font-bold text-xs shadow-lg cursor-pointer transition-[transform,border-color,box-shadow] motion-reduce:transition-none motion-safe:active:scale-95 outline-none overflow-hidden ${
               viewState.type === 'profile' || viewState.type === 'favorites' 
                 ? 'border-white ring-2 ring-orange-500 shadow-[0_0_15px_rgba(234,88,12,0.8)] scale-105' 
                 : 'border-white/20 hover:border-orange-500'
@@ -2759,6 +2759,34 @@ export default function App() {
           </button>
         </div>
       </div>
+      )}
+
+      {/* AVISO DA BUSCA POR VOZ (desktop + mobile): fora dos headers,
+          senão o header desktop escondido engolia o aviso no celular */}
+      {viewState.type !== 'admin' && viewState.type !== 'privacy' && (
+        <>
+        {isVoiceSearchListening && (
+          <div className="pi-site-content-in fixed top-[calc(var(--pi-safe-top)+4.5rem)] lg:top-20 left-1/2 max-w-[calc(100vw-2rem)] -translate-x-1/2 z-[120] flex items-center gap-2.5 px-4 py-2.5 rounded-full bg-black/90 border border-orange-500/50 shadow-2xl text-white text-xs sm:text-sm pointer-events-none">
+            <span className="relative flex items-center justify-center w-6 h-6 rounded-full bg-orange-600/20 text-orange-500 shrink-0">
+              <span className="absolute inset-0 rounded-full bg-orange-500/30 animate-ping" />
+              <Mic className="w-3.5 h-3.5 relative z-10 animate-pulse" />
+            </span>
+            <span className="font-semibold">Ouvindo…</span>
+            <span className="text-neutral-400 truncate max-w-[50vw]">
+              {voiceSearchInterim ? `"${voiceSearchInterim}"` : 'Fale o filme, série ou canal'}
+            </span>
+          </div>
+        )}
+        {voiceSearchError && !isVoiceSearchListening && (
+          <div className="pi-site-content-in fixed top-[calc(var(--pi-safe-top)+4.5rem)] lg:top-20 left-1/2 max-w-[calc(100vw-2rem)] -translate-x-1/2 z-[120] flex items-center gap-2 px-4 py-2.5 rounded-full bg-red-950/90 border border-red-500/50 shadow-2xl text-red-200 text-xs sm:text-sm">
+            <MicOff className="w-4 h-4 text-red-400 shrink-0" />
+            <span className="truncate max-w-[70vw]">{voiceSearchError}</span>
+            <button onClick={clearVoiceSearchError} className="p-0.5 hover:text-white shrink-0 cursor-pointer" title="Fechar aviso">
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        )}
+        </>
       )}
 
       <div className="app-bg-scene flex-1 flex flex-col w-full">

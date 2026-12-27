@@ -30,8 +30,10 @@ export function FloatingDownloadWidget({ onNavigateToDownloads }: FloatingDownlo
   const isError = activeDownload.status === "error";
   const isCompleted = !isError && (activeDownload.status === "completed" || activeDownload.progress >= 100);
 
+  // z acima do botão Controle Smart TV (z-[9999]): o card de
+  // download nunca fica atrás dele.
   return (
-    <div className="fixed bottom-20 sm:bottom-6 right-3 sm:right-6 z-50 max-w-sm sm:max-w-md w-[calc(100%-1.5rem)] animate-in fade-in slide-in-from-bottom-6 duration-300 motion-reduce:animate-none pointer-events-auto">
+    <div className="fixed bottom-20 sm:bottom-6 right-3 sm:right-6 z-[10000] max-w-sm sm:max-w-md w-[calc(100%-1.5rem)] animate-in fade-in slide-in-from-bottom-6 duration-300 motion-reduce:animate-none pointer-events-auto">
       <div className="bg-[#121212]/95 backdrop-blur-2xl border-2 border-orange-500/50 rounded-3xl p-4 sm:p-5 shadow-[0_20px_50px_rgba(0,0,0,0.8),0_0_30px_rgba(249,115,22,0.25)] relative overflow-hidden">
         {/* Glow de fundo */}
         <div className="absolute -top-10 -right-10 w-32 h-32 bg-orange-500/10 rounded-full blur-2xl pointer-events-none"></div>

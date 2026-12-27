@@ -43,10 +43,10 @@ test('isEpisodeUpcoming: episódio de hoje ou do passado NÃO é upcoming', () =
   assert.equal(isEpisodeUpcoming('data-invalida', ref), false);
 });
 
-test('formatEpisodeAirDate: formata para DD/MM/AAAA (ano importa na grade)', () => {
-  assert.equal(formatEpisodeAirDate('2026-11-10'), '10/11/2026');
-  assert.equal(formatEpisodeAirDate('2026-12-25'), '25/12/2026');
-  assert.equal(formatEpisodeAirDate('2026-01-01'), '01/01/2026');
+test('formatEpisodeAirDate: formata para DD/MM/AA (ano curto na grade)', () => {
+  assert.equal(formatEpisodeAirDate('2026-11-10'), '10/11/26');
+  assert.equal(formatEpisodeAirDate('2026-12-25'), '25/12/26');
+  assert.equal(formatEpisodeAirDate('2026-01-01'), '01/01/26');
   assert.equal(formatEpisodeAirDate(null), null);
   assert.equal(formatEpisodeAirDate(''), null);
   assert.equal(formatEpisodeAirDate('invalido'), null);

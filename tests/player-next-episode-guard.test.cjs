@@ -119,7 +119,7 @@ test('cenário 6: transição de fim de temporada (ex: Você S1E10 -> S2E1) via 
 
   // 2. handlePlayNext em mudança de temporada chama onSeasonChange com
   // temporada E episódio alvo (não assume E1 — offline pode mirar outro).
-  assert.match(skinSrc, /if \(nextEpisode\?\.isNextSeason && onSeasonChange\)\s*\{\s*onSeasonChange\(nextEpisode\.seasonNumber, nextEpisode\.episode_number\);\s*\}/);
+  assert.match(skinSrc, /if \(nextEpisode\?\.isNextSeason && onSeasonChange\)\s*\{\s*onSeasonChange\(nextEpisode\.seasonNumber, nextEpisode\.episode_number, \{ autoplayIntent: true \}\);\s*\}/);
 
   // 3. VideoPlayerModal redireciona automaticamente newEpisode > totalSeasonEpisodes para handleSeasonChange(nextSeason)
   assert.match(modalSrc, /newEpisode > totalSeasonEpisodes &&[\s\S]*?return handleSeasonChange\(nextSeason\)/);

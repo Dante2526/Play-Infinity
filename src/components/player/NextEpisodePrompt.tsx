@@ -51,16 +51,21 @@ export const NextEpisodePrompt = React.memo(function NextEpisodePrompt({
   {/* ========================================================
       CARD FLUTUANTE: PRÓXIMO EPISÓDIO OU PRÓXIMO FILME DA SAGA
       ======================================================== */}
+  {/* Posição (pedido do Near 2026-12-27): PC acima da timeline
+      (bottom-28, controles terminam ~92px) sem subir até o slider de
+      volume (centrado em 44% da altura) e card menor (360px).
+      Mobile desce (antes flutuava alto com safe-area grande) e em
+      tela baixa/paisagem encolhe e recua da coluna do volume. */}
   {showNextEpisodePrompt && ((isSeries && nextEpisode) || (isMovieContinuation && nextMovieInfo)) && (
     <div
       role="region"
       aria-label={isMovieContinuation ? "Próximo filme da saga" : "Próximo episódio"}
       onClick={(e) => e.stopPropagation()}
-      className={`absolute bottom-[max(4rem,calc(env(safe-area-inset-bottom)+3.5rem))] sm:bottom-20 left-3 right-3 sm:left-auto sm:right-[max(1.5rem,env(safe-area-inset-right))] sm:w-[410px] z-40 pointer-events-auto pi-site-drawer-in`}
+      className={`absolute bottom-[max(4.25rem,calc(var(--pi-safe-bottom,0px)+3rem))] sm:bottom-28 [@media(max-height:500px)]:bottom-[max(4.25rem,calc(var(--pi-safe-bottom,0px)+3rem))] left-3 right-3 sm:left-auto sm:right-[max(1.5rem,env(safe-area-inset-right))] [@media(max-height:500px)]:right-20 sm:w-[360px] [@media(max-height:500px)]:w-[min(340px,calc(100vw-6.5rem))] z-40 pointer-events-auto pi-site-drawer-in`}
     >
       <div className="bg-neutral-950 border border-white/15 rounded-2xl shadow-[0_15px_50px_rgba(0,0,0,0.9)] overflow-hidden">
         {/* Cabeçalho do Card */}
-        <div className="px-4 pt-3 pb-2 flex items-center justify-between border-b border-white/5">
+        <div className="px-3.5 pt-2 pb-1.5 flex items-center justify-between border-b border-white/5">
           <div className="flex items-center gap-2">
             <span className="relative flex h-2.5 w-2.5">
               <span className="animate-ping motion-reduce:animate-none absolute inline-flex h-full w-full rounded-full bg-orange-400 opacity-75"></span>
@@ -85,13 +90,13 @@ export const NextEpisodePrompt = React.memo(function NextEpisodePrompt({
         </div>
 
         {/* Corpo do Card */}
-        <div className="p-3.5 flex gap-3.5 items-center">
+        <div className="p-3 flex gap-3 items-center">
           {/* Thumbnail 16:9 */}
           <button
             type="button"
             onClick={handlePlayNext}
             aria-label={isMovieContinuation ? `Assistir próximo filme: ${nextMovieInfo?.title || ""}` : `Assistir episódio ${nextEpisode?.episode_number}${nextEpisode?.name ? `: ${nextEpisode.name}` : ""}`}
-            className="relative w-24 sm:w-28 min-h-[44px] aspect-video rounded-xl overflow-hidden bg-neutral-800 shrink-0 border border-white/10 group cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 focus-visible:ring-offset-2 focus-visible:ring-offset-black"
+            className="relative w-20 sm:w-24 min-h-[44px] aspect-video rounded-xl overflow-hidden bg-neutral-800 shrink-0 border border-white/10 group cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 focus-visible:ring-offset-2 focus-visible:ring-offset-black"
           >
             <img
               src={
@@ -128,11 +133,11 @@ export const NextEpisodePrompt = React.memo(function NextEpisodePrompt({
                   </span>
                 )}
               </div>
-              <h4 className="text-xs sm:text-sm font-bold text-white group-hover:text-orange-200 truncate leading-tight mt-0.5 transition-colors">
+              <h4 className="text-xs sm:text-[13px] font-bold text-white group-hover:text-orange-200 truncate leading-tight mt-0.5 transition-colors">
                 {isMovieContinuation ? nextMovieInfo?.title : (nextEpisode?.name || `Episódio ${nextEpisode?.episode_number}`)}
               </h4>
               {(isMovieContinuation ? nextMovieInfo?.overview : nextEpisode?.overview) && (
-                <p className="text-[11px] text-neutral-400 line-clamp-1 sm:line-clamp-2 leading-relaxed mt-0.5">
+                <p className="text-[11px] text-neutral-400 line-clamp-1 leading-relaxed mt-0.5">
                   {isMovieContinuation ? nextMovieInfo?.overview : nextEpisode?.overview}
                 </p>
               )}
@@ -141,7 +146,7 @@ export const NextEpisodePrompt = React.memo(function NextEpisodePrompt({
             {/* Botão Assistir Agora */}
             <button
               onClick={handlePlayNext}
-              className="w-full min-h-[44px] py-2 px-3 bg-white hover:bg-neutral-200 text-black font-extrabold text-xs rounded-xl flex items-center justify-center gap-1.5 transition-all active:scale-95 shadow-md shadow-white/10 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 focus-visible:ring-offset-2 focus-visible:ring-offset-black hover:shadow-orange-500/20 mt-1"
+              className="w-full min-h-[40px] py-1.5 px-3 bg-white hover:bg-neutral-200 text-black font-extrabold text-xs rounded-xl flex items-center justify-center gap-1.5 transition-all active:scale-95 shadow-md shadow-white/10 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 focus-visible:ring-offset-2 focus-visible:ring-offset-black hover:shadow-orange-500/20 mt-1"
             >
               <span>{isMovieContinuation ? "Assistir Próximo Filme" : "Assistir Agora"}</span>
               <Play className="w-3 h-3 fill-black" />
@@ -150,7 +155,7 @@ export const NextEpisodePrompt = React.memo(function NextEpisodePrompt({
         </div>
 
         {countdownSeconds && countdownSeconds > 0 ? (
-          <div className="px-3.5 pb-3">
+          <div className="px-3 pb-2.5">
             <NextEpisodeCountdown
               // Identidade do alvo na key: episódio/filme novo com o
               // mesmo total (ex.: 10s de novo) remonta a conta do zero

@@ -168,7 +168,7 @@ test('timers onLoad do frame antigo não revelam o novo; sem-metadados não rein
 
 test('marcadores: invalida troca servidor/corte; falha transitória sem cache negativo', async () => {
   const src = modal();
-  assert.match(src, /:\$\{selectedServerKey\}:\$\{Number\.isFinite\(duration\)/);
+  assert.match(src, /:\$\{selectedServerKey\}:\$\{markerImdbId \|\| ""\}:\$\{Number\.isFinite\(duration\)/);
   assert.match(src, /prevMarkerServerRef/);
   markers.clearEpisodeSegmentsMemoryCache();
   const store = new Map();
@@ -178,14 +178,14 @@ test('marcadores: invalida troca servidor/corte; falha transitória sem cache ne
   const query = { tmdbId: 777, season: 1, episode: 1, durationSec: 2700 };
   await markers.fetchEpisodeSegments(query, { fetcher: failing, storage, now: 1000 });
   await markers.fetchEpisodeSegments(query, { fetcher: failing, storage, now: 2000 });
-  assert.equal(calls, 2, 'transitório tenta de novo, sem negativo de 7d');
+  assert.equal(calls, 6, 'transitório tenta de novo (3 fontes x2), sem negativo de 7d');
   // Resposta definitiva vazia: negativo cacheia (não martela).
   markers.clearEpisodeSegmentsMemoryCache();
   let okCalls = 0;
   const empty = async () => { okCalls++; return { ok: true, json: async () => ({ segments: [] }) }; };
   await markers.fetchEpisodeSegments(query, { fetcher: empty, storage, now: 3000 });
   await markers.fetchEpisodeSegments(query, { fetcher: empty, storage, now: 4000 });
-  assert.equal(okCalls, 1, 'vazio definitivo cacheia negativo');
+  assert.equal(okCalls, 3, 'vazio definitivo cacheia negativo (3 fontes, 1 rodada)');
 });
 
 test('temporada anterior não vaza; total desconhecido não é chute 8', () => {

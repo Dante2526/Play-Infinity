@@ -306,6 +306,7 @@ router.get("/api/series-seasons-available", async (req, res) => {
     // sync gravava no índice. Quando o catálogo já alcança/passou as
     // candidatas do TMDB, sonda maxCatálogo+1 na mesma evidência
     // (Encontrei live/VIP/Watch/Vizer, cache de probe segura o custo).
+    let discoverySeason: number | null = null;
     if (catalogSeasons.length > 0) {
       const maxCatalogSeason = catalogSeasons[catalogSeasons.length - 1];
       const maxCandidateSeason = candidateSeasons.length ? Math.max(...candidateSeasons) : 0;
@@ -317,6 +318,7 @@ router.get("/api/series-seasons-available", async (req, res) => {
         && !seasonsToProbe.includes(nextSourceSeason)
       ) {
         seasonsToProbe.push(nextSourceSeason);
+        discoverySeason = nextSourceSeason;
       }
     }
 
@@ -403,6 +405,23 @@ router.get("/api/series-seasons-available", async (req, res) => {
       ]);
       clearTimeout(probeTimer);
       probedSeasons = seasonsToProbe.filter((s) => completed.get(s) === true);
+
+      // Cadeia de descoberta: achou a próxima temporada da fonte
+      // (Tokyo Revengers: catálogo só T1, fonte até T4; La Casa:
+      // Partes 4/5 além do TMDB), continua sondando a seguinte até
+      // a primeira negativa — teto de 6 elos. Série encerrada paga
+      // só a sonda que já pagava (primeira negativa para a cadeia).
+      if (!probeTimedOut && discoverySeason !== null && completed.get(discoverySeason) === true) {
+        let chainSeason = discoverySeason + 1;
+        for (let hop = 0; hop < 6 && chainSeason <= 999; hop++, chainSeason++) {
+          if (catalogSeasons.includes(chainSeason) || probedSeasons.includes(chainSeason)) continue;
+          const found = await probeSeason(chainSeason).catch(() => false);
+          if (!found) break;
+          probedSeasons.push(chainSeason);
+          seasonsToProbe.push(chainSeason);
+        }
+        probedSeasons.sort((a, b) => a - b);
+      }
 
       if (!probeTimedOut && completed.size === seasonsToProbe.length) {
         setBoundedMapEntry(_verifiedSeasonsCache, probeCacheKey, {

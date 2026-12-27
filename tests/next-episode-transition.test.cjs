@@ -268,7 +268,7 @@ test('fetch mockado: sucesso valida e cacheia; falha transitória NÃO vira nega
   assert.deepEqual(marker, { startSec: 1290, endSec: 1380 });
   const again = await credits.fetchCreditsMarker(query, { fetcher: okFetcher, storage, now: 2000 });
   assert.deepEqual(again, marker);
-  assert.equal(calls, 1, 'TMDB consulta só theintrodb; segunda leitura vem do cache do consenso');
+  assert.equal(calls, 3, 'TMDB: theintrodb + extras via servidor; segunda leitura vem do cache');
 
   credits.clearCreditsMarkerMemoryCache();
   let failCalls = 0;
@@ -276,19 +276,19 @@ test('fetch mockado: sucesso valida e cacheia; falha transitória NÃO vira nega
   const q2 = { tmdbId: 43, season: 1, episode: 1, durationSec: 1380 };
   assert.equal(await credits.fetchCreditsMarker(q2, { fetcher: failFetcher, storage, now: 1000 }), null);
   assert.equal(await credits.fetchCreditsMarker(q2, { fetcher: failFetcher, storage, now: 2000 }), null);
-  assert.equal(failCalls, 2, 'falha transitória não grava negativo de 7d: tenta de novo');
+  assert.equal(failCalls, 6, 'falha transitória não grava negativo de 7d: tenta de novo');
   // Vazio definitivo (HTTP ok, sem segmento) cacheia negativo por 7 dias.
   credits.clearCreditsMarkerMemoryCache();
   let emptyCalls = 0;
   const emptyFetcher = async () => { emptyCalls++; return { ok: true, json: async () => ({ segments: [] }) }; };
   assert.equal(await credits.fetchCreditsMarker(q2, { fetcher: emptyFetcher, storage, now: 3000 }), null);
   assert.equal(await credits.fetchCreditsMarker(q2, { fetcher: emptyFetcher, storage, now: 4000 }), null);
-  assert.equal(emptyCalls, 1, 'negativo definitivo cacheado não martela');
+  assert.equal(emptyCalls, 3, 'negativo definitivo cacheado não martela');
   assert.equal(
     await credits.fetchCreditsMarker(q2, { fetcher: emptyFetcher, storage, now: 3000 + 8 * 24 * 3600 * 1000 }),
     null,
   );
-  assert.equal(emptyCalls, 2, 'negativo vencido tenta a fonte de novo');
+  assert.equal(emptyCalls, 6, 'negativo vencido tenta a fonte de novo');
 });
 
 // ── Wiring (padrão string-based do repo) ──────────────────────────────────
@@ -301,7 +301,7 @@ test('wiring: modal prepara antes do swap, cobre a transição e não re-proba c
 
   assert.match(modal, /maybeNearEndRef\.current\(incomingTime, incomingDuration, isPaused, data\.buffering === true/, 'tick de perto-do-fim no status c/ buffering+rate');
   assert.match(modal, /preparePlaybackStartup\(\s*\{ id, type: 'tv', season: target\.season/, 'probe do próximo em background');
-  assert.match(modal, /fetchEpisodeSegments\(\{/, 'marcadores por consenso multi-fonte, assíncrono');
+  assert.match(modal, /fetchEpisodeSegments\(markerQuery\)/, 'marcadores por consenso multi-fonte, assíncrono');
   assert.match(modal, /countdownDismissedForRef/, 'cancelar não reabre no ended');
   assert.match(modal, /transitionLabel=\{transitionCover/, 'cobertura A seguir no overlay');
   // Supressão do card centralizada em decideNextEpisodeInteraction

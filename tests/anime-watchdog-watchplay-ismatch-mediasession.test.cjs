@@ -86,7 +86,7 @@ test('#11: nexttrack delega ao handlePlayNext, sem ep+1 direto', () => {
   // episodio+1 (item 16: voz no finale inventava episodio); so avanca
   // p/ o nextEpisode provado.
   assert.doesNotMatch(skin, /onEpisodeChange\(episode \+ 1\)/);
-  assert.match(skin, /else if \(nextEpisode && onEpisodeChange\) \{\s*onEpisodeChange\(nextEpisode\.episode_number\);/);
+  assert.match(skin, /else if \(nextEpisode && onEpisodeChange\) \{\s*onEpisodeChange\(nextEpisode\.episode_number, \{ autoplayIntent: true \}\);/);
 });
 
 test('#11: previoustrack/tecla anterior pulam buraco do catalogo', () => {

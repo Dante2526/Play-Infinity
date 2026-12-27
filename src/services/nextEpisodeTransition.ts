@@ -587,3 +587,55 @@ export function shouldBlockNextAdvance(input: {
   return input.targetKey !== "" && input.targetKey === input.lastTargetKey &&
     input.nowMs - input.lastAdvanceAtMs < NEXT_ADVANCE_LATCH_MS;
 }
+
+/** Reenvios do PLAY de garantia após avanço de episódio (ver abaixo). */
+export const ADVANCE_AUTOPLAY_RESEND_MAX = 6;
+export const ADVANCE_AUTOPLAY_RESEND_THROTTLE_MS = 1_200;
+
+export interface AdvanceAutoplayResendInput {
+  /** Avanço armado p/ este episódio (countdown/ended/comando explícito
+   *  de próximo, ou troca com o anterior tocando). */
+  armed: boolean;
+  /** Tick atual é do episódio-alvo do avanço. */
+  targetMatches: boolean;
+  playbackConfirmed: boolean;
+  /** Pausa pedida (skin/voz/host/troca pausada): nunca brigar com ela. */
+  intentionalPause: boolean;
+  pausedReady: boolean;
+  /** Capa de gesto já declarada: quem decide é o toque do usuário. */
+  awaitingGesture: boolean;
+  guest: boolean;
+  offline: boolean;
+  documentHidden: boolean;
+  paused: boolean | undefined;
+  durationSec: number | null;
+  readyState: number | null;
+  /** O PLAY único do tick de metadados já teve a chance dele. */
+  metadataPlaySent: boolean;
+  attempts: number;
+  msSinceLastSend: number;
+}
+
+/**
+ * Garantia de autoplay do episódio seguinte (relato StreamTape,
+ * 2026-12-27: "passou pro próximo e não deu play sozinho", recorrente).
+ * O PLAY do modal saía UMA vez, no primeiro tick com duração; se esse
+ * tick já vinha "tocando" (autoplay do wrapper em voo) e o play morria
+ * depois (abort de seek/MSE, teto de retry do wrapper, pausa espúria
+ * pré-confirmação), ninguém mandava PLAY de novo e o episódio novo
+ * ficava pronto e pausado esperando o dedo. Aqui: avanço armado +
+ * tick pausado-pronto pré-confirmação, sem pausa intencional, reenvia
+ * PLAY com throttle e teto — o wrapper trata como gesto manual
+ * (fallback mudo se o navegador negar com som).
+ */
+export function shouldResendAdvanceAutoplayPlay(input: AdvanceAutoplayResendInput): boolean {
+  if (!input.armed || !input.targetMatches) return false;
+  if (input.playbackConfirmed || input.intentionalPause || input.pausedReady) return false;
+  if (input.awaitingGesture || input.guest || input.offline || input.documentHidden) return false;
+  if (input.paused !== true) return false;
+  if (input.durationSec === null || !(input.durationSec > 0)) return false;
+  if (input.readyState === null || input.readyState < 2) return false;
+  if (!input.metadataPlaySent) return false;
+  if (input.attempts >= ADVANCE_AUTOPLAY_RESEND_MAX) return false;
+  return input.msSinceLastSend >= ADVANCE_AUTOPLAY_RESEND_THROTTLE_MS;
+}

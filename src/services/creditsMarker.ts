@@ -1,8 +1,16 @@
 // Marcadores de segmento do episódio (intro/recap/créditos) por CONSENSO
 // de várias fontes gratuitas sem chave, consultadas em paralelo:
 // - TheIntroDB (api.theintrodb.org/v4): tmdb_id ou imdb_id;
-// PublicMetaDB foi removido: passou a exigir API key (401) e sem CORS,
-// gerava erro vermelho no console a cada episódio sem nunca contribuir.
+// - AniSkip (anime, OP/ED/recap por MAL id) e PublicMetaDB (por TMDB,
+//   chave só no servidor): via rotas próprias /api/skip-markers/*
+//   (skipMarkerExtraSources.ts) — sem chave/CORS no cliente, falha
+//   silenciosa, sempre 200.
+// - IntroHater (via servidor, imdb_id): AGREGADOR — importa Anime-Skip/
+//   IntroDB e recebe contribuição própria (dados ODbL, atribuição ao
+//   IntroHater). A API não expõe a origem por segmento, então o voto
+//   dele NÃO conta como concordância independente no consenso (eco de
+//   fonte já consultada não relaxa sanidade nem infla sourcesAgreeing);
+//   vale pela cobertura única (Anime-Skip + contribuições próprias).
 // - IntroDB.app (api.introdb.app/segments): imdb_id, intro/recap/outro;
 // - SkipDB (api.skipdb.tv/api/segments): imdb_id, intro/recap/outro +
 //   confidence por segmento.
@@ -12,8 +20,10 @@
 //
 // Consenso por tipo de segmento: starts que concordam dentro de ±10s
 // formam cluster (mediana dos concordantes; outlier descartado); vence
-// o cluster com mais fontes, empate decide a maior confiança média
-// (SkipDB) ou vira sem marcador. Fonte única só vale com sanidade dura;
+// o cluster com mais fontes que passa na sanidade; empate decide a
+// maior confiança média (SkipDB) ou, sem confidence, plausibilidade
+// (duração típica + zona do start) e prioridade de fonte — empate não
+// apaga mais marcador bom. Fonte única só vale com sanidade dura;
 // cluster com ≥2 fontes usa sanidade relaxada-mas-limitada (acordo de
 // fontes independentes é evidência forte). Divergência total = sem
 // marcador = fallback atual (tempo restante / botão genérico +40s).
@@ -31,22 +41,18 @@
 // fonte é tolerante a vários formatos de resposta e qualquer divergência
 // de shape ignora só aquela fonte — nunca erro visível.
 //
-// AniSkip (anime): NÃO integrado — exige MAL id e o app não tem nenhum
-// mapeamento título/AniList/MAL (verificado no código: nenhuma referência
-// a AniList/MAL fora deste comentário). Inventar mapeamento por título
-// seria frágil (homônimos, temporadas, filmes). Anime é coberto pelo
-// TheIntroDB via TMDB quando há segmento cadastrado; sem segmento, segue
-// no botão genérico. Follow-up só com fonte de MAL id confiável já
-// integrada ao catálogo.
+// AniSkip: MAL id resolvido no servidor pelo dataset Fribb/anime-lists
+// (TMDB+temporada -> MAL, sem chute por título). PublicMetaDB: chave
+// PUBLICMETADB_API_KEY só na VPS; sem chave a rota devolve vazio.
 
 export interface CreditsMarker {
   startSec: number;
   endSec: number | null;
 }
 
-/** Segmento pulável validado (intro/recap): end sempre presente e exato. */
+/** Segmento pulável validado (intro/recap/preview): end sempre presente e exato. */
 export interface SkippableSegment {
-  kind: "intro" | "recap";
+  kind: "intro" | "recap" | "preview";
   startSec: number;
   endSec: number;
   /** Quantas fontes concordaram neste segmento (telemetria em buckets). */
@@ -63,15 +69,18 @@ export interface RawEpisodeSegments {
   intro: RawSegment | null;
   recap: RawSegment | null;
   credits: RawSegment | null;
+  /** Opcional p/ produtores antigos de segmentos crus (sem preview). */
+  preview?: RawSegment | null;
 }
 
-export type SegmentKind = "intro" | "recap" | "credits";
+export type SegmentKind = "intro" | "recap" | "credits" | "preview";
 
 /** Segmentos já validados contra a duração real desta versão/encode. */
 export interface EpisodeSegments {
   intro: SkippableSegment | null;
   recap: SkippableSegment | null;
   credits: CreditsMarker | null;
+  preview: SkippableSegment | null;
   /** Fontes concordantes por tipo (0 = sem marcador daquele tipo). */
   sourcesAgreeing: Record<SegmentKind, number>;
 }
@@ -80,7 +89,8 @@ export const EMPTY_EPISODE_SEGMENTS: EpisodeSegments = {
   intro: null,
   recap: null,
   credits: null,
-  sourcesAgreeing: { intro: 0, recap: 0, credits: 0 },
+  preview: null,
+  sourcesAgreeing: { intro: 0, recap: 0, credits: 0, preview: 0 },
 };
 
 export interface CreditsMarkerQuery {
@@ -99,10 +109,18 @@ export const CREDITS_MARKER_NEGATIVE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
  * que faltou pode ter o segmento que falta (positivo incompleto) ou
  * desmentir o negativo; não vira verdade de 30d/7d. */
 export const CREDITS_MARKER_PARTIAL_TTL_MS = 6 * 60 * 60 * 1000;
-const STORAGE_KEY = "playinfinity_credits_markers_v1";
+// v2 (2026-12-27): consenso v1 nasceu sem preview, sem end de recap
+// inferido, com empate 1x1 apagando marcador e, em série, sem as fontes
+// IMDb (imdb_id não chegava ao player) — reusá-lo esconderia as correções
+// por até 30d. Entrada v1 vira miss e é repopulada na próxima consulta.
+// v3 (2026-12-27): + IntroHater (agregador) no consenso — entrada v2
+// esconderia a cobertura nova por até 30d.
+const STORAGE_KEY = "playinfinity_credits_markers_v3";
 const MAX_STORED_ENTRIES = 300;
 
-export type MarkerSourceId = "theintrodb" | "introdb" | "skipdb";
+import { fetchExtraSkipSources } from "./skipMarkerExtraSources.ts";
+
+export type MarkerSourceId = "theintrodb" | "introdb" | "skipdb" | "aniskip" | "publicmetadb" | "introhater";
 
 function validTmdbId(query: CreditsMarkerQuery): number | null {
   return query.tmdbId && Number.isInteger(query.tmdbId) && query.tmdbId > 0 ? query.tmdbId : null;
@@ -184,7 +202,13 @@ function segmentBounds(seg: any): { startMs: number; endMs: number | null } | nu
     }
     return null;
   };
-  const start = toMs(seg.start_ms ?? seg.startMs, seg.start_sec ?? seg.startSec, seg.start);
+  let start = toMs(seg.start_ms ?? seg.startMs, seg.start_sec ?? seg.startSec, seg.start);
+  // TheIntroDB manda start_ms: null quando o segmento começa no início
+  // do episódio (ex.: Black Clover TMDB T2E1, intro null->65030ms).
+  // Null EXPLÍCITO é 0; campo ausente continua sem start (descarta).
+  if (start === null && (seg.start_ms === null || seg.startMs === null || seg.start === null)) {
+    start = 0;
+  }
   if (start === null || start < 0) return null;
   const end = toMs(seg.end_ms ?? seg.endMs, seg.end_sec ?? seg.endSec, seg.end);
   return { startMs: start, endMs: end !== null && end > 0 ? end : null };
@@ -202,7 +226,23 @@ function normalizeSegmentType(raw: unknown): SegmentKind | null {
   if (type === "intro" || type === "opening") return "intro";
   if (type === "recap") return "recap";
   if (type === "credits" || type === "ending" || type === "outro") return "credits";
-  return null; // preview/post-credits e afins: ignorados (sem uso hoje)
+  if (type === "preview") return "preview"; // prévia do próximo episódio (fim)
+  return null; // post-credits e afins: ignorados (sem uso hoje)
+}
+
+/**
+ * Recap sem end (TheIntroDB manda end_ms null em ~60% dos recaps) com
+ * intro contígua: o recap termina onde a abertura começa. Inferir só
+ * com comprimento típico de recap (5-300s entre recap.start e
+ * intro.start) — intro longe demais = cold open no meio, não contiguidade,
+ * e end chutado pularia cena. Sem intro, recap sem end continua sem alvo.
+ */
+export function inferRecapEndFromIntro(segments: RawEpisodeSegments): RawEpisodeSegments {
+  const { recap, intro } = segments;
+  if (!recap || recap.endSec !== null || !intro) return segments;
+  const inferredLength = intro.startSec - recap.startSec;
+  if (inferredLength < SKIPPABLE_MIN_LENGTH_SEC || inferredLength > SKIPPABLE_MAX_LENGTH_SEC) return segments;
+  return { ...segments, recap: { ...recap, endSec: intro.startSec } };
 }
 
 /**
@@ -220,11 +260,11 @@ export function parseEpisodeSegments(
     const root: any = (data as any)?.data ?? data;
     if (!root || typeof root !== "object") return null;
     const responseDurationMs = Number(root.duration_ms ?? root.durationMs);
-    const candidates: Record<SegmentKind, any[]> = { intro: [], recap: [], credits: [] };
+    const candidates: Record<SegmentKind, any[]> = { intro: [], recap: [], credits: [], preview: [] };
     const collectTyped = (list: unknown) => {
       if (!Array.isArray(list)) return;
       for (const seg of list) {
-        const kind = normalizeSegmentType(seg?.type);
+        const kind = normalizeSegmentType(seg?.type ?? seg?.label);
         if (kind) candidates[kind].push(seg);
       }
     };
@@ -244,14 +284,15 @@ export function parseEpisodeSegments(
     collectNamed(namedRoot.recap, "recap");
     collectNamed(namedRoot.credits, "credits");
     collectNamed(namedRoot.outro, "credits"); // outro -> credits
+    collectNamed(namedRoot.preview, "preview");
 
     const pick = (kind: SegmentKind): RawSegment | null => {
       let best: { startMs: number; endMs: number | null; confidence?: number } | null = null;
       for (const seg of candidates[kind]) {
         const bounds = segmentBounds(seg);
         if (!bounds) continue;
-        // Créditos finais = mais tardio; intro/recap = mais cedo.
-        const better = !best || (kind === "credits"
+        // Créditos finais/prévia = mais tardio; intro/recap = mais cedo.
+        const better = !best || (kind === "credits" || kind === "preview"
           ? bounds.startMs > best.startMs
           : bounds.startMs < best.startMs);
         if (better) best = { ...bounds, confidence: segmentConfidence(seg) };
@@ -265,12 +306,13 @@ export function parseEpisodeSegments(
         : null;
     };
 
-    const segments: RawEpisodeSegments = {
+    const segments = inferRecapEndFromIntro({
       intro: pick("intro"),
       recap: pick("recap"),
       credits: pick("credits"),
-    };
-    if (!segments.intro && !segments.recap && !segments.credits) return null;
+      preview: pick("preview"),
+    });
+    if (!segments.intro && !segments.recap && !segments.credits && !segments.preview) return null;
     return {
       segments,
       responseDurationMs: Number.isFinite(responseDurationMs) && responseDurationMs > 0
@@ -331,29 +373,50 @@ export function validateCreditsMarker(
   return marker;
 }
 
-// ── Sanidade intro/recap ──────────────────────────────────────────────────
+// ── Sanidade intro/recap/preview ──────────────────────────────────────────
 // Limiares (justificativa):
-// - start <= min(300s, 25% da duração): abertura/recap reais começam nos
-//   primeiros minutos mesmo com cold open longo (séries ~45min: intro até
-//   ~4-5min); o teto de 300s corta marcador de outra versão/corte e os
-//   25% protegem episódio curto (anime 23min => start até 300s pelo teto,
-//   sitcom 10min => 150s). Start tarde = não é abertura, é cena.
+// - intro: start até o MAIOR entre o teto clássico min(300s, 25% da
+//   duração) e o proporcional min(600s, 20% da duração). Cold open longo
+//   real põe a abertura bem depois dos 300s (Stranger Things ~505s em
+//   episódio de ~55min = 15%): o teto fixo de 300s descartava fonte única
+//   boa; a fração de 20% + teto de 600s continuam barrando marcador de
+//   outra versão/corte (start no meio do episódio não é abertura) e
+//   episódio curto não afrouxa (anime 23min segue em 300s, sitcom 10min
+//   em 150s pelo ramo clássico).
+// - recap: start <= min(300s, 25% da duração) — recap é do começo, sem
+//   cold open antes dele; tarde = cena, não recap.
+// - preview (prévia do próximo episódio): start na reta final
+//   (>= 60% da duração; consenso >=2 fontes relaxa p/ 50%).
 // - duração do segmento entre 5s e 300s: OP de anime ~90s, intro de série
-//   30-90s, recap até ~2min; <5s é ruído (botão piscaria) e >300s é
-//   divergência de versão, não abertura.
+//   30-90s, recap até ~2min, prévia até ~2min; <5s é ruído (botão
+//   piscaria) e >300s é divergência de versão, não segmento pulável.
 // - end estritamente dentro da duração real (o pulo mira o end exato;
 //   end fora = seek p/ além do episódio) e end > start (end é
-//   obrigatório: sem ele não há alvo exato, só chute +40s).
+//   obrigatório: sem ele não há alvo exato, só chute +40s; recap sem end
+//   só vale com end inferido da intro contígua, ver inferRecapEndFromIntro).
 // - duration_ms da resposta divergente (>10% ou >120s da real) invalida
 //   igual aos créditos: é outro corte/encode, os tempos não servem.
 export const SKIPPABLE_MAX_START_SEC = 300;
 export const SKIPPABLE_MAX_START_FRACTION = 0.25;
+/** Intro tardia (cold open longo): teto proporcional à duração. */
+export const INTRO_LATE_MAX_START_SEC = 600;
+export const INTRO_LATE_MAX_START_FRACTION = 0.2;
 export const SKIPPABLE_MIN_LENGTH_SEC = 5;
 export const SKIPPABLE_MAX_LENGTH_SEC = 300;
 
+/** Maior start de intro aceitável nesta duração (ver limiares acima). */
+export function introMaxStartSec(durationSec: number, relaxed = false): number {
+  const classic = Math.min(SKIPPABLE_MAX_START_SEC, durationSec * SKIPPABLE_MAX_START_FRACTION);
+  const proportional = Math.min(INTRO_LATE_MAX_START_SEC, durationSec * INTRO_LATE_MAX_START_FRACTION);
+  const single = Math.max(classic, proportional);
+  // relaxed (consenso ≥2 fontes): cold open bem longo ainda pode ser
+  // abertura real se fontes independentes concordam; teto continua.
+  return relaxed ? Math.max(single, Math.min(600, durationSec * 0.4)) : single;
+}
+
 export function validateSkippableSegment(
-  kind: "intro" | "recap",
-  segment: CreditsMarker | null,
+  kind: "intro" | "recap" | "preview",
+  segment: CreditsMarker | null | undefined,
   durationSec: number,
   responseDurationMs?: number | null,
   relaxed = false,
@@ -362,12 +425,16 @@ export function validateSkippableSegment(
   const { startSec, endSec } = segment;
   if (!Number.isFinite(startSec) || startSec < 0) return null;
   if (endSec === null || !Number.isFinite(endSec) || endSec <= startSec) return null;
-  // relaxed (consenso ≥2 fontes): cold open bem longo ainda pode ser
-  // abertura real se fontes independentes concordam; teto continua.
-  const maxStartSec = relaxed
-    ? Math.min(600, durationSec * 0.4)
-    : Math.min(SKIPPABLE_MAX_START_SEC, durationSec * SKIPPABLE_MAX_START_FRACTION);
-  if (startSec > maxStartSec) return null;
+  if (kind === "preview") {
+    if (startSec < durationSec * (relaxed ? 0.5 : 0.6)) return null;
+  } else if (kind === "intro") {
+    if (startSec > introMaxStartSec(durationSec, relaxed)) return null;
+  } else {
+    const maxStartSec = relaxed
+      ? Math.min(600, durationSec * 0.4)
+      : Math.min(SKIPPABLE_MAX_START_SEC, durationSec * SKIPPABLE_MAX_START_FRACTION);
+    if (startSec > maxStartSec) return null;
+  }
   const lengthSec = endSec - startSec;
   const maxLengthSec = relaxed ? 600 : SKIPPABLE_MAX_LENGTH_SEC;
   if (lengthSec < SKIPPABLE_MIN_LENGTH_SEC || lengthSec > maxLengthSec) return null;
@@ -384,7 +451,8 @@ function emptyEpisodeSegments(): EpisodeSegments {
     intro: null,
     recap: null,
     credits: null,
-    sourcesAgreeing: { intro: 0, recap: 0, credits: 0 },
+    preview: null,
+    sourcesAgreeing: { intro: 0, recap: 0, credits: 0, preview: 0 },
   };
 }
 
@@ -400,20 +468,27 @@ export function validateEpisodeSegments(
   sourcesAgreeing?: Partial<Record<SegmentKind, number>>,
 ): EpisodeSegments {
   if (!raw) return emptyEpisodeSegments();
+  // Recap cacheado/cru sem end + intro contígua: infere antes de validar
+  // (entrada antiga de cache também ganha o botão, sem nova consulta).
+  const withInferred = inferRecapEndFromIntro({ preview: null, ...raw });
   const agreeing = (kind: SegmentKind) => sourcesAgreeing?.[kind] ?? 1;
-  const intro = validateSkippableSegment("intro", raw.intro, durationSec, responseDurationMs, agreeing("intro") >= 2);
-  const recap = validateSkippableSegment("recap", raw.recap, durationSec, responseDurationMs, agreeing("recap") >= 2);
-  const credits = validateCreditsMarker(raw.credits, durationSec, responseDurationMs, agreeing("credits") >= 2);
+  const intro = validateSkippableSegment("intro", withInferred.intro, durationSec, responseDurationMs, agreeing("intro") >= 2);
+  const recap = validateSkippableSegment("recap", withInferred.recap, durationSec, responseDurationMs, agreeing("recap") >= 2);
+  const credits = validateCreditsMarker(withInferred.credits, durationSec, responseDurationMs, agreeing("credits") >= 2);
+  const preview = validateSkippableSegment("preview", withInferred.preview, durationSec, responseDurationMs, agreeing("preview") >= 2);
   if (intro) intro.sourcesAgreeing = agreeing("intro");
   if (recap) recap.sourcesAgreeing = agreeing("recap");
+  if (preview) preview.sourcesAgreeing = agreeing("preview");
   return {
     intro,
     recap,
     credits: credits ? { startSec: credits.startSec, endSec: credits.endSec } : null,
+    preview,
     sourcesAgreeing: {
       intro: intro ? agreeing("intro") : 0,
       recap: recap ? agreeing("recap") : 0,
       credits: credits ? agreeing("credits") : 0,
+      preview: preview ? agreeing("preview") : 0,
     },
   };
 }
@@ -457,10 +532,80 @@ function physicallyPlausible(kind: SegmentKind, seg: RawSegment, durationSec: nu
   if (kind === "credits") {
     return seg.endSec === null || (Number.isFinite(seg.endSec) && seg.endSec > seg.startSec && seg.endSec <= durationSec + 30);
   }
+  // Recap sem end entra no consenso: o end pode ser inferido da intro
+  // contígua (consensusEpisodeSegments); sem inferência, a sanidade
+  // final o descarta como antes.
+  if (kind === "recap" && seg.endSec === null) return true;
   if (seg.endSec === null || !Number.isFinite(seg.endSec) || seg.endSec <= seg.startSec) return false;
   if (seg.endSec > durationSec) return false;
   const length = seg.endSec - seg.startSec;
   return length >= 3 && length <= 900;
+}
+
+/** Prioridade de fonte no desempate (maior = mais confiável). */
+const MARKER_SOURCE_PRIORITY: Record<string, number> = {
+  theintrodb: 0.6, // maior base, indexada por TMDB e IMDb
+  aniskip: 0.5, // OP/ED/recap de anime por MAL id (dataset Fribb)
+  skipdb: 0.4, // traz confidence própria (critério anterior ao desempate)
+  publicmetadb: 0.3, // mediana dos registros do episódio (servidor)
+  introdb: 0.2,
+  introhater: 0.25, // agregador (Anime-Skip/IntroDB/próprio): cobertura, não independência
+};
+
+/**
+ * Plausibilidade de um cluster p/ desempate: duração típica do segmento
+ * + start na zona esperada do tipo + prioridade da melhor fonte do
+ * cluster. Empate 1x1 sem confidence NÃO apaga mais o marcador: entre
+ * duas versões divergentes, a mais plausível (ex.: intro de 90s aos 60s
+ * vs "intro" de 90s aos 200s; prévia na reta final vs no meio) é a
+ * aposta certa na maioria dos casos, e o botão errado se corrige com
+ * seek manual — já marcador apagado nunca aparece.
+ */
+function clusterPlausibility(
+  kind: SegmentKind,
+  segment: RawSegment,
+  cluster: ConsensusCandidate[],
+  durationSec: number,
+): number {
+  const length = segment.endSec !== null ? segment.endSec - segment.startSec : null;
+  let lengthScore: number;
+  if (length === null) {
+    lengthScore = kind === "credits" ? 1 : 0.5; // end desconhecido: neutro-baixo
+  } else if (kind === "credits") {
+    lengthScore = length >= 20 && length <= 360 ? 2 : length >= 5 && length <= 600 ? 1 : 0;
+  } else {
+    lengthScore = length >= 15 && length <= 150 ? 2 : length >= 5 && length <= 300 ? 1 : 0;
+  }
+  let startScore: number;
+  if (kind === "intro") {
+    startScore = segment.startSec <= 180 ? 2 : segment.startSec <= introMaxStartSec(durationSec) ? 1 : 0;
+  } else if (kind === "recap") {
+    startScore = segment.startSec <= 60 ? 2 : segment.startSec <= 300 && segment.startSec <= durationSec * 0.4 ? 1 : 0;
+  } else if (kind === "preview") {
+    startScore = segment.startSec >= durationSec * 0.75 ? 2 : segment.startSec >= durationSec * 0.5 ? 1 : 0;
+  } else {
+    const remaining = durationSec - segment.startSec;
+    startScore = remaining >= 15 && remaining <= 360 ? 2
+      : remaining <= 600 && segment.startSec >= durationSec * 0.5 ? 1 : 0;
+  }
+  const sourceScore = Math.max(...cluster.map((c) => MARKER_SOURCE_PRIORITY[c.source] ?? 0.1));
+  return lengthScore + startScore + sourceScore;
+}
+
+function buildClusterSegment(cluster: ConsensusCandidate[]): RawSegment {
+  const startSec = median(cluster.map((c) => c.startSec));
+  // End: mediana só dos ends concordantes (±tolerância da mediana);
+  // end outlier não arrasta o alvo do pulo.
+  const ends = cluster.map((c) => c.endSec).filter((v): v is number => v !== null);
+  let endSec: number | null = null;
+  if (ends.length) {
+    const endMedian = median(ends);
+    const concordantEnds = ends.filter((v) => Math.abs(v - endMedian) <= CONSENSUS_TOLERANCE_SEC);
+    // Sem end concordante: nenhum end (nunca mediana de divergentes,
+    // que inventa ponto que nenhuma fonte afirmou).
+    endSec = concordantEnds.length ? median(concordantEnds) : null;
+  }
+  return { startSec, endSec };
 }
 
 function consensusForKind(
@@ -487,48 +632,49 @@ function consensusForKind(
     return values.length ? values.reduce((a, b) => a + b, 0) / values.length : null;
   };
 
-  const maxSize = Math.max(...clusters.map((c) => c.length));
-  const tied = clusters.filter((c) => c.length === maxSize);
-  let winner: ConsensusCandidate[] | null = null;
-  if (tied.length === 1) {
-    winner = tied[0];
-  } else {
-    // Empate divergente: maior confiança média decide; sem confiança
-    // comparável, sem marcador (não chutar entre versões divergentes).
-    const scored = tied
-      .map((cluster) => ({ cluster, confidence: avgConfidence(cluster) }))
-      .sort((a, b) => (b.confidence ?? -1) - (a.confidence ?? -1));
-    const [first, second] = scored;
-    if (
-      first.confidence !== null &&
-      (second.confidence === null || first.confidence - second.confidence > 0.01)
-    ) {
-      winner = first.cluster;
-    }
-  }
-  if (!winner) return { segment: null, sourcesAgreeing: 0 };
+  // Ranking: nº de fontes concordantes manda; confidence comparável e
+  // alta decide antes da plausibilidade; empate sem confidence decide
+  // plausibilidade + prioridade de fonte (nunca "nenhum marcador").
+  // Voto de agregador (IntroHater) pode ser eco de IntroDB/AniSkip já
+  // no cluster: tamanho EFETIVO conta só fontes independentes (mínimo
+  // 1 — agregador sozinho ainda é uma fonte de cobertura única).
+  const effectiveSize = (cluster: ConsensusCandidate[]): number =>
+    Math.max(1, cluster.filter((c) => c.source !== "introhater").length);
 
-  const startSec = median(winner.map((c) => c.startSec));
-  // End: mediana só dos ends concordantes (±tolerância da mediana);
-  // end outlier não arrasta o alvo do pulo.
-  const ends = winner.map((c) => c.endSec).filter((v): v is number => v !== null);
-  let endSec: number | null = null;
-  if (ends.length) {
-    const endMedian = median(ends);
-    const concordantEnds = ends.filter((v) => Math.abs(v - endMedian) <= CONSENSUS_TOLERANCE_SEC);
-    // Sem end concordante: nenhum end (nunca mediana de divergentes,
-    // que inventa ponto que nenhuma fonte afirmou).
-    endSec = concordantEnds.length ? median(concordantEnds) : null;
-  }
-  const segment: RawSegment = { startSec, endSec };
+  const ranked = clusters
+    .map((cluster) => {
+      const segment = buildClusterSegment(cluster);
+      return {
+        cluster,
+        segment,
+        effective: effectiveSize(cluster),
+        confidence: avgConfidence(cluster),
+        plausibility: clusterPlausibility(kind, segment, cluster, durationSec),
+      };
+    })
+    .sort((a, b) => {
+      if (b.effective !== a.effective) return b.effective - a.effective;
+      const confA = a.confidence ?? -1;
+      const confB = b.confidence ?? -1;
+      if (Math.max(confA, confB) >= 0.5 && Math.abs(confA - confB) > 0.01) return confB - confA;
+      if (b.plausibility !== a.plausibility) return b.plausibility - a.plausibility;
+      // Determinístico: intro/recap mais cedo; credits/preview mais tarde.
+      return kind === "credits" || kind === "preview"
+        ? b.segment.startSec - a.segment.startSec
+        : a.segment.startSec - b.segment.startSec;
+    });
 
-  // Fonte única: sanidade dura. Cluster ≥2: sanidade relaxada-limitada.
-  const relaxed = winner.length >= 2;
-  const valid = kind === "credits"
-    ? validateCreditsMarker(segment, durationSec, null, relaxed)
-    : validateSkippableSegment(kind, segment, durationSec, null, relaxed);
-  if (!valid) return { segment: null, sourcesAgreeing: 0 };
-  return { segment, sourcesAgreeing: winner.length };
+  // Primeiro cluster que passa na sanidade vence: cluster maior/tie
+  // vencedor insano (outra versão) não apaga o marcador bom do
+  // cluster seguinte. Fonte única: sanidade dura; ≥2: relaxada-limitada.
+  for (const { segment, effective } of ranked) {
+    const relaxed = effective >= 2;
+    const valid = kind === "credits"
+      ? validateCreditsMarker(segment, durationSec, null, relaxed)
+      : validateSkippableSegment(kind, segment, durationSec, null, relaxed);
+    if (valid) return { segment, sourcesAgreeing: effective };
+  }
+  return { segment: null, sourcesAgreeing: 0 };
 }
 
 /**
@@ -539,8 +685,8 @@ export function consensusEpisodeSegments(
   results: MarkerSourceResult[],
   durationSec: number,
 ): ConsensusResult {
-  const segments: RawEpisodeSegments = { intro: null, recap: null, credits: null };
-  const sourcesAgreeing: Record<SegmentKind, number> = { intro: 0, recap: 0, credits: 0 };
+  const segments: RawEpisodeSegments = { intro: null, recap: null, credits: null, preview: null };
+  const sourcesAgreeing: Record<SegmentKind, number> = { intro: 0, recap: 0, credits: 0, preview: 0 };
   if (!Number.isFinite(durationSec) || durationSec <= 0) return { segments, sourcesAgreeing };
 
   const usable = results.filter((result) => {
@@ -549,15 +695,24 @@ export function consensusEpisodeSegments(
     return diffSec <= Math.max(120, durationSec * 0.1);
   });
 
-  for (const kind of ["intro", "recap", "credits"] as SegmentKind[]) {
+  // Intro antes do recap: recap sem end infere o end da intro contígua
+  // do consenso (mesma regra do parse, agora entre fontes diferentes).
+  for (const kind of ["intro", "recap", "credits", "preview"] as SegmentKind[]) {
     const candidates: ConsensusCandidate[] = [];
     for (const result of usable) {
       const seg = result.segments[kind];
       if (seg && physicallyPlausible(kind, seg, durationSec)) {
+        let endSec = seg.endSec;
+        if (kind === "recap" && endSec === null && segments.intro) {
+          const inferredLength = segments.intro.startSec - seg.startSec;
+          if (inferredLength >= SKIPPABLE_MIN_LENGTH_SEC && inferredLength <= SKIPPABLE_MAX_LENGTH_SEC) {
+            endSec = segments.intro.startSec;
+          }
+        }
         candidates.push({
           source: result.source,
           startSec: seg.startSec,
-          endSec: seg.endSec,
+          endSec,
           confidence: seg.confidence,
         });
       }
@@ -591,6 +746,11 @@ interface CacheEntry {
   marker: CreditsMarker | null;
   /** Nem todas as fontes responderam: TTL curto (ver constante). */
   partial?: boolean;
+  /** Consenso calculado COM as fontes IMDb (imdb_id presente na
+   * consulta). Entrada sem isto não serve p/ query com imdb_id: ela foi
+   * calculada só com o TheIntroDB e reusá-la esconderia IntroDB/SkipDB
+   * por até 30d (o imdb pode chegar depois, via detalhes da série). */
+  withImdb?: boolean;
   savedAt: number;
 }
 
@@ -644,7 +804,7 @@ export function isMarkerCacheDurationCompatible(
 
 function entryHasSegment(entry: CacheEntry): boolean {
   const s = entry.segments;
-  return Boolean(s && (s.intro || s.recap || s.credits));
+  return Boolean(s && (s.intro || s.recap || s.credits || s.preview));
 }
 
 function entryFresh(entry: CacheEntry, now: number): boolean {
@@ -705,6 +865,9 @@ export function readEpisodeSegmentsCache(
   // Outro corte/duração: miss sem apagar a entrada (ela segue válida
   // p/ a versão de origem; a nova consulta sobrescreve se confirmar).
   if (!isMarkerCacheDurationCompatible(entry.sourceDurationSec, query.durationSec)) return undefined;
+  // Query com imdb_id + entrada calculada sem fontes IMDb = miss (ver
+  // withImdb); o contrário (entrada com IMDb, query sem) reusa normal.
+  if (validImdbId(query) && entry.withImdb !== true) return undefined;
   if (!mem) setMemoryCache(key, entry);
   return validateEpisodeSegments(
     entry.segments,
@@ -732,6 +895,7 @@ export function writeEpisodeSegmentsCache(
     sourceDurationSec: Number.isFinite(query.durationSec) && query.durationSec > 0 ? query.durationSec : null,
     marker: segments?.credits ?? null,
     ...(partial ? { partial: true } : {}),
+    withImdb: Boolean(validImdbId(query)),
     savedAt: now,
   };
   setMemoryCache(key, entry);
@@ -757,7 +921,7 @@ export function writeCreditsMarkerCache(
 ) {
   writeEpisodeSegmentsCache(
     query,
-    marker ? { intro: null, recap: null, credits: marker } : null,
+    marker ? { intro: null, recap: null, credits: marker, preview: null } : null,
     null,
     now,
     storage,
@@ -807,7 +971,7 @@ export async function fetchEpisodeSegments(
       if (data === undefined) return null;
       const parsed = parseEpisodeSegments(data);
       if (!parsed) {
-        return { source, segments: { intro: null, recap: null, credits: null }, responseDurationMs: null };
+        return { source, segments: { intro: null, recap: null, credits: null, preview: null }, responseDurationMs: null };
       }
       return { source, segments: parsed.segments, responseDurationMs: parsed.responseDurationMs };
     } catch {
@@ -817,10 +981,24 @@ export async function fetchEpisodeSegments(
     }
   };
 
-  const results = (await Promise.all(sources.map(fetchSource)))
-    .filter((r): r is MarkerSourceResult => r !== null);
+  // Fontes extras via servidor (AniSkip/PublicMetaDB), em paralelo com
+  // as diretas; failed = transitório (conta p/ cache parcial), 200
+  // vazio = ausência definitiva daquela fonte.
+  const extraPromise = fetchExtraSkipSources(
+    { tmdbId: query.tmdbId, imdbId: validImdbId(query), season: query.season, episode: query.episode, durationSec: query.durationSec },
+    { fetcher, timeoutMs: Math.max(timeoutMs, 3_000) },
+  ).catch(() => []);
+  const [directResults, extraResults] = await Promise.all([
+    Promise.all(sources.map(fetchSource)),
+    extraPromise,
+  ]);
+  const results: MarkerSourceResult[] = [
+    ...directResults.filter((r): r is MarkerSourceResult => r !== null),
+    ...extraResults.filter((r) => !r.failed).map((r) => ({ source: r.source, segments: r.segments })),
+  ];
+  const totalSources = sources.length + extraResults.length;
   const consensus = consensusEpisodeSegments(results, query.durationSec);
-  const hasAny = Boolean(consensus.segments.intro || consensus.segments.recap || consensus.segments.credits);
+  const hasAny = Boolean(consensus.segments.intro || consensus.segments.recap || consensus.segments.credits || consensus.segments.preview);
   // Falha transitória (nenhuma fonte respondeu: rede/timeout/5xx) NÃO é
   // "sem marcador": gravar negativo aqui escondia intro/créditos por
   // 7 dias por um blip. Só cacheia negativo com ao menos uma fonte
@@ -838,7 +1016,7 @@ export async function fetchEpisodeSegments(
     // Parcial: alguma fonte não respondeu — consenso incompleto não
     // pode virar cache definitivo (positivo sem o segmento da fonte
     // caída, ou negativo que ela desmentiria).
-    results.length < sources.length,
+    results.length < totalSources,
   );
   return validateEpisodeSegments(consensus.segments, query.durationSec, null, consensus.sourcesAgreeing);
 }

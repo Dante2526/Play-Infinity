@@ -77,13 +77,16 @@ export function emitIntroSkipTelemetry(
 }
 
 export function skipSegmentLabel(kind: SkipSegmentKind): string {
-  return kind === "recap" ? "Pular recap" : "Pular abertura";
+  if (kind === "recap") return "Pular recap";
+  if (kind === "preview") return "Pular prévia";
+  return "Pular abertura";
 }
 
 /**
  * IntroMarker do provedor (postMessage) como segmento, com a mesma
  * sanidade do TheIntroDB quando a duração é conhecida; sem duração, só
- * os limites absolutos (start <= 300s, 5-300s de segmento).
+ * os limites absolutos (start <= 600s — teto da intro tardia de cold
+ * open longo —, 5-300s de segmento).
  */
 export function providerIntroSegment(
   marker: { start: number; end: number } | null | undefined,
@@ -95,7 +98,7 @@ export function providerIntroSegment(
     return validateSkippableSegment("intro", raw, durationSec);
   }
   if (!Number.isFinite(raw.startSec) || !Number.isFinite(raw.endSec)) return null;
-  if (raw.startSec < 0 || raw.startSec > 300) return null;
+  if (raw.startSec < 0 || raw.startSec > 600) return null;
   const length = raw.endSec - raw.startSec;
   if (length < 5 || length > 300) return null;
   return { kind: "intro", startSec: raw.startSec, endSec: raw.endSec };
@@ -131,16 +134,16 @@ export interface IntroSkipTracker {
 export function createIntroSkipTracker(key = ""): IntroSkipTracker {
   return {
     key,
-    settled: { intro: false, recap: false },
-    offered: { intro: false, recap: false },
+    settled: { intro: false, recap: false, preview: false },
+    offered: { intro: false, recap: false, preview: false },
     maxTimeSec: -1,
   };
 }
 
 function resetTracker(tracker: IntroSkipTracker, key: string) {
   tracker.key = key;
-  tracker.settled = { intro: false, recap: false };
-  tracker.offered = { intro: false, recap: false };
+  tracker.settled = { intro: false, recap: false, preview: false };
+  tracker.offered = { intro: false, recap: false, preview: false };
   tracker.maxTimeSec = -1;
 }
 
@@ -230,9 +233,11 @@ export function observeIntroSkip(
         t < segment.endSec - SKIP_SEGMENT_END_GRACE_SEC
       ) {
         active.push(segment);
-        // Com auto-skip ligado o botão nem aparece (pula direto), então
-        // não conta como oferta p/ telemetria de dismissed.
-        if (!input.autoSkipEnabled) tracker.offered[segment.kind] = true;
+        // Com auto-skip ligado o botão de intro/recap nem aparece (pula
+        // direto), então não conta como oferta p/ telemetria de
+        // dismissed. Preview nunca auto-pula (a pref é "pular
+        // abertura"): o botão aparece mesmo com auto-skip ligado.
+        if (!input.autoSkipEnabled || segment.kind === "preview") tracker.offered[segment.kind] = true;
       }
     }
   }
@@ -243,7 +248,10 @@ export function observeIntroSkip(
   const insideSegment = earliestEnding(inside);
 
   let autoSkipTarget: IntroSkipObservation["autoSkipTarget"] = null;
-  if (input.autoSkipEnabled && !input.paused && activeSegment) {
+  // Preview é só botão: auto-skip é a pref de pular abertura/recap, e
+  // pular a prévia sozinho jogaria pro fim do episódio sem o usuário
+  // pedir (quem quer, toca em "Pular prévia").
+  if (input.autoSkipEnabled && !input.paused && activeSegment && activeSegment.kind !== "preview") {
     // Encadeia segmentos contíguos (recap colado na intro = um seek só).
     let targetEndSec = activeSegment.endSec;
     const kinds: SkipSegmentKind[] = [activeSegment.kind];
@@ -251,7 +259,7 @@ export function observeIntroSkip(
     while (chained) {
       chained = false;
       for (const segment of input.segments) {
-        if (kinds.includes(segment.kind)) continue;
+        if (kinds.includes(segment.kind) || segment.kind === "preview") continue;
         // Segmento curto contíguo não é arrastado pelo auto-skip: ele
         // toca (acaba em segundos) em vez de virar seek automático.
         if (!isSkipSegmentOfferable(segment)) continue;

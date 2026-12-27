@@ -204,6 +204,10 @@ const EpisodeListItem = React.memo(function EpisodeListItem({
         onMouseEnter={isUpcoming ? undefined : () => onPrewarm(ep.ep)}
         onClick={isUpcoming ? undefined : () => onPlayEpisode(ep.ep)}
       >
+        {/* Coluna esquerda (mobile): prévia em cima, T:E e data curta
+            logo abaixo, tudo alinhado à esquerda pela imagenzinha.
+            No desktop T:E/data seguem na linha do título. */}
+        <div className="flex flex-col items-start gap-1 shrink-0">
         {ep.stillPath ? (
           <div className="relative w-16 h-11 sm:w-20 sm:h-13 rounded-lg overflow-hidden shrink-0 bg-neutral-900 border border-neutral-800">
             <img
@@ -233,8 +237,17 @@ const EpisodeListItem = React.memo(function EpisodeListItem({
             {ep.ep}
           </div>
         )}
+        <span className="sm:hidden text-[11px] font-bold text-orange-400/90 tracking-wide leading-tight">
+          T{selectedSeason}:E{ep.ep}
+        </span>
+        {airDateFormatted && !isUpcoming && (
+          <span className="sm:hidden text-[11px] text-neutral-400 font-medium whitespace-nowrap leading-tight">
+            {airDateFormatted}
+          </span>
+        )}
+        </div>
         <div className="flex-1 min-w-0 pr-1">
-          <div className="flex items-center gap-2 flex-wrap mb-0.5">
+          <div className="hidden sm:flex items-center gap-2 flex-wrap mb-0.5">
             <span className="text-[11px] font-bold text-orange-400/90 tracking-wide">
               T{selectedSeason}:E{ep.ep}
             </span>
@@ -247,6 +260,11 @@ const EpisodeListItem = React.memo(function EpisodeListItem({
               {ep.name}
             </h4>
           </div>
+          {ep.name && (
+            <h4 className={`sm:hidden text-sm font-bold truncate max-w-full mb-0.5 ${watched ? "text-neutral-300 opacity-80" : isUpcoming ? "text-neutral-300" : "text-white group-hover:text-orange-400"}`}>
+              {ep.name}
+            </h4>
+          )}
           <p className="text-xs text-neutral-400 line-clamp-2 leading-relaxed">{ep.desc}</p>
           {progressPercent !== undefined && progressPercent > 0 && !watched && (
             <div className="mt-1.5 flex items-center gap-2">

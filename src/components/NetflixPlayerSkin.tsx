@@ -118,7 +118,7 @@ export interface NetflixPlayerSkinProps {
   episode?: number;
   totalEpisodes?: number;
   availableSeasons?: number[];
-  onSeasonChange?: (newSeason: number, targetEpisode?: number) => void;
+  onSeasonChange?: (newSeason: number, targetEpisode?: number, opts?: { autoplayIntent?: boolean }) => void;
   episodesList?: Array<{
     episode_number: number;
     name?: string;
@@ -129,7 +129,7 @@ export interface NetflixPlayerSkinProps {
   catalogVerifiedEpisodes?: number[];
   onClose: () => void;
   onCastRequest?: () => void;
-  onEpisodeChange?: (newEpisode: number) => void;
+  onEpisodeChange?: (newEpisode: number, opts?: { autoplayIntent?: boolean }) => void;
   onSkipIntro: () => void;
   skipDurationSeconds: number;
   isIntroActive: boolean;
@@ -3311,10 +3311,13 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     if (isMovieContinuation && nextMovieInfo && onPlayNextMovie) {
       onPlayNextMovie(nextMovieInfo);
     } else if (isSeries) {
+      // Comando explícito de próximo = intenção de assistir: o modal
+      // não carrega a pausa do episódio anterior e arma a garantia
+      // de autoplay do episódio novo.
       if (nextEpisode?.isNextSeason && onSeasonChange) {
-        onSeasonChange(nextEpisode.seasonNumber, nextEpisode.episode_number);
+        onSeasonChange(nextEpisode.seasonNumber, nextEpisode.episode_number, { autoplayIntent: true });
       } else if (nextEpisode && onEpisodeChange) {
-        onEpisodeChange(nextEpisode.episode_number);
+        onEpisodeChange(nextEpisode.episode_number, { autoplayIntent: true });
       }
       // Sem alvo confirmado (lista não carregada/finale): voz, tecla N
       // e MediaSession não inventam episódio+1 — mesmo alvo do card e
@@ -3925,7 +3928,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
           Posição dentro da área real do vídeo (skipButtonLayout soma
           a barra preta pillarbox/letterbox + safe-area), nunca sobre
           a parte preta. Não rouba foco; foco TV visível. */}
-      {isSeries && canControlTransport && activeSkipSegment && !autoSkipIntroEnabled && !isLocked && !isMiniPlayer && (
+      {isSeries && canControlTransport && activeSkipSegment && (!autoSkipIntroEnabled || activeSkipSegment.kind === "preview") && !isLocked && !isMiniPlayer && (
         <button
           type="button"
           onClick={(e) => {

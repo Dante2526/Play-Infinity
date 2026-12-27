@@ -134,3 +134,27 @@ test('fiação: agenda remapeia antes de verificar e rota descobre a próxima te
   assert.match(lookup, /maxCatalogSeason >= maxCandidateSeason/);
   assert.match(lookup, /seasonsToProbe\.push\(nextSourceSeason\)/);
 });
+
+test('marcador pular abertura: fonte T5E2 consulta TMDB T2E2 (intro existe lá)', async () => {
+  const map = await compile('src/utils/tmdbSourceSeasonMapping');
+  // Provado no TheIntroDB em 2026-12-27: tmdb 73223 S2E2 tem intro
+  // 174285-261925ms; S5E2 não retorna marcador (temporada inexistente
+  // na numeração TMDB) — era o botão que nunca aparecia na T5.
+  assert.deepEqual(map.mapSourceEpisodeToTmdb(73223, 5, 2), { season: 2, episode: 2 });
+  assert.deepEqual(map.mapSourceEpisodeToTmdb(73223, 5, 1), { season: 2, episode: 1 });
+  // Partes do original: fonte T2E1 = TMDB T1E52, T4E16 = T1E170.
+  assert.deepEqual(map.mapSourceEpisodeToTmdb(73223, 2, 1), { season: 1, episode: 52 });
+  assert.deepEqual(map.mapSourceEpisodeToTmdb(73223, 4, 16), { season: 1, episode: 170 });
+  assert.deepEqual(map.mapSourceEpisodeToTmdb(73223, 1, 51), { season: 1, episode: 51 });
+  // Lupin e série comum.
+  assert.deepEqual(map.mapSourceEpisodeToTmdb(96677, 4, 8), { season: 3, episode: 8 });
+  assert.deepEqual(map.mapSourceEpisodeToTmdb(1399, 2, 13), { season: 2, episode: 13 });
+  assert.deepEqual(map.mapSourceEpisodeToTmdb(null, 5, 2), { season: 5, episode: 2 });
+
+  // Fiação: o modal mapeia antes de cache/fetch de marcadores.
+  const root = path.resolve(__dirname, '..');
+  const modal = fs.readFileSync(path.join(root, 'src/components/VideoPlayerModal.tsx'), 'utf8');
+  assert.match(modal, /mapSourceEpisodeToTmdb\(effectiveMovieId \|\| tmdbId \|\| null, season, episode\)/);
+  assert.match(modal, /season: markerEpisode\.season/);
+  assert.match(modal, /fetchEpisodeSegments\(markerQuery\)/);
+});
