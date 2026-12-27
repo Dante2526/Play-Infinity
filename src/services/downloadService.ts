@@ -1970,11 +1970,26 @@ export function downloadAudioKind(audio: string | undefined | null): "dub" | "le
 
 export interface DownloadCandidate { url: string; audio: "dub" | "leg" | "unknown" }
 
+/** Identidade do título que viaja na URL candidata/ticket: cópia morta
+ * no catálogo (fileId removido na origem) faz o servidor selecionar
+ * outra cópia verificada do MESMO título/episódio pelo pool — sem
+ * identidade ele só conhece o fileId morto e devolve 502 (Dexter New
+ * Blood S1E1, 2026-12-27: StreamTape do lookup 404, pool tinha outra
+ * cópia viva). Não é credencial: ticket continua amarrado ao alvo. */
+export interface DownloadIdentity {
+  tmdbId: number;
+  type: "movie" | "tv";
+  season?: number;
+  episode?: number;
+  name?: string;
+}
+
 export function buildDownloadCandidates(
   data: EncontreiResult | null | undefined,
   fileName: string,
   apiBase: string,
   speedByProvider?: DownloadProviderSpeeds,
+  identity?: DownloadIdentity,
 ): DownloadCandidate[] {
   if (!data) return [];
   const raw: Array<{ provider: "mixdrop" | "streamtape" | "saimo"; fileId: string; audio: string; order: number }> = [];
@@ -2020,8 +2035,13 @@ export function buildDownloadCandidates(
       a.order - b.order)
     .map((c) => {
       const target = c.provider === "streamtape" ? `streamtape:${c.fileId}` : c.fileId;
+      const identityParams = identity && c.provider !== "saimo"
+        ? `&tmdbId=${identity.tmdbId}&type=${identity.type}` +
+          (identity.type === "tv" ? `&s=${identity.season || 1}&e=${identity.episode || 1}` : "") +
+          (identity.name ? `&name=${encodeURIComponent(identity.name.slice(0, 160))}` : "")
+        : "";
       return {
-        url: `${apiBase}/api/download?url=${encodeURIComponent(target)}&filename=${encodeURIComponent(fileName)}`,
+        url: `${apiBase}/api/download?url=${encodeURIComponent(target)}&filename=${encodeURIComponent(fileName)}${identityParams}`,
         audio: downloadAudioKind(c.audio),
       };
     });
@@ -2039,9 +2059,10 @@ export function buildDownloadCandidateUrls(
 function availabilityFromLookup(
   data: EncontreiResult | null,
   fileName: string,
+  identity?: DownloadIdentity,
 ): DownloadAvailability {
   const apiBase = getApiBaseUrl() || ORACLE_PROXY_BASE;
-  const candidates = buildDownloadCandidates(data, fileName, apiBase);
+  const candidates = buildDownloadCandidates(data, fileName, apiBase, undefined, identity);
   const downloadUrls = candidates.map((c) => c.url);
   if (!downloadUrls.length) return { available: false };
   return {
@@ -2065,7 +2086,8 @@ export async function checkMovieDownloadAvailability(
 ): Promise<DownloadAvailability> {
   try {
     const data = await findMovieByTmdbId(tmdbId, opts?.refresh === true, title);
-    return availabilityFromLookup(data, sanitizeDownloadFileName(title, undefined, undefined, opts));
+    return availabilityFromLookup(data, sanitizeDownloadFileName(title, undefined, undefined, opts),
+      { tmdbId, type: "movie", name: title });
   } catch (err) {
     console.warn("[DownloadService] Erro ao verificar disponibilidade de filme:", err);
   }
@@ -2084,7 +2106,8 @@ export async function checkEpisodeDownloadAvailability(
 ): Promise<DownloadAvailability> {
   try {
     const data = await findEpisode(tmdbId, season, episode, opts?.refresh === true, seriesTitle);
-    return availabilityFromLookup(data, sanitizeDownloadFileName(seriesTitle, season, episode, opts));
+    return availabilityFromLookup(data, sanitizeDownloadFileName(seriesTitle, season, episode, opts),
+      { tmdbId, type: "tv", season, episode, name: seriesTitle });
   } catch (err) {
     console.warn("[DownloadService] Erro ao verificar disponibilidade de episódio:", err);
   }
@@ -2359,6 +2382,7 @@ export function downloadTicketRequestFor(url: string): {
   origin: string;
   rawUrl: string;
   filename: string;
+  identity?: DownloadIdentity;
 } | null {
   try {
     const base = typeof window !== "undefined" && window.location?.origin
@@ -2368,11 +2392,25 @@ export function downloadTicketRequestFor(url: string): {
     if (!parsed.pathname.endsWith("/api/download")) return null;
     const rawUrl = parsed.searchParams.get("url") || "";
     if (!rawUrl) return null;
+    const tmdbId = Number(parsed.searchParams.get("tmdbId"));
+    const type = parsed.searchParams.get("type");
+    const identity: DownloadIdentity | undefined =
+      Number.isInteger(tmdbId) && tmdbId > 0 && (type === "movie" || type === "tv")
+        ? {
+            tmdbId,
+            type,
+            ...(type === "tv"
+              ? { season: Number(parsed.searchParams.get("s")) || 1, episode: Number(parsed.searchParams.get("e")) || 1 }
+              : {}),
+            name: (parsed.searchParams.get("name") || "").slice(0, 160) || undefined,
+          }
+        : undefined;
     return {
       endpoint: `${parsed.origin}${parsed.pathname.replace(/\/download$/, "/download-ticket")}`,
       origin: parsed.origin,
       rawUrl,
       filename: parsed.searchParams.get("filename") || "video.mp4",
+      ...(identity ? { identity } : {}),
     };
   } catch {
     return null;
@@ -2403,7 +2441,7 @@ export async function authorizeDownloadUrl(
           "Authorization": `Bearer ${idToken}`,
           "Content-Type": "application/json",
         },
-        body: JSON.stringify({ url: request.rawUrl, filename: request.filename }),
+        body: JSON.stringify({ url: request.rawUrl, filename: request.filename, identity: request.identity }),
         signal: controller.signal,
       });
     } finally {

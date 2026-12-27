@@ -548,14 +548,16 @@ export function isSeasonEpisodeReleased(
 }
 
 /**
- * Formata uma data "YYYY-MM-DD" para exibição curta brasileira (ex: "10/11").
+ * Formata uma data "YYYY-MM-DD" para exibição brasileira completa
+ * (ex: "10/11/2026"). Com ano: na grade de série antiga/anime por
+ * partes, "10/11" sozinho não diz de quando o episódio é.
  */
 export function formatEpisodeAirDate(airDate?: string | null): string | null {
   if (!airDate || typeof airDate !== 'string') return null;
   const match = airDate.trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
   if (!match) return null;
-  const [, , month, day] = match;
-  return `${day}/${month}`;
+  const [, year, month, day] = match;
+  return `${day}/${month}/${year}`;
 }
 
 export function formatTime(sec: number): string {

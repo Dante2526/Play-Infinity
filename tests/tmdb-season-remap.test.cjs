@@ -59,7 +59,26 @@ function makeEnv(catalogEpisodes) {
     }
     if (url.includes('/tv/73223/season/2')) {
       return { ok: true, status: 200, json: async () => ({
-        season_number: 2, episodes: [{ episode_number: 1, name: 'Different run' }],
+        season_number: 2, episodes: [{ episode_number: 1, name: 'Começa a Guerra', overview: '', still_path: '/bc5e1.jpg', air_date: '2026-10-03', runtime: 24 }],
+      }) };
+    }
+    if (url.includes('/tv/73223/season/1')) {
+      return { ok: true, status: 200, json: async () => ({
+        season_number: 1,
+        episodes: Array.from({ length: 170 }, (_, i) => ({
+          id: 1000 + i + 1, name: `Episódio geral ${i + 1}`, episode_number: i + 1,
+          season_number: 1, overview: '', still_path: `/bc${i + 1}.jpg`,
+          air_date: i + 1 === 155 ? '2021-01-05' : '2020-01-01', runtime: 23,
+        })),
+      }) };
+    }
+    if (url.includes('/tv/96677/season/1')) {
+      return { ok: true, status: 200, json: async () => ({
+        id: 1, name: 'Parte 1', season_number: 1, episode_count: 10,
+        episodes: Array.from({ length: 10 }, (_, i) => ({
+          id: 200 + i + 1, name: `Chapter ${i + 1}`, episode_number: i + 1,
+          season_number: 1, overview: '', still_path: '', air_date: '2021-01-08',
+        })),
       }) };
     }
     if (url.includes('/tv/96677/season/4')) {
@@ -125,6 +144,24 @@ test('Black Clover uses source episode numbers instead of the differently divide
   assert.equal(season.season_number, 2);
   assert.equal(season.catalogEpisodes, true);
   assert.ok(!calls.some(url => url.includes('/tv/73223/season/2')));
+  // Metadado enriquecido do TMDB T1 (fonte T2E1 = geral 52): nome e
+  // data de lançamento reais na grade, sem trocar a numeração.
+  assert.equal(season.episodes[0].name, 'Episódio geral 52');
+  assert.equal(season.episodes[0].air_date, '2020-01-01');
+  // Pré-imagem (quadrado da grade): still do episódio geral 52.
+  assert.equal(season.episodes[0].still_path, '/bc52.jpg');
+  assert.equal(season.episodes[0].season_number, 2);
+});
+
+test('Black Clover T4 (print do dono) ganha nome/data do TMDB T1 E155+', async () => {
+  const { mod, ctx } = makeEnv([1, 2, 3]);
+  vm.runInNewContext(await BUNDLE_PROMISE, ctx);
+  const season = await mod.exports.getSeasonDetails(73223, 4);
+  assert.equal(season.episodes[0].name, 'Episódio geral 155');
+  assert.equal(season.episodes[0].air_date, '2021-01-05');
+  assert.equal(season.episodes[0].still_path, '/bc155.jpg');
+  assert.equal(season.episodes[0].episode_number, 1);
+  assert.equal(season.episodes[0].season_number, 4);
 });
 
 test('Black Clover T5 with one episode never creates extra playable entries', async () => {
@@ -133,6 +170,10 @@ test('Black Clover T5 with one episode never creates extra playable entries', as
   const season = await mod.exports.getSeasonDetails(73223, 5);
   assert.equal(season.episodes.length, 1);
   assert.equal(season.episodes[0].season_number, 5);
+  // Fonte T5 = TMDB T2: nome/data da temporada pós-hiato.
+  assert.equal(season.episodes[0].name, 'Começa a Guerra');
+  assert.equal(season.episodes[0].air_date, '2026-10-03');
+  assert.equal(season.episodes[0].still_path, '/bc5e1.jpg');
 });
 
 test('an unavailable Black Clover listing does not fabricate TMDB episodes', async () => {
@@ -153,15 +194,21 @@ test('an empty catalogue response can recover on the next season load', async ()
   assert.equal((await mod.exports.getSeasonDetails(73223, 5)).episodes.length, 1);
 });
 
-test('Black Clover never substitutes the sequel metadata for source parts 3–5', async () => {
+test('Black Clover resolve partes p/ TMDB exato (T3/T4→T1, T5→T2) sem substituir', async () => {
   const { calls, mod, ctx } = makeEnv();
   vm.runInNewContext(await BUNDLE_PROMISE, ctx);
+  assert.equal(await mod.exports.resolveTmdbSeasonNumber(73223, 3), 1);
+  assert.equal(await mod.exports.resolveTmdbSeasonNumber(73223, 4), 1);
+  assert.equal(await mod.exports.resolveTmdbSeasonNumber(73223, 5), 2);
   for (const n of [3, 4, 5]) {
-    assert.equal(await mod.exports.resolveTmdbSeasonNumber(73223, n), n);
     await mod.exports.getSeasonDetails(73223, n);
     await mod.exports.getTimelinePreviewImages(73223, 'tv', n, 1);
   }
-  assert.ok(!calls.some(url => url.includes('/tv/73223/season/2')));
+  // Stills com offset: fonte T3E1 = TMDB T1E103, T4E1 = T1E155, T5E1 = T2E1.
+  assert.ok(calls.some(url => url.includes('/tv/73223/season/1/episode/103/images')));
+  assert.ok(calls.some(url => url.includes('/tv/73223/season/1/episode/155/images')));
+  assert.ok(calls.some(url => url.includes('/tv/73223/season/2/episode/1/images')));
+  assert.ok(!calls.some(url => /\/tv\/73223\/season\/[345]\//.test(url)));
 });
 
 test('getSeasonDetails remapeia temporada inexistente (Lupin fonte S4 → TMDB T3) e devolve episódios reais', async () => {
@@ -172,14 +219,15 @@ test('getSeasonDetails remapeia temporada inexistente (Lupin fonte S4 → TMDB T
   const season = await mod.exports.getSeasonDetails(96677, 4);
 
   assert.equal(season.name, 'Parte 4');
+  assert.equal(season.season_number, 4);
   assert.equal(season.episodes?.length, 8);
   assert.equal(season.episodes?.[0]?.name, 'Chapter 25');
-  assert.ok(calls.some(u => u.includes('/tv/96677/season/4')), 'deve tentar a temporada pedida primeiro');
-  assert.ok(calls.some(u => u.includes('/tv/96677/season/3?')), 'deve cair para a T3 remapeada');
-  assert.ok(calls.some(u => u.includes('/tv/96677?')), 'deve consultar os detalhes da série para remapear');
+  assert.equal(season.episodes?.[0]?.air_date, '2026-10-01');
+  assert.ok(calls.some(u => u.includes('/tv/96677/season/3?')), 'fonte S4 mora na T3 do TMDB');
+  assert.ok(!calls.some(u => u.includes('/tv/96677/season/4')), 'não tenta temporada inexistente');
 });
 
-test('temporada existente no TMDB não é remapeada (T2 continua T2, sem consulta extra)', async () => {
+test('Lupin fonte S2 (Parte 2) é a fatia E6–E10 da T1 do TMDB, com data', async () => {
   const bundle = await BUNDLE_PROMISE;
   const { calls, mod, ctx } = makeEnv();
   vm.runInNewContext(bundle, ctx);
@@ -187,17 +235,21 @@ test('temporada existente no TMDB não é remapeada (T2 continua T2, sem consult
   const season = await mod.exports.getSeasonDetails(96677, 2);
 
   assert.equal(season.season_number, 2);
-  assert.ok(calls.some(u => u.includes('/tv/96677/season/2?')));
-  assert.ok(!calls.some(u => u.includes('/tv/96677/season/4')), 'não deve tentar T4');
+  assert.deepEqual(Array.from(season.episodes, ep => ep.episode_number), [1, 2, 3, 4, 5]);
+  assert.equal(season.episodes[0].name, 'Chapter 6');
+  assert.equal(season.episodes[0].air_date, '2021-01-08');
+  assert.ok(calls.some(u => u.includes('/tv/96677/season/1?')));
+  assert.ok(!calls.some(u => u.includes('/tv/96677/season/2?')), 'T2 do TMDB é a Parte 3, não a Parte 2');
 });
 
-test('resolveTmdbSeasonNumber mapeia S4→T3 e mantém temporadas existentes', async () => {
+test('resolveTmdbSeasonNumber mapeia partes do Lupin (S2→T1, S3→T2, S4→T3)', async () => {
   const bundle = await BUNDLE_PROMISE;
   const { mod, ctx } = makeEnv();
   vm.runInNewContext(bundle, ctx);
 
   assert.equal(await mod.exports.resolveTmdbSeasonNumber(96677, 4), 3);
-  assert.equal(await mod.exports.resolveTmdbSeasonNumber(96677, 2), 2);
+  assert.equal(await mod.exports.resolveTmdbSeasonNumber(96677, 3), 2);
+  assert.equal(await mod.exports.resolveTmdbSeasonNumber(96677, 2), 1);
   assert.equal(await mod.exports.resolveTmdbSeasonNumber(96677, 1), 1);
 });
 

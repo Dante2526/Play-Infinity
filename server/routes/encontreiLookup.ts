@@ -300,6 +300,26 @@ router.get("/api/series-seasons-available", async (req, res) => {
       s => !catalogSeasons.includes(s)
     );
 
+    // Descoberta da PRÓXIMA temporada da fonte: série cuja fonte numera
+    // além do TMDB (Black Clover: fonte T5 = TMDB T2, candidatas [1,2],
+    // catálogo até T4) nunca sondava a T5 — ela só aparecia quando o
+    // sync gravava no índice. Quando o catálogo já alcança/passou as
+    // candidatas do TMDB, sonda maxCatálogo+1 na mesma evidência
+    // (Encontrei live/VIP/Watch/Vizer, cache de probe segura o custo).
+    if (catalogSeasons.length > 0) {
+      const maxCatalogSeason = catalogSeasons[catalogSeasons.length - 1];
+      const maxCandidateSeason = candidateSeasons.length ? Math.max(...candidateSeasons) : 0;
+      const nextSourceSeason = maxCatalogSeason + 1;
+      if (
+        maxCatalogSeason >= maxCandidateSeason
+        && nextSourceSeason <= 999
+        && !catalogSeasons.includes(nextSourceSeason)
+        && !seasonsToProbe.includes(nextSourceSeason)
+      ) {
+        seasonsToProbe.push(nextSourceSeason);
+      }
+    }
+
     // Cache só pra probes (TTL 20min)
     const probeCacheKey = `${tmdbId}:probe:${seasonsToProbe.join(",")}`;
     let probedSeasons: number[] = [];

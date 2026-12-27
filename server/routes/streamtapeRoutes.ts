@@ -192,7 +192,29 @@ streamtapeRouter.get("/api/download", async (req: Request, res: Response, next) 
     res.setHeader("Cache-Control", "no-store");
     return res.status(auth.status).json({ success: false, code: auth.code, error: auth.error });
   }
-  const directUrl = await resolveStreamTapeToken(fileId);
+  // Cópia do catálogo morta na origem (embed 404) com outra cópia viva
+  // do mesmo título no pool: com identidade na URL, mede a candidata
+  // e troca pela seleção verificada (Dexter New Blood S1E1,
+  // 2026-12-27 — lookup entregava a morta, pool tinha outra viva).
+  // Busy/transitório ou sem alternativa: caminho normal intacto.
+  let effectiveFileId = fileId;
+  let directUrl: string | null = null;
+  let identity: ReturnType<typeof readIdentity> = null;
+  try { identity = readIdentity(req); } catch { identity = null; }
+  if (identity) {
+    const verdict = await sourcePool.selectDetailed(
+      [{ fileId, source: "direct" as const, audio: "" }]).catch(() => null);
+    if (verdict?.selected) {
+      directUrl = verdict.selected.directUrl;
+    } else if (verdict && !verdict.transient) {
+      const alternative = await selectIdentitySource(identity, [fileId]).catch(() => null);
+      if (alternative?.selected) {
+        effectiveFileId = alternative.selected.fileId;
+        directUrl = alternative.selected.directUrl;
+      }
+    }
+  }
+  if (!directUrl) directUrl = await resolveStreamTapeToken(effectiveFileId);
   if (!directUrl) {
     return res.status(502).send("Não foi possível resolver o vídeo do StreamTape.");
   }
@@ -200,7 +222,7 @@ streamtapeRouter.get("/api/download", async (req: Request, res: Response, next) 
   const safeFilename = filename.replace(/[^\w\.\- ]/g, "_").substring(0, 200);
   await proxyStreamtapeMedia(req, res, {
     url: directUrl,
-    fileId,
+    fileId: effectiveFileId,
     downloadFilename: safeFilename,
     refresh: (id) => resolveStreamTapeToken(id, true),
     invalidate: invalidateStreamTapeToken,

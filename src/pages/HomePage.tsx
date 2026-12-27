@@ -806,6 +806,7 @@ export function HomePage({
           const details: any = await getDetails(Number(item.tmdbId || item.id), 'tv').catch(() => null);
           if (!details) return;
           const next = resolveConfirmedNextEpisode({
+            tmdbId: Number(item.tmdbId || item.id),
             season: item.completedSeason,
             episode: item.completedEpisode,
             seasons: details.seasons,

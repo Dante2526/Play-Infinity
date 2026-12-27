@@ -6,6 +6,7 @@ import {
 } from '../utils/mediaUtils';
 import { extractTmdbCertification, isAllowedForKids, knownKidsCertificationAge } from './profileScope';
 import { lookupResponseHasSource, normalizeAudioHint, parsePlayableBatch, recentSeasonTarget } from './availabilityHints';
+import { mapTmdbEpisodeToSource } from '../utils/tmdbSourceSeasonMapping.ts';
 
 const confirmed = new Map<string, number>();
 /** Classificação conhecida por título (kids): positivo e negativo com
@@ -433,7 +434,7 @@ export async function searchCatalog(
               if (!details && !signal.aborted) confirmationFailedKeys.add(catalogSearchKey(item));
               const target = recentSeasonTarget(details, Date.now())
                 || (details?.last_episode_to_air?.season_number
-                  ? { season: details.last_episode_to_air.season_number, episode: details.last_episode_to_air.episode_number || 1 }
+                  ? mapTmdbEpisodeToSource(item.id, details.last_episode_to_air.season_number, details.last_episode_to_air.episode_number || 1)
                   : null);
               if (target) { season = target.season; episode = target.episode; }
               params.set('season', String(season));

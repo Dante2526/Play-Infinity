@@ -17,6 +17,7 @@ import {
   type EpisodeAudio,
   type SourceVerdict,
 } from "../utils/episodeSourceGate";
+import { mapTmdbEpisodeToSource } from "../utils/tmdbSourceSeasonMapping.ts";
 
 export interface SeriesScheduleEpisode {
   id: string;
@@ -931,6 +932,34 @@ export const getDayOfWeekFromDate = (dateStr: string): string => {
 };
 
 /**
+ * Agenda nasce do TMDB (next/last_episode_to_air), mas o app inteiro
+ * (detalhes/player/histórico) usa a numeração da FONTE. Série cuja
+ * fonte numera por partes (Black Clover: TMDB T2 = fonte T5) tinha a
+ * notificação anunciando "T2E13" e a confirmação de fonte checando o
+ * T2E13 antigo do catálogo. Remapeia ANTES de verificar/exibir/abrir;
+ * confirmação gravada na numeração errada não atravessa.
+ */
+export function remapScheduleEpisodeToSource(ep: SeriesScheduleEpisode): SeriesScheduleEpisode {
+  const mapped = mapTmdbEpisodeToSource(ep.tmdbId || ep.seriesId, ep.seasonNumber, ep.episodeNumber);
+  if (mapped.season === ep.seasonNumber && mapped.episode === ep.episodeNumber) return ep;
+  return {
+    ...ep,
+    id: `tmdb-${ep.seriesId}-${mapped.season}-${mapped.episode}`,
+    seasonNumber: mapped.season,
+    episodeNumber: mapped.episode,
+    episodeTitle: String(ep.episodeTitle || "").replace(
+      /^T\d+:E\d+/,
+      `T${mapped.season}:E${mapped.episode}`,
+    ),
+    playerUrl: ep.playerUrl
+      ? ep.playerUrl.replace(/(\/tvshow\/\d+\/)\d+\/\d+/, `$1${mapped.season}/${mapped.episode}`)
+      : ep.playerUrl,
+    sourceConfirmed: undefined,
+    audio: undefined,
+  };
+}
+
+/**
  * Confirma fonte de cada episódio JÁ LANÇADO da agenda na mesma
  * evidência do catálogo/seletor (check-playable-batch com o episódio
  * alvo). Um pedido por episódio: a resposta do batch funde itens da
@@ -1188,8 +1217,8 @@ export const fetchDynamicScheduleForFavorites = async (favoriteIds: number[]): P
   // Séries que falharam mantêm as entradas anteriores (não grava
   // agenda vazia por 6h por uma falha transitória do TMDB).
   const withPreserved = mergePreservedSchedule(
-    results,
-    readCachedScheduleEpisodes(favoriteIds),
+    results.map(remapScheduleEpisodeToSource),
+    readCachedScheduleEpisodes(favoriteIds).map(remapScheduleEpisodeToSource),
     failedIds,
   );
   const verified = await verifyReleasedEpisodeSources(withPreserved, todayStr);
@@ -1241,7 +1270,11 @@ export const getScheduleForFavorites = (favoriteIds: number[]): SeriesScheduleEp
         ? parsedCache.episodes
         : [];
       if (Array.isArray(dynamicList)) {
-        dynamicList.forEach(ep => {
+        dynamicList.forEach(rawEp => {
+          // Cache antigo pode ter episódio na numeração do TMDB
+          // (Black Clover "T2E13" confirmado no episódio antigo):
+          // remapeia e descarta a confirmação da numeração errada.
+          const ep = remapScheduleEpisodeToSource(rawEp);
           const isFav = favoriteIds.includes(ep.seriesId) || (ep.tmdbId ? favoriteIds.includes(ep.tmdbId) : false);
           if (isFav && !addedIds.has(ep.id)) {
             let status: SeriesScheduleEpisode['status'] = ep.status || 'upcoming';

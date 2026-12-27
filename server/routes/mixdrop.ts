@@ -2393,6 +2393,44 @@ const router = Router();
     return { provider: "mixdrop", fileId: fileMatch[1], host: parsedHost, claimId: fileMatch[1] };
   };
 
+  /** Identidade do título p/ fallback de cópia morta no download:
+   * mesma validação do md-stream (ints com teto, nome cortado). */
+  const parseDownloadIdentity = (raw: any): { tmdbId: number; type: "movie" | "tv"; season?: number; episode?: number; name: string } | null => {
+    const tmdbId = Number(raw?.tmdbId);
+    const type = raw?.type === "tv" ? "tv" : raw?.type === "movie" ? "movie" : null;
+    if (!type || !Number.isInteger(tmdbId) || tmdbId < 1 || tmdbId > 9999999999) return null;
+    const name = String(raw?.name || "").slice(0, 160);
+    if (type === "movie") return { tmdbId, type, name };
+    const season = Number(raw?.season), episode = Number(raw?.episode);
+    if (!Number.isInteger(season) || season < 1 || season > 999 ||
+        !Number.isInteger(episode) || episode < 1 || episode > 9999) return null;
+    return { tmdbId, type, season, episode, name };
+  };
+  const identityFromQuery = (query: any) => parseDownloadIdentity({
+    tmdbId: query?.tmdbId, type: query?.type,
+    season: query?.s, episode: query?.e, name: query?.name,
+  });
+  /** Outra cópia MixDrop verificada do mesmo título (pool com probe),
+   * excluindo a morta. Refresh live 1x se a 1ª seleção não achou. */
+  const selectAlternativeMixdropCopy = async (
+    identity: NonNullable<ReturnType<typeof parseDownloadIdentity>>,
+    excludeFileId: string,
+  ) => {
+    const pick = (list: Awaited<ReturnType<typeof getMixdropSources>>) =>
+      mixdropPool.select(list, [excludeFileId]);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const work = (async () => {
+      const first = await pick(await getMixdropSources(identity.tmdbId, identity.season, identity.episode, identity.name));
+      return first || pick(await getMixdropSources(identity.tmdbId, identity.season, identity.episode, identity.name, true));
+    })();
+    void work.catch(() => {});
+    try {
+      return await Promise.race([work, new Promise<null>(resolve => {
+        timer = setTimeout(() => resolve(null), 18000);
+      })]);
+    } catch { return null; } finally { clearTimeout(timer); }
+  };
+
   // POST /api/download-ticket — trava do download NO SERVIDOR.
   // Bearer Firebase + Plus ativo/vitalício (doc do usuário) emite
   // ticket assinado amarrado ao fileId; o cliente então baixa pela
@@ -2412,10 +2450,19 @@ const router = Router();
         return res.status(400).json({ success: false, code: "DOWNLOAD_TARGET_INVALID", error: target.error });
       }
       const { ticket, expiresAt } = issueDownloadTicket(auth.uid, target.claimId);
+      // Identidade do título (validada, sem credencial): permite à rota
+      // de download trocar cópia morta do catálogo por outra verificada
+      // do mesmo título/episódio. Inválida é ignorada, nunca erro.
+      const identity = parseDownloadIdentity(req.body?.identity);
+      const identityParams = identity
+        ? `&tmdbId=${identity.tmdbId}&type=${identity.type}` +
+          (identity.type === "tv" ? `&s=${identity.season}&e=${identity.episode}` : "") +
+          (identity.name ? `&name=${encodeURIComponent(identity.name)}` : "")
+        : "";
       const downloadUrl =
         `/api/download?url=${encodeURIComponent(rawUrl)}` +
         `&filename=${encodeURIComponent(filename)}` +
-        `&ticket=${encodeURIComponent(ticket)}`;
+        `&ticket=${encodeURIComponent(ticket)}${identityParams}`;
       res.setHeader("Cache-Control", "no-store");
       return res.json({ success: true, downloadUrl, expiresAt });
     } catch (err: any) {
@@ -2439,7 +2486,8 @@ const router = Router();
       if ("error" in target) {
         return res.status(400).send(target.error);
       }
-      const { fileId, host, claimId } = target;
+      const { host, claimId } = target;
+      let fileId = target.fileId;
       // Alvo StreamTape é servido pela rota dele (mesmo ticket Plus).
       if (target.provider === "streamtape") return next();
 
@@ -2457,9 +2505,32 @@ const router = Router();
       // nenhuma chance de auto-cura (o caminho de streaming se cura sozinho via
       // pool probe + renewUrl do md-proxy; este aqui não tinha nada).
       let videoUrl = "";
+      // Cópia do catálogo pode ter morrido na origem enquanto outra
+      // cópia do mesmo título segue viva no pool (Dexter New Blood
+      // S1E1, 2026-12-27). Com identidade, o pool mede a candidata
+      // (cache de medição 30s: segmentos seguintes não re-sondam) e,
+      // morta definitiva, troca pela seleção verificada do título.
+      // Busy/transitório ou sem alternativa: caminho normal intacto
+      // (cópia não-MP4 que o probe ftyp reprova também segue normal).
+      const downloadIdentity = identityFromQuery(req.query);
+      if (downloadIdentity) {
+        const verdict = await mixdropPool.selectDetailed(
+          [{ fileId, source: "direct" as const, audio: "" }]).catch(() => null);
+        if (verdict?.selected) {
+          videoUrl = verdict.selected.directUrl;
+        } else if (verdict && !verdict.transient) {
+          const alternative = await selectAlternativeMixdropCopy(downloadIdentity, fileId);
+          if (alternative) {
+            fileId = alternative.fileId;
+            videoUrl = alternative.directUrl;
+          }
+        }
+      }
       const cached = mixdropMemoryCache.get(fileId);
 
-      if (cached && cached.expiresAt > Date.now() + 60000) {
+      if (videoUrl) {
+        // já resolvida e provada pelo pool acima
+      } else if (cached && cached.expiresAt > Date.now() + 60000) {
         videoUrl = cached.videoUrl;
       } else {
         const fresh = (host === "mxdrop.top"

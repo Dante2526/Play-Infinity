@@ -12,6 +12,12 @@ const path = require('node:path');
 const { loadProduction, ROOT } = require('./_prod-extract.cjs');
 const read = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
 
+const seasonMapping = loadProduction('src/utils/tmdbSourceSeasonMapping.ts', [
+  'SOURCE_SEASON_SPLITS',
+  'mapTmdbEpisodeToSource',
+  'mapTmdbSeasonsToSource',
+]);
+
 const personal = loadProduction('src/services/personalRows.ts', [
   'NEW_EPISODES_LIMIT',
   'NEW_EPISODES_MAX_AGE_DAYS',
@@ -20,7 +26,7 @@ const personal = loadProduction('src/services/personalRows.ts', [
   'episodeOrder',
   'selectNewEpisodeCandidates',
   'resolveConfirmedNextEpisode',
-]);
+], seasonMapping);
 
 const favorites = loadProduction('src/services/favorites.ts', [
   'FAVORITE_TOMBSTONE_MAX_AGE_MS',

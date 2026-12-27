@@ -3,6 +3,7 @@ import { getApiBaseUrl } from '../utils/apiBaseUrl';
 // As requisições agora passam pelo proxy /api/tmdb definido em server.ts.
 
 import { titleSimilarity } from "../utils/mediaUtils";
+import { mapSourceSeasonToTmdb } from "../utils/tmdbSourceSeasonMapping.ts";
 import { extractTmdbCertification } from "./profileScope";
 
 const BASE_URL = '/api/tmdb';
@@ -74,6 +75,7 @@ export interface Episode {
   season_number: number;
   still_path: string;
   air_date: string;
+  runtime?: number | null;
 }
 
 export interface Season {
@@ -1086,9 +1088,12 @@ const SEASON_REMAP_CACHE_MAX = 300;
 
 export const resolveTmdbSeasonNumber = async (seriesId: number, seasonNumber: number): Promise<number> => {
   if (!seriesId || !seasonNumber || seasonNumber <= 0) return seasonNumber;
-  // Black Clover's catalogue splits the original run into parts. The last
-  // TMDB season is a different run, not a substitute for missing source parts.
-  if (seriesId === 73223) return seasonNumber;
+  // Série por partes conhecida: a temporada da fonte mora em outra
+  // temporada do TMDB (Black Clover fonte T4 = TMDB T1, fonte T5 =
+  // TMDB T2; Lupin fonte S4 = TMDB T3). Nunca substitui parte da
+  // fonte pela temporada seguinte do TMDB — é o mapeamento exato.
+  const sourceRange = mapSourceSeasonToTmdb(seriesId, seasonNumber);
+  if (sourceRange) return sourceRange.tmdbSeason;
   const memoKey = `${seriesId}:${seasonNumber}`;
   const memo = _seasonRemapCache.get(memoKey);
   if (memo !== undefined) return memo;
@@ -1115,17 +1120,73 @@ export const resolveTmdbSeasonNumber = async (seriesId: number, seasonNumber: nu
 };
 
 export const getSeasonDetails = async (seriesId: number, seasonNumber: number): Promise<Season> => {
-  if (seriesId === 73223) {
-    const listing = await fetchTmdbRaw<{ episodes: number[] }>(`${getApiBaseUrl()}/api/catalog-season?tmdb_id=${seriesId}&season=${seasonNumber}`, { silent: true, cache: false });
+  // Série por "partes" (Black Clover, Lupin): a numeração exibida é a
+  // da fonte, mas nome/sinopse/still/DATA DE LANÇAMENTO de cada
+  // episódio moram no TMDB em outra temporada/offset (fonte T4 do
+  // Black Clover = TMDB T1 E155..170). Sem este enriquecimento a
+  // grade nascia sintética ("Episódio N", sem data) mesmo com o TMDB
+  // tendo tudo. Quem manda na lista continua sendo o catálogo: o
+  // TMDB só preenche metadado do episódio que a fonte confirmou.
+  const sourceRange = mapSourceSeasonToTmdb(seriesId, seasonNumber);
+  if (sourceRange) {
+    const [listing, tmdbSeason] = await Promise.all([
+      fetchTmdbRaw<{ episodes: number[] }>(`${getApiBaseUrl()}/api/catalog-season?tmdb_id=${seriesId}&season=${seasonNumber}`, { silent: true, cache: false }),
+      fetchTmdbRaw<Season>(`${BASE_URL}/tv/${seriesId}/season/${sourceRange.tmdbSeason}?language=pt-BR`, { silent: true }),
+    ]);
     const numbers = listing.ok && Array.isArray(listing.data?.episodes)
       ? [...new Set(listing.data.episodes.filter(n => Number.isInteger(n) && n > 0 && n <= 9999))].sort((a, b) => a - b)
       : [];
-    // Do not replace an unavailable listing with the 170-episode TMDB grouping.
+    const tmdbByNumber = new Map<number, Episode>(
+      (tmdbSeason.ok && tmdbSeason.data?.episodes ? tmdbSeason.data.episodes : [])
+        .map(ep => [ep.episode_number, ep]),
+    );
+    const enrich = (n: number): Episode => {
+      const meta = tmdbByNumber.get(sourceRange.episodeOffset + n);
+      return {
+        id: meta?.id ?? 0,
+        name: meta?.name?.trim() ? meta.name : `Episódio ${n}`,
+        episode_number: n,
+        season_number: seasonNumber,
+        overview: meta?.overview ?? '',
+        still_path: meta?.still_path ?? '',
+        air_date: meta?.air_date ?? '',
+        runtime: meta?.runtime ?? null,
+      };
+    };
+    if (numbers.length > 0) {
+      return {
+        ...DEFAULT_SEASON, season_number: seasonNumber, name: `Temporada ${seasonNumber}`,
+        catalogEpisodes: true, catalogVerifiedEpisodes: numbers, episode_count: numbers.length,
+        episodes: numbers.map(enrich),
+      };
+    }
+    // Catálogo vazio/indisponível: Black Clover nunca fabrica episódio
+    // jogável a partir do agrupamento do TMDB (a fonte pode não ter a
+    // dublagem ainda). Nas outras séries por partes, a fatia do TMDB
+    // entra como metadado (mesma verdade de uma série comum), sem
+    // catalogEpisodes — nada nasce "verificado" sem a fonte.
+    if (seriesId === 73223) {
+      return {
+        ...DEFAULT_SEASON, season_number: seasonNumber, name: `Temporada ${seasonNumber}`,
+        catalogEpisodes: true, episode_count: 0, episodes: [],
+      };
+    }
+    if (tmdbSeason.ok && tmdbSeason.data) {
+      const slice = (tmdbSeason.data.episodes || [])
+        .filter(ep => ep.episode_number > sourceRange.episodeOffset
+          && (sourceRange.episodeCount === undefined
+            || ep.episode_number <= sourceRange.episodeOffset + sourceRange.episodeCount))
+        .map(ep => enrich(ep.episode_number - sourceRange.episodeOffset));
+      if (slice.length > 0) {
+        return {
+          ...tmdbSeason.data, season_number: seasonNumber,
+          episode_count: slice.length, episodes: slice,
+        };
+      }
+    }
     return {
       ...DEFAULT_SEASON, season_number: seasonNumber, name: `Temporada ${seasonNumber}`,
-      catalogEpisodes: true, episode_count: numbers.length,
-      episodes: numbers.map(n => ({ id: 0, name: `Episódio ${n}`, episode_number: n,
-        season_number: seasonNumber, overview: '', still_path: '', air_date: '' })),
+      catalogEpisodes: true, episode_count: 0, episodes: [],
     };
   }
   // Tentativa direta (silenciosa no !ok porque ainda há remapeamento a tentar).
@@ -2163,12 +2224,14 @@ export const getTimelinePreviewImages = async (
       if (!Number.isInteger(season) || !Number.isInteger(episode) || (season as number) < 0 || (episode as number) < 0) {
         return [];
       }
-      // A numeração da fonte pode diferir do TMDB (ex.: Lupin fonte S4 = T3) —
-      // resolve a temporada real antes de montar a URL de stills. O número
-      // do episódio vai como está: não há mapeamento de episódio fonte→TMDB
-      // disponível aqui (limitação conhecida quando a fonte funde partes).
-      const tmdbSeason = await resolveTmdbSeasonNumber(tmdbId, season as number);
-      const epUrl = `/api/tmdb/tv/${tmdbId}/season/${tmdbSeason}/episode/${episode}/images`;
+      // A numeração da fonte pode diferir do TMDB (ex.: Lupin fonte S4 = T3,
+      // Black Clover fonte T4E1 = TMDB T1E155) — resolve temporada E
+      // offset do episódio antes de montar a URL de stills.
+      const sourceRange = mapSourceSeasonToTmdb(tmdbId, season as number);
+      const tmdbSeason = sourceRange?.tmdbSeason
+        ?? await resolveTmdbSeasonNumber(tmdbId, season as number);
+      const tmdbEpisode = (episode as number) + (sourceRange?.episodeOffset ?? 0);
+      const epUrl = `/api/tmdb/tv/${tmdbId}/season/${tmdbSeason}/episode/${tmdbEpisode}/images`;
       const epOutcome = await fetchTmdbRaw<any>(epUrl);
       if (epOutcome.ok && Array.isArray(epOutcome.data?.stills)) {
         epOutcome.data.stills.forEach((img: any) => pushUnique(img?.file_path));

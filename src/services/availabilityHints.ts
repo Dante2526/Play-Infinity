@@ -13,6 +13,8 @@
 //  GET /api/available-tmdb-ids -> { movieIds, seriesIds, deadMovieIds?,
 //    deadSeriesIds?, updatedAt?, version?, audioHints? }
 
+import { mapTmdbEpisodeToSource, mapTmdbSeasonsToSource } from '../utils/tmdbSourceSeasonMapping.ts';
+
 export type AudioHint = 'dub' | 'sub';
 export type MediaKind = 'movie' | 'tv';
 
@@ -391,6 +393,7 @@ export interface SeasonTarget {
  */
 export function recentSeasonTarget(
   details: {
+    id?: number;
     seasons?: Array<{ season_number?: number; episode_count?: number; air_date?: string | null }> | null;
     last_episode_to_air?: { season_number?: number; episode_number?: number; air_date?: string | null } | null;
   } | null | undefined,
@@ -406,12 +409,15 @@ export function recentSeasonTarget(
   };
   const last = details.last_episode_to_air;
   if (last && Number(last.season_number) > 0 && recent(last.air_date)) {
-    return {
-      season: Number(last.season_number),
-      episode: Math.max(1, Number(last.episode_number) || 1),
-    };
+    // Alvo é sondado na fonte: numeração TMDB de série por partes
+    // (Black Clover T2) sondava episódio antigo como se fosse o novo.
+    return mapTmdbEpisodeToSource(
+      details.id,
+      Number(last.season_number),
+      Math.max(1, Number(last.episode_number) || 1),
+    );
   }
-  const seasons = (details.seasons || [])
+  const seasons = mapTmdbSeasonsToSource(details.id, details.seasons || [])
     .filter((s) => Number(s.season_number) > 0 && Number(s.episode_count) > 0 && recent(s.air_date))
     .sort((a, b) => Number(b.season_number) - Number(a.season_number));
   if (seasons.length) return { season: Number(seasons[0].season_number), episode: 1 };

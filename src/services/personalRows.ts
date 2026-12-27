@@ -1,3 +1,5 @@
+import { mapTmdbEpisodeToSource, mapTmdbSeasonsToSource } from "../utils/tmdbSourceSeasonMapping.ts";
+
 // Fileiras pessoais da Home (item 1): regras puras e determinísticas,
 // sem rede/storage/telemetria. Quem busca dados é a HomePage reaproveitando
 // histórico por episódio, favoritos/cronograma e TMDB similar existentes.
@@ -334,6 +336,7 @@ export interface ConfirmedNextEpisode {
  *   "concluído" no episódio atual, sem inventar o seguinte.
  */
 export function resolveConfirmedNextEpisode(input: {
+  tmdbId?: number | null;
   season?: number | null;
   episode?: number | null;
   seasons?: NextEpisodeSeasonInfo[] | null;
@@ -347,7 +350,10 @@ export function resolveConfirmedNextEpisode(input: {
     return undefined;
   }
   const order = (s: number, e: number) => s * 100000 + e;
-  const seasons = (input.seasons || [])
+  // Histórico é numeração da fonte; temporadas/último exibido vêm do
+  // TMDB. Série por partes (Black Clover T5 = TMDB T2) comparava
+  // maçã com laranja e nunca confirmava o próximo.
+  const seasons = mapTmdbSeasonsToSource(input.tmdbId, input.seasons || [])
     .map((s) => ({
       season: Number(s?.season_number),
       count: Number(s?.episode_count),
@@ -374,8 +380,13 @@ export function resolveConfirmedNextEpisode(input: {
   // é inconclusivo, não ausência provada.
   if (!candidate) return current ? null : undefined;
 
-  const lastSeason = Number(input.lastEpisodeToAir?.season_number);
-  const lastEpisode = Number(input.lastEpisodeToAir?.episode_number);
+  const mappedLast = mapTmdbEpisodeToSource(
+    input.tmdbId,
+    Number(input.lastEpisodeToAir?.season_number),
+    Number(input.lastEpisodeToAir?.episode_number),
+  );
+  const lastSeason = mappedLast.season;
+  const lastEpisode = mappedLast.episode;
   if (Number.isInteger(lastSeason) && lastSeason >= 1 && Number.isInteger(lastEpisode) && lastEpisode >= 1) {
     // Candidato além do último exibido ainda não saiu (anunciado ≠
     // assistível): não é próximo confirmado.
