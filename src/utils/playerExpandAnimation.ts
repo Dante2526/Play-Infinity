@@ -11,6 +11,7 @@
 
 export const PLAYER_EXPAND_DURATION_MS = 320;
 export const PLAYER_ENTRANCE_DURATION_MS = 260;
+export const PLAYER_EXIT_DURATION_MS = 160;
 // ease-out expo suave (padrão Material/Apple para expansão de mídia).
 export const PLAYER_EXPAND_EASING = "cubic-bezier(0.2, 0, 0, 1)";
 
@@ -57,7 +58,11 @@ function cleanupAnimationStyles(element: HTMLElement): void {
  * will-change só existe durante a animação; finish/cancel limpam tudo,
  * sem transform residual (fill none + identidade no fim).
  */
-export function animateFlipFrom(element: HTMLElement, first: FlipRect): Animation | null {
+export function animateFlipFrom(
+  element: HTMLElement,
+  first: FlipRect,
+  durationMs: number = PLAYER_EXPAND_DURATION_MS,
+): Animation | null {
   if (prefersReducedMotion() || typeof element.animate !== "function") return null;
   const last = element.getBoundingClientRect();
   const inverse = computeFlipInverseTransform(first, last);
@@ -66,7 +71,7 @@ export function animateFlipFrom(element: HTMLElement, first: FlipRect): Animatio
   element.style.willChange = "transform";
   const animation = element.animate(
     [{ transform: inverse }, { transform: "none" }],
-    { duration: PLAYER_EXPAND_DURATION_MS, easing: PLAYER_EXPAND_EASING, fill: "none" },
+    { duration: Math.max(80, durationMs), easing: PLAYER_EXPAND_EASING, fill: "none" },
   );
   const done = () => cleanupAnimationStyles(element);
   animation.addEventListener("finish", done, { once: true });
@@ -84,6 +89,25 @@ export function animatePlayerEntrance(element: HTMLElement): Animation | null {
       { transform: "none", opacity: 1 },
     ],
     { duration: PLAYER_ENTRANCE_DURATION_MS, easing: PLAYER_EXPAND_EASING, fill: "none" },
+  );
+  const done = () => {
+    element.style.willChange = "";
+  };
+  animation.addEventListener("finish", done, { once: true });
+  animation.addEventListener("cancel", done, { once: true });
+  return animation;
+}
+
+/** Saída rápida do player: scale 1 -> 0.96 + opacity 1 -> 0, só compositor. */
+export function animatePlayerExit(element: HTMLElement): Animation | null {
+  if (prefersReducedMotion() || typeof element.animate !== "function") return null;
+  element.style.willChange = "transform, opacity";
+  const animation = element.animate(
+    [
+      { transform: "none", opacity: 1 },
+      { transform: "scale(0.96)", opacity: 0 },
+    ],
+    { duration: PLAYER_EXIT_DURATION_MS, easing: "ease-in", fill: "forwards" },
   );
   const done = () => {
     element.style.willChange = "";

@@ -119,6 +119,7 @@ const STORAGE_KEY = "playinfinity_credits_markers_v3";
 const MAX_STORED_ENTRIES = 300;
 
 import { fetchExtraSkipSources } from "./skipMarkerExtraSources.ts";
+import { getApiBaseUrl } from "../utils/apiBaseUrl.ts";
 
 export type MarkerSourceId = "theintrodb" | "introdb" | "skipdb" | "aniskip" | "publicmetadb" | "introhater";
 
@@ -986,7 +987,7 @@ export async function fetchEpisodeSegments(
   // vazio = ausência definitiva daquela fonte.
   const extraPromise = fetchExtraSkipSources(
     { tmdbId: query.tmdbId, imdbId: validImdbId(query), season: query.season, episode: query.episode, durationSec: query.durationSec },
-    { fetcher, timeoutMs: Math.max(timeoutMs, 3_000) },
+    { fetcher, timeoutMs: Math.max(timeoutMs, 3_000), baseUrl: getApiBaseUrl() },
   ).catch(() => []);
   const [directResults, extraResults] = await Promise.all([
     Promise.all(sources.map(fetchSource)),

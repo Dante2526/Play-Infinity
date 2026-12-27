@@ -210,8 +210,28 @@ export function UserProfilePage({
   const [plusUpgradeEverOpened, setPlusUpgradeEverOpened] = useState(false);
   useEffect(() => { if (plusUpgradeOpen) setPlusUpgradeEverOpened(true); }, [plusUpgradeOpen]);
 
-  // Estados do Modal de Troca de Senha
+  // Estados do Modal de Troca de Senha e fechamento animado dos modais de perfil
   const [isChangePasswordOpen, setIsChangePasswordOpen] = useState(false);
+  const [closingProfileModal, setClosingProfileModal] = useState<"password" | "avatar" | null>(null);
+  const profileModalCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => () => {
+    if (profileModalCloseTimerRef.current) clearTimeout(profileModalCloseTimerRef.current);
+  }, []);
+  const closeProfileModalSmoothly = (which: "password" | "avatar", applyClose: () => void) => {
+    if (closingProfileModal === which) return;
+    if (typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) {
+      setClosingProfileModal(null);
+      applyClose();
+      return;
+    }
+    setClosingProfileModal(which);
+    if (profileModalCloseTimerRef.current) clearTimeout(profileModalCloseTimerRef.current);
+    profileModalCloseTimerRef.current = setTimeout(() => {
+      profileModalCloseTimerRef.current = null;
+      setClosingProfileModal((cur) => (cur === which ? null : cur));
+      applyClose();
+    }, 180);
+  };
   const [currentPassword, setCurrentPassword] = useState("");
   const [newPassword, setNewPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
@@ -384,7 +404,7 @@ export function UserProfilePage({
       try { await updateDoc(doc(db, "usuarios", auth.currentUser.uid), { photoURL: url }); } catch(e){console.warn("Silenced error:", e);}
       try { await updateDoc(doc(db, "users", auth.currentUser.uid), { photoURL: url }); } catch(e){console.warn("Silenced error:", e);}
       setUserAvatar(url);
-      setIsAvatarModalOpen(false);
+      closeProfileModalSmoothly("avatar", () => setIsAvatarModalOpen(false));
     } catch (err) {
       console.error("Erro ao atualizar avatar:", err);
       alert("Não foi possível atualizar o avatar. Tente novamente.");
@@ -1138,11 +1158,11 @@ export function UserProfilePage({
 
       {/* Modal de Troca de Senha */}
       {isChangePasswordOpen && (
-        <div className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/70 backdrop-blur-md p-4 sm:p-6 animate-fade-in">
-          <div className="pi-site-drawer-in bg-[#1c1c1e]/90 backdrop-blur-3xl border border-white/10 w-full max-w-sm sm:max-w-md overflow-hidden relative shadow-[0_8px_32px_rgba(0,0,0,0.6)]" style={{ borderRadius: '28px' }}>
+        <div className={`fixed inset-0 z-[9999] flex items-center justify-center bg-black/70 backdrop-blur-md p-4 sm:p-6 ${closingProfileModal === "password" ? "pi-site-backdrop-out" : "animate-fade-in"}`}>
+          <div className={`${closingProfileModal === "password" ? "pi-site-modal-out" : "pi-site-drawer-in"} bg-[#1c1c1e]/90 backdrop-blur-3xl border border-white/10 w-full max-w-sm sm:max-w-md overflow-hidden relative shadow-[0_8px_32px_rgba(0,0,0,0.6)]`} style={{ borderRadius: '28px' }}>
             <button
               type="button"
-              onClick={() => setIsChangePasswordOpen(false)}
+              onClick={() => closeProfileModalSmoothly("password", () => setIsChangePasswordOpen(false))}
               className="absolute top-5 right-5 w-8 h-8 flex items-center justify-center rounded-full bg-white/5 hover:bg-white/10 text-white/50 hover:text-white transition-all cursor-pointer"
             >
               <X className="w-4 h-4" />
@@ -1265,10 +1285,10 @@ export function UserProfilePage({
 
       {/* Modal de Seleção de Avatar */}
       {isAvatarModalOpen && (
-        <div className="fixed inset-0 z-[9999] flex items-center justify-center p-4 sm:p-6">
-          <div className="absolute inset-0 bg-black/80 backdrop-blur-xl" onClick={() => !avatarLoading && setIsAvatarModalOpen(false)} />
+        <div className={`fixed inset-0 z-[9999] flex items-center justify-center p-4 sm:p-6 ${closingProfileModal === "avatar" ? "pi-site-backdrop-out" : "animate-fade-in"}`}>
+          <div className="absolute inset-0 bg-black/80 backdrop-blur-xl" onClick={() => !avatarLoading && closeProfileModalSmoothly("avatar", () => setIsAvatarModalOpen(false))} />
           <div 
-            className="pi-site-drawer-in bg-[#111111] border border-white/10 w-full max-w-3xl relative flex flex-col overflow-hidden shadow-2xl max-h-[85vh]" 
+            className={`${closingProfileModal === "avatar" ? "pi-site-modal-out" : "pi-site-drawer-in"} bg-[#111111] border border-white/10 w-full max-w-3xl relative flex flex-col overflow-hidden shadow-2xl max-h-[85vh]`} 
             style={{ borderRadius: '24px' }}
           >
             <div className="flex items-center justify-between p-6 border-b border-white/5 bg-[#1a1a1c]">
@@ -1277,7 +1297,7 @@ export function UserProfilePage({
                 <p className="text-sm text-neutral-400">Selecione um personagem para o seu perfil</p>
               </div>
               <button
-                onClick={() => setIsAvatarModalOpen(false)}
+                onClick={() => closeProfileModalSmoothly("avatar", () => setIsAvatarModalOpen(false))}
                 disabled={avatarLoading}
                 className="w-10 h-10 flex items-center justify-center rounded-full bg-white/5 hover:bg-white/10 text-white/70 hover:text-white transition-all disabled:opacity-50"
               >

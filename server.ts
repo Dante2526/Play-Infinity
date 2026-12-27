@@ -183,7 +183,8 @@ process.on("uncaughtException", (err) => {
     hsts: isProd ? { maxAge: 31536000, includeSubDomains: true, preload: true } : false,
     crossOriginResourcePolicy: { policy: "cross-origin" as const },
     crossOriginEmbedderPolicy: false as const,
-    crossOriginOpenerPolicy: false as const
+    crossOriginOpenerPolicy: false as const,
+    originAgentCluster: false as const
   };
 
   // 1) CSP restritiva: apenas para o app (HTML/JS próprios) fora de /api

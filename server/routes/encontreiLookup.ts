@@ -392,6 +392,7 @@ router.get("/api/series-seasons-available", async (req, res) => {
       // concluídos e não cacheia o resultado parcial.
       const completed = new Map<number, boolean>();
       const deadlineMs = Math.min(15000, 5500 + seasonsToProbe.length * 750);
+      const deadlineAt = Date.now() + deadlineMs;
       let probeTimedOut = false;
       let probeTimer: ReturnType<typeof setTimeout> | undefined;
       const timeoutPromise = new Promise<void>((resolve) => {
@@ -409,14 +410,31 @@ router.get("/api/series-seasons-available", async (req, res) => {
       // Cadeia de descoberta: achou a próxima temporada da fonte
       // (Tokyo Revengers: catálogo só T1, fonte até T4; La Casa:
       // Partes 4/5 além do TMDB), continua sondando a seguinte até
-      // a primeira negativa — teto de 6 elos. Série encerrada paga
-      // só a sonda que já pagava (primeira negativa para a cadeia).
+      // a primeira negativa — teto de 6 elos sob o mesmo deadline.
       if (!probeTimedOut && discoverySeason !== null && completed.get(discoverySeason) === true) {
         let chainSeason = discoverySeason + 1;
         for (let hop = 0; hop < 6 && chainSeason <= 999; hop++, chainSeason++) {
           if (catalogSeasons.includes(chainSeason) || probedSeasons.includes(chainSeason)) continue;
-          const found = await probeSeason(chainSeason).catch(() => false);
+          const remainingMs = deadlineAt - Date.now();
+          if (remainingMs <= 250) {
+            probeTimedOut = true;
+            break;
+          }
+          let hopTimer: ReturnType<typeof setTimeout> | undefined;
+          let hopTimedOut = false;
+          const found = await Promise.race([
+            probeSeason(chainSeason).catch(() => false),
+            new Promise<boolean>((resolve) => {
+              hopTimer = setTimeout(() => { hopTimedOut = true; resolve(false); }, remainingMs);
+            }),
+          ]);
+          clearTimeout(hopTimer);
+          if (hopTimedOut) {
+            probeTimedOut = true;
+            break;
+          }
           if (!found) break;
+          completed.set(chainSeason, true);
           probedSeasons.push(chainSeason);
           seasonsToProbe.push(chainSeason);
         }

@@ -9,6 +9,8 @@ import {
   type AppPopupConfig,
 } from "../../utils/appPopups";
 import type { ClientUser } from "../../types/admin";
+import { adminStaggerDelayMs } from "../../utils/adminAnimations";
+import { useAdminExitGhosts } from "./useAdminExitGhosts";
 
 interface ReferralCredit {
   id: string;
@@ -124,6 +126,17 @@ export function AdminPopupsReferrals({ usersList }: { usersList: ClientUser[] })
     () => credits.filter((c) => statusFilter === "all" || c.status === statusFilter),
     [credits, statusFilter]
   );
+  const { ghosts: creditGhosts, ghostIds: creditGhostIds } = useAdminExitGhosts(filteredCredits);
+  const displayedCredits = useMemo(() => {
+    if (creditGhosts.length === 0) return filteredCredits;
+    const merged = [...filteredCredits];
+    [...creditGhosts].sort((a, b) => a.index - b.index).forEach(({ item, index }) => {
+      if (!merged.some((c) => c.id === item.id)) {
+        merged.splice(Math.min(index, merged.length), 0, item);
+      }
+    });
+    return merged;
+  }, [filteredCredits, creditGhosts]);
   const counts = useMemo(() => ({
     pending: credits.filter((c) => c.status === "pending").length,
     applied: credits.filter((c) => c.status === "applied").length,
@@ -157,7 +170,7 @@ export function AdminPopupsReferrals({ usersList }: { usersList: ClientUser[] })
             type="button"
             onClick={savePopups}
             disabled={saving}
-            className="px-4 py-2.5 rounded-xl bg-orange-600 hover:bg-orange-500 disabled:opacity-50 text-white text-sm font-bold flex items-center gap-2 cursor-pointer"
+            className={`px-4 py-2.5 rounded-xl bg-orange-600 hover:bg-orange-500 disabled:opacity-50 text-white text-sm font-bold flex items-center gap-2 cursor-pointer ${savedAt && !saving ? "pi-admin-save-glow" : ""}`}
           >
             {saving ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
             Salvar pop-ups
@@ -165,9 +178,9 @@ export function AdminPopupsReferrals({ usersList }: { usersList: ClientUser[] })
         </div>
         <p className="text-sm text-white/50 mb-5">
           Habilitado aparece para todos os clientes ao entrar; fechar some naquela sessão e volta na próxima entrada.
-          {savedAt && <span className="text-emerald-300 font-semibold"> Salvo às {savedAt}.</span>}
+          {savedAt && <span key={savedAt} className="text-emerald-300 font-semibold inline-block ml-1 pi-admin-success-pop"> Salvo às {savedAt}.</span>}
         </p>
-        {saveError && <p className="mb-4 text-sm text-red-300">{saveError}</p>}
+        {saveError && <p className="mb-4 text-sm text-red-300 pi-admin-error-shake">{saveError}</p>}
 
         <div className="grid gap-4 lg:grid-cols-2">
           {popups.map((popup) => (
@@ -229,7 +242,7 @@ export function AdminPopupsReferrals({ usersList }: { usersList: ClientUser[] })
             onClick={loadCredits}
             className="px-3.5 py-2 rounded-xl bg-white/5 hover:bg-white/10 text-white/80 text-sm font-bold flex items-center gap-2 cursor-pointer"
           >
-            <RefreshCw className={`w-4 h-4 ${creditsLoading ? "animate-spin" : ""}`} /> Atualizar
+            <RefreshCw className={`w-4 h-4 ${creditsLoading ? "pi-admin-refresh-spin" : ""}`} /> Atualizar
           </button>
         </div>
         <p className="text-sm text-white/50 mb-4">
@@ -246,18 +259,22 @@ export function AdminPopupsReferrals({ usersList }: { usersList: ClientUser[] })
               key={value}
               type="button"
               onClick={() => setStatusFilter(value)}
-              className={`px-3 py-1.5 rounded-full text-xs font-bold cursor-pointer ${statusFilter === value ? "bg-orange-600 text-white" : "bg-white/5 text-white/60 hover:bg-white/10"}`}
+              className={`px-3 py-1.5 rounded-full text-xs font-bold cursor-pointer transition-colors ${statusFilter === value ? "pi-admin-chip-pop bg-orange-600 text-white" : "bg-white/5 text-white/60 hover:bg-white/10"}`}
             >
               {label}
             </button>
           ))}
         </div>
 
-        {creditsError && <p className="mb-4 text-sm text-red-300">{creditsError}</p>}
+        {creditsError && <p className="mb-4 text-sm text-red-300 pi-admin-error-shake">{creditsError}</p>}
         {creditsLoading ? (
-          <p className="text-white/50 text-sm flex items-center gap-2"><Loader2 className="w-4 h-4 animate-spin" /> Carregando descontos…</p>
-        ) : filteredCredits.length === 0 ? (
-          <p className="text-white/50 text-sm">Nenhum desconto neste filtro ainda. Quando um indicado pagar a primeira mensalidade, ele aparece aqui sozinho.</p>
+          <div className="space-y-2 py-2" aria-label="Carregando descontos">
+            {[0, 1, 2].map((i) => (
+              <div key={i} className="h-12 rounded-xl border border-white/10 bg-black/30 pi-admin-skeleton" />
+            ))}
+          </div>
+        ) : displayedCredits.length === 0 ? (
+          <p className="text-white/50 text-sm pi-admin-empty-in">Nenhum desconto neste filtro ainda. Quando um indicado pagar a primeira mensalidade, ele aparece aqui sozinho.</p>
         ) : (
           <div className="overflow-x-auto -mx-1 px-1">
             <table className="w-full min-w-[760px] text-sm">
@@ -272,8 +289,12 @@ export function AdminPopupsReferrals({ usersList }: { usersList: ClientUser[] })
                 </tr>
               </thead>
               <tbody>
-                {filteredCredits.map((credit) => (
-                  <tr key={credit.id} className="border-b border-white/5 align-top">
+                {displayedCredits.map((credit, idx) => (
+                  <tr
+                    key={credit.id}
+                    style={!creditGhostIds.has(credit.id) ? { animationDelay: `${adminStaggerDelayMs(idx)}ms` } : undefined}
+                    className={`border-b border-white/5 align-top ${creditGhostIds.has(credit.id) ? "pi-admin-revoke-exit" : "pi-admin-row-in"}`}
+                  >
                     <td className="py-3 pr-3">
                       <div className="font-bold text-white">{credit.referrerName || "—"}</div>
                       <div className="text-xs text-white/45 break-all">{credit.referrerEmail || credit.referrerId}</div>
@@ -330,11 +351,15 @@ export function AdminPopupsReferrals({ usersList }: { usersList: ClientUser[] })
         </h3>
         <p className="text-sm text-white/50 mb-4">{referralPairs.length} cliente(s) entraram por indicação.</p>
         {referralPairs.length === 0 ? (
-          <p className="text-white/50 text-sm">Nenhuma indicação registrada ainda.</p>
+          <p className="text-white/50 text-sm pi-admin-empty-in">Nenhuma indicação registrada ainda.</p>
         ) : (
           <div className="grid gap-2 sm:grid-cols-2">
             {referralPairs.slice(0, 200).map((pair, i) => (
-              <div key={i} className="rounded-xl bg-black/25 border border-white/5 px-3.5 py-2.5 text-sm">
+              <div
+                key={i}
+                style={{ animationDelay: `${adminStaggerDelayMs(i)}ms` }}
+                className="rounded-xl bg-black/25 border border-white/5 px-3.5 py-2.5 text-sm pi-admin-row-in"
+              >
                 <span className="font-bold text-white">{pair.referrer}</span>
                 <span className="text-white/40"> indicou </span>
                 <span className="font-semibold text-white/90">{pair.indicated}</span>

@@ -624,12 +624,12 @@ interface CastModalProps {
   onCastStarted?: (info: { url: string; title?: string; isLive: boolean; transport: CastTransport; subtitleWarning: string | null }) => void;
 }
 
-export const CastModal: React.FC<CastModalProps> = ({ onClose, streamUrl, title, mediaDetails, isLive = false, videoElement, startTimeSec, subtitleUrl, subtitleLanguage, subtitleWanted, liveChannelId, onCastStarted }) => {
+export const CastModal: React.FC<CastModalProps> = ({ onClose: onCloseProp, streamUrl, title, mediaDetails, isLive = false, videoElement, startTimeSec, subtitleUrl, subtitleLanguage, subtitleWanted, liveChannelId, onCastStarted }) => {
   // Diálogo de verdade: foco inicial dentro, Tab/setas restritos ao
   // modal (antes vazavam p/ página/player atrás), Escape/Voltar fecha
   // só o Cast — o trap registra o interceptor de voltar (LIFO).
   const dialogRef = useRef<HTMLDivElement | null>(null);
-  useFocusTrap(dialogRef, { active: true, onEscape: onClose });
+  const [isClosing, setIsClosing] = useState(false);
   const [showQR, setShowQR] = useState(false);
   const [copied, setCopied] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
@@ -655,6 +655,17 @@ export const CastModal: React.FC<CastModalProps> = ({ onClose, streamUrl, title,
     const t = window.setTimeout(() => { if (mountedRef.current) fn(); }, ms);
     timersRef.current.push(t);
   };
+
+  const onClose = () => {
+    if (isClosing) return;
+    if (typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
+      onCloseProp();
+      return;
+    }
+    setIsClosing(true);
+    later(() => onCloseProp(), 180);
+  };
+  useFocusTrap(dialogRef, { active: true, onEscape: onClose });
 
   // Link p/ TV (QR/copiar) levando ao CONTEÚDO (item 7): a navegação
   // é pushState sem mudar a URL, então location.href abria a home na
@@ -1202,7 +1213,7 @@ export const CastModal: React.FC<CastModalProps> = ({ onClose, streamUrl, title,
         e.stopPropagation();
         onClose();
       }}
-      className="fixed inset-0 z-[9999] bg-black/80 backdrop-blur-md flex items-center justify-center p-4 [padding-top:max(1rem,env(safe-area-inset-top))] [padding-bottom:max(1rem,env(safe-area-inset-bottom))] [padding-left:max(1rem,env(safe-area-inset-left))] [padding-right:max(1rem,env(safe-area-inset-right))] overflow-y-auto animate-in fade-in duration-200 pointer-events-auto motion-reduce:animate-none"
+      className={`fixed inset-0 z-[9999] bg-black/80 backdrop-blur-md flex items-center justify-center p-4 [padding-top:max(1rem,env(safe-area-inset-top))] [padding-bottom:max(1rem,env(safe-area-inset-bottom))] [padding-left:max(1rem,env(safe-area-inset-left))] [padding-right:max(1rem,env(safe-area-inset-right))] overflow-y-auto ${isClosing ? "pi-site-backdrop-out" : "animate-in fade-in duration-200"} pointer-events-auto motion-reduce:animate-none`}
     >
       <div
         ref={dialogRef}
@@ -1211,7 +1222,7 @@ export const CastModal: React.FC<CastModalProps> = ({ onClose, streamUrl, title,
         aria-labelledby="cast-modal-title"
         aria-busy={busy}
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-sm max-h-full overflow-y-auto bg-[#161616]/95 border border-neutral-800 rounded-2xl p-5 sm:p-6 shadow-2xl text-white space-y-4 text-center animate-in zoom-in-95 duration-200 motion-reduce:animate-none"
+        className={`w-full max-w-sm max-h-full overflow-y-auto bg-[#161616]/95 border border-neutral-800 rounded-2xl p-5 sm:p-6 shadow-2xl text-white space-y-4 text-center ${isClosing ? "pi-site-modal-out" : "animate-in zoom-in-95 duration-200"} motion-reduce:animate-none`}
       >
         <div className="w-12 h-12 rounded-full bg-orange-500/10 border border-orange-500/20 flex items-center justify-center mx-auto text-orange-500">
           <Cast className="w-6 h-6 stroke-[1.8]" />

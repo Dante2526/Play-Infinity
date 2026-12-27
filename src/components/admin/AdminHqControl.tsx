@@ -353,9 +353,11 @@ export function AdminHqControl() {
               // Sem leitura nenhuma (ex.: quota estourada) o "ligado" é
               // só o padrão fail-open — badge não finge certeza.
               const assumed = status.source === "default" && !!status.lastError;
+              const statusBadgeKey = assumed ? "assumed" : status.enabled ? "on" : "off";
               return (
                 <span
-                  className={`flex items-center gap-1.5 px-2 py-1 rounded-lg text-xs font-bold ${
+                  key={statusBadgeKey}
+                  className={`flex items-center gap-1.5 px-2 py-1 rounded-lg text-xs font-bold pi-admin-status-flip ${
                     assumed
                       ? "bg-amber-500/20 text-amber-300"
                       : status.enabled
@@ -385,21 +387,22 @@ export function AdminHqControl() {
       </div>
 
       {error && (
-        <div className="mb-4 p-4 bg-red-500/10 border border-red-500/20 rounded-xl text-red-400 text-sm font-medium flex items-start gap-3">
+        <div key={error} className="mb-4 p-4 bg-red-500/10 border border-red-500/20 rounded-xl text-red-400 text-sm font-medium flex items-start gap-3 pi-admin-error-shake">
           <AlertTriangle className="w-5 h-5 shrink-0 mt-0.5" />
           <p>{error}</p>
         </div>
       )}
       {notice && (
-        <div className="mb-4 p-4 bg-emerald-500/10 border border-emerald-500/20 rounded-xl text-emerald-300 text-sm font-medium flex items-start gap-3">
+        <div key={notice} className="mb-4 p-4 bg-emerald-500/10 border border-emerald-500/20 rounded-xl text-emerald-300 text-sm font-medium flex items-start gap-3 pi-admin-success-pop">
           <CheckCircle2 className="w-5 h-5 shrink-0 mt-0.5" />
           <p>{notice}</p>
         </div>
       )}
 
       {loading && !status ? (
-        <div className="flex items-center gap-2 text-white/50 text-sm py-6">
-          <Loader2 className="w-4 h-4 animate-spin" /> Lendo configuração do HQ Now…
+        <div className="space-y-3 py-4" role="status" aria-label="Lendo configuração do HQ Now">
+          <div className="h-16 rounded-xl border border-white/10 bg-white/[0.02] pi-admin-skeleton" />
+          <div className="h-24 rounded-xl border border-white/10 bg-white/[0.02] pi-admin-skeleton" />
         </div>
       ) : status ? (
         <div className="flex flex-col gap-6">
@@ -532,7 +535,7 @@ export function AdminHqControl() {
                   )
                 }
                 disabled={busy !== null || !domainsDirty}
-                className="px-4 py-2.5 bg-violet-500 hover:bg-violet-600 disabled:opacity-50 text-white font-bold rounded-xl flex items-center gap-2 transition-all shadow-lg shadow-violet-500/20"
+                className={`px-4 py-2.5 bg-violet-500 hover:bg-violet-600 disabled:opacity-50 text-white font-bold rounded-xl flex items-center gap-2 transition-all shadow-lg shadow-violet-500/20 ${notice.startsWith("Domínios salvos") && busy === null ? "pi-admin-save-glow" : ""}`}
               >
                 {busy === "domains" ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
                 Salvar domínios

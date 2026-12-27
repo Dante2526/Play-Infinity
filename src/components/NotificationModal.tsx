@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { motion } from 'motion/react';
+import { motion, useReducedMotion } from 'motion/react';
 import { 
   Bell, 
   X, 
@@ -54,6 +54,7 @@ export const NotificationModal: React.FC<NotificationModalProps> = ({
   onNavigateToCalendar
 }) => {
   const kidsProfile = useKidsProfile();
+  const reducedMotion = useReducedMotion();
   const [notifications, setNotifications] = useState<EpisodeNotification[]>([]);
   // Check-pop uma vez, só no episódio recém-marcado visto.
   const [justChecked, setJustChecked] = useState<{ id: string; nonce: number } | null>(null);
@@ -169,19 +170,19 @@ export const NotificationModal: React.FC<NotificationModalProps> = ({
   return (
     <motion.div 
       key="notification-backdrop"
-      initial={{ opacity: 0 }}
+      initial={reducedMotion ? false : { opacity: 0 }}
       animate={{ opacity: 1 }}
-      exit={{ opacity: 0 }}
-      transition={{ duration: 0.22, ease: "easeInOut" }}
+      exit={reducedMotion ? { opacity: 1 } : { opacity: 0 }}
+      transition={reducedMotion ? { duration: 0 } : { duration: 0.2, ease: "easeInOut" }}
       className="fixed inset-0 z-[100] flex items-center justify-center bg-black/80 backdrop-blur-md p-3 sm:p-4"
       onClick={onClose}
     >
       <motion.div 
         key="notification-card"
-            initial={{ opacity: 0, scale: 0.92, y: 16 }}
+            initial={reducedMotion ? false : { opacity: 0, scale: 0.92, y: 16 }}
             animate={{ opacity: 1, scale: 1, y: 0 }}
-            exit={{ opacity: 0, scale: 0.94, y: 14 }}
-            transition={{ 
+            exit={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.94, y: 14 }}
+            transition={reducedMotion ? { duration: 0 } : { 
               type: "spring", 
               damping: 26, 
               stiffness: 340,

@@ -39,6 +39,7 @@ import { resolveScrubPreview } from "./player/scrubThumbnails";
 import { enterPiP, getPipOwner, reportPlaying, clearPlayingSource, claimMediaSession, isMediaSessionOwner, releaseMediaSession } from "../utils/pipPlugin";
 import { decideBufferingStallAction, decidePendingPause, sanitizeMediaPosition, shouldHandlePipEvent, shouldPauseOnBackground, type PendingPause } from "../utils/playerShellState";
 import { markEpisodeWatched } from "../services/watchedEpisodes";
+import { prefersReducedMotion } from "../utils/playerExpandAnimation";
 import { SkinLockOverlay } from "./player/SkinLockOverlay";
 import { SkinTopBar } from "./player/SkinTopBar";
 import { SkinVoiceOverlays } from "./player/SkinVoiceOverlays";
@@ -740,6 +741,36 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   const [showSpeedMenu, setShowSpeedMenu] = useState<boolean>(false);
   const [showEpisodeDrawer, setShowEpisodeDrawer] = useState<boolean>(false);
   const [showAudioSubtitleModal, setShowAudioSubtitleModal] = useState<boolean>(false);
+  const [closingSkinOverlay, setClosingSkinOverlay] = useState<"speed" | "episodes" | "audio" | null>(null);
+  const overlayCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => () => {
+    if (overlayCloseTimerRef.current) clearTimeout(overlayCloseTimerRef.current);
+  }, []);
+  useEffect(() => {
+    if ((showSpeedMenu && closingSkinOverlay === "speed") ||
+        (showEpisodeDrawer && closingSkinOverlay === "episodes") ||
+        (showAudioSubtitleModal && closingSkinOverlay === "audio")) {
+      // Aberto: só limpa se não há timer de saída ativo.
+      if (!overlayCloseTimerRef.current) setClosingSkinOverlay(null);
+    }
+  }, [showSpeedMenu, showEpisodeDrawer, showAudioSubtitleModal, closingSkinOverlay]);
+  const requestCloseSkinOverlay = useCallback((which: "speed" | "episodes" | "audio", applyClose: () => void) => {
+    if (overlayCloseTimerRef.current) {
+      clearTimeout(overlayCloseTimerRef.current);
+      overlayCloseTimerRef.current = null;
+    }
+    if (prefersReducedMotion()) {
+      setClosingSkinOverlay(null);
+      applyClose();
+      return;
+    }
+    setClosingSkinOverlay(which);
+    overlayCloseTimerRef.current = setTimeout(() => {
+      overlayCloseTimerRef.current = null;
+      setClosingSkinOverlay((cur) => (cur === which ? null : cur));
+      applyClose();
+    }, 180);
+  }, []);
   const selectedServerBtnRef = useRef<HTMLButtonElement | null>(null);
   const activeDrawerEpisodeRef = useRef<HTMLButtonElement | null>(null);
 
@@ -3859,6 +3890,8 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
       <SpeedMenu
         showSpeedMenu={showSpeedMenu}
         setShowSpeedMenu={setShowSpeedMenu}
+        isClosing={closingSkinOverlay === "speed"}
+        onRequestClose={() => requestCloseSkinOverlay("speed", () => setShowSpeedMenu(false))}
         playerStatus={playerStatus}
         handlePlaybackRate={handlePlaybackRate}
         autoSkipIntro={isSeries && canControlTransport ? autoSkipIntroEnabled : undefined}
@@ -3868,6 +3901,8 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
       <EpisodeDrawer
         showEpisodeDrawer={showEpisodeDrawer}
         setShowEpisodeDrawer={setShowEpisodeDrawer}
+        isClosing={closingSkinOverlay === "episodes"}
+        onRequestClose={() => requestCloseSkinOverlay("episodes", () => setShowEpisodeDrawer(false))}
         availableSeasons={availableSeasons}
         onSeasonEpisodeChange={onSeasonChange ? (s, e) => { if (!canControlTransport) return; setShowEpisodeDrawer(false); flushProgressRef.current(); onSeasonChange(s, e); } : undefined}
         tmdbId={tmdbId}
@@ -3883,6 +3918,8 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
       <AudioSubtitleModal
         showAudioSubtitleModal={showAudioSubtitleModal}
         setShowAudioSubtitleModal={setShowAudioSubtitleModal}
+        isClosing={closingSkinOverlay === "audio"}
+        onRequestClose={() => requestCloseSkinOverlay("audio", () => setShowAudioSubtitleModal(false))}
         displayAudioServers={displayAudioServers}
         serversLoading={serversLoading}
         activeServerKey={activeServerKey}

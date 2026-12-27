@@ -872,6 +872,10 @@ html.pi-high-contrast *:focus-visible {
 .pi-site-drawer-in { animation: pi-site-drawer-in 0.34s cubic-bezier(0.22,1,0.36,1) backwards; }
 @keyframes pi-site-modal-out { from { opacity: 1; translate: 0 0; scale: 1; } to { opacity: 0; translate: 0 16px; scale: 0.97; } }
 .pi-site-modal-out { animation: pi-site-modal-out 0.18s ease-in both; pointer-events: none; }
+@keyframes pi-site-backdrop-out { from { opacity: 1; } to { opacity: 0; } }
+.pi-site-backdrop-out { animation: pi-site-backdrop-out 0.18s ease-in both; pointer-events: none; }
+@keyframes pi-site-drawer-right-out { from { opacity: 1; translate: 0 0; } to { opacity: 0; translate: 28px 0; } }
+.pi-site-drawer-right-out { animation: pi-site-drawer-right-out 0.18s ease-in both; pointer-events: none; }
 @keyframes pi-site-toast-out { from { opacity: 1; translate: 0 0; } to { opacity: 0; translate: 0 14px; scale: 0.97; } }
 .pi-site-toast-out { animation: pi-site-toast-out 0.2s ease-in both; pointer-events: none; }
 @keyframes pi-site-bell-swing { 0%,100% { rotate: 0deg; } 20% { rotate: 16deg; } 40% { rotate: -12deg; } 60% { rotate: 8deg; } 80% { rotate: -4deg; } }
@@ -887,7 +891,8 @@ html.pi-high-contrast *:focus-visible {
   .pi-site-page-in, .pi-site-row-in, .pi-site-card-in, .pi-site-hero-in,
   .pi-site-content-in, .pi-site-empty-in, .pi-site-remove-exit,
   .pi-site-check-pop, .pi-site-fav-pop, .pi-site-chip-pop, .pi-site-skeleton,
-  .pi-site-drawer-in, .pi-site-modal-out, .pi-site-toast-out,
+  .pi-site-drawer-in, .pi-site-modal-out, .pi-site-backdrop-out,
+  .pi-site-drawer-right-out, .pi-site-toast-out,
   .pi-site-bell-swing, .pi-site-badge-pop, .pi-site-plan-pop,
   .pi-site-progress-flash { animation: none; }
 }

@@ -21,6 +21,8 @@ import type { SubtitleScaleMode } from "../../utils/subtitleSync";
 interface AudioSubtitleModalProps {
   showAudioSubtitleModal: boolean;
   setShowAudioSubtitleModal: React.Dispatch<React.SetStateAction<boolean>>;
+  isClosing?: boolean;
+  onRequestClose?: () => void;
   displayAudioServers: NonNullable<NetflixPlayerSkinProps['serversList']>;
   serversLoading?: boolean;
   activeServerKey: string;
@@ -57,6 +59,8 @@ interface AudioSubtitleModalProps {
 export const AudioSubtitleModal = React.memo(function AudioSubtitleModal({
   showAudioSubtitleModal,
   setShowAudioSubtitleModal,
+  isClosing = false,
+  onRequestClose,
   displayAudioServers,
   serversLoading = false,
   activeServerKey,
@@ -88,11 +92,12 @@ export const AudioSubtitleModal = React.memo(function AudioSubtitleModal({
   // visível, mas a troca fica desabilitada com explicação —
   // clique no-op silencioso parecia botão quebrado.
   const serverChangeDisabled = watchPartyGuest || !onServerChange;
+  const closeModal = onRequestClose ?? (() => setShowAudioSubtitleModal(false));
   // Escape/Voltar TV fecha só este modal (trap gerenciado), nunca o player.
   useFocusTrap(dialogRef, {
     active: showAudioSubtitleModal,
     initialFocus: selectedServerBtnRef.current ?? undefined,
-    onEscape: () => setShowAudioSubtitleModal(false),
+    onEscape: closeModal,
   });
   return (
     <>
@@ -103,9 +108,9 @@ export const AudioSubtitleModal = React.memo(function AudioSubtitleModal({
     <div
       onClick={(e) => {
         e.stopPropagation();
-        setShowAudioSubtitleModal(false);
+        closeModal();
       }}
-      className="absolute inset-0 z-50 bg-black/90 flex items-center justify-center p-4 [padding-top:max(1rem,env(safe-area-inset-top))] [padding-bottom:max(1rem,env(safe-area-inset-bottom))] [padding-left:max(1rem,env(safe-area-inset-left))] [padding-right:max(1rem,env(safe-area-inset-right))] animate-in fade-in duration-200 pointer-events-auto motion-reduce:animate-none"
+      className={`absolute inset-0 z-50 bg-black/90 flex items-center justify-center p-4 [padding-top:max(1rem,env(safe-area-inset-top))] [padding-bottom:max(1rem,env(safe-area-inset-bottom))] [padding-left:max(1rem,env(safe-area-inset-left))] [padding-right:max(1rem,env(safe-area-inset-right))] ${isClosing ? "pi-site-backdrop-out" : "animate-in fade-in duration-200"} pointer-events-auto motion-reduce:animate-none`}
     >
       <div
         ref={dialogRef}
@@ -113,7 +118,7 @@ export const AudioSubtitleModal = React.memo(function AudioSubtitleModal({
         aria-modal="true"
         aria-label="Áudio, servidor e legendas"
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-sm sm:max-w-lg bg-[#161616] border border-neutral-800 rounded-2xl p-4 sm:p-5 shadow-2xl text-white space-y-3 sm:space-y-4 animate-in zoom-in-95 duration-200 pointer-events-auto max-h-[90%] overflow-y-auto motion-reduce:animate-none"
+        className={`w-full max-w-sm sm:max-w-lg bg-[#161616] border border-neutral-800 rounded-2xl p-4 sm:p-5 shadow-2xl text-white space-y-3 sm:space-y-4 ${isClosing ? "pi-site-modal-out" : "animate-in zoom-in-95 duration-200"} pointer-events-auto max-h-[90%] overflow-y-auto motion-reduce:animate-none`}
       >
         {/* Cabeçalho */}
         <div className="flex items-center justify-between border-b border-neutral-800 pb-2 sm:pb-3">
@@ -127,7 +132,7 @@ export const AudioSubtitleModal = React.memo(function AudioSubtitleModal({
             </div>
           </div>
           <button
-            onClick={() => setShowAudioSubtitleModal(false)}
+            onClick={closeModal}
             aria-label="Fechar áudio e legendas"
             className="min-h-[44px] min-w-[44px] flex items-center justify-center p-1.5 rounded-full hover:bg-neutral-800 text-neutral-400 hover:text-white transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 focus-visible:ring-offset-2 focus-visible:ring-offset-black"
             title="Fechar"

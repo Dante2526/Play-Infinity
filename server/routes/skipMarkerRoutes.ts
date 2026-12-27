@@ -34,9 +34,11 @@ function parseQuery(req: { query: Record<string, unknown> }): SkipMarkerQuery | 
 
 router.get("/api/skip-markers/aniskip", async (req, res) => {
   const query = parseQuery(req);
-  const segments = query ? await skipMarkerSources.fetchAniSkipSegments(query).catch(() => []) : [];
-  res.setHeader("Cache-Control", "public, max-age=3600");
-  return res.json({ segments });
+  const result = query
+    ? await skipMarkerSources.fetchAniSkipResult(query).catch(() => ({ segments: [], transient: true }))
+    : { segments: [], transient: false };
+  res.setHeader("Cache-Control", result.transient ? "no-store" : "public, max-age=3600");
+  return res.json({ segments: result.segments });
 });
 
 router.get("/api/skip-markers/introhater", async (req, res) => {
@@ -45,20 +47,20 @@ router.get("/api/skip-markers/introhater", async (req, res) => {
   const episode = Number(req.query.episode);
   const valid = /^tt\d+$/.test(imdbId) && Number.isInteger(season) && season >= 1
     && Number.isInteger(episode) && episode >= 1;
-  const segments = valid
-    ? await skipMarkerSources.fetchIntroHaterSegments({ imdbId, season, episode }).catch(() => [])
-    : [];
-  res.setHeader("Cache-Control", "public, max-age=3600");
-  return res.json({ segments });
+  const result = valid
+    ? await skipMarkerSources.fetchIntroHaterResult({ imdbId, season, episode }).catch(() => ({ segments: [], transient: true }))
+    : { segments: [], transient: false };
+  res.setHeader("Cache-Control", result.transient ? "no-store" : "public, max-age=3600");
+  return res.json({ segments: result.segments });
 });
 
 router.get("/api/skip-markers/publicmetadb", async (req, res) => {
   const query = parseQuery(req);
-  const segments = query
-    ? await skipMarkerSources.fetchPublicMetaDbSegments(query).catch(() => [])
-    : [];
-  res.setHeader("Cache-Control", "public, max-age=3600");
-  return res.json({ segments });
+  const result = query
+    ? await skipMarkerSources.fetchPublicMetaDbResult(query).catch(() => ({ segments: [], transient: true }))
+    : { segments: [], transient: false };
+  res.setHeader("Cache-Control", result.transient ? "no-store" : "public, max-age=3600");
+  return res.json({ segments: result.segments });
 });
 
 export default router;

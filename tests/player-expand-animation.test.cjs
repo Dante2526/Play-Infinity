@@ -65,19 +65,20 @@ test('só transform/opacity via WAAPI, will-change temporário, reduced-motion',
   assert.ok(!/width|height|top|left|padding/.test(keyframes));
 });
 
-test('fullscreen nativo não recebe FLIP manual (sem dupla animação)', () => {
-  assert.match(modal, /willUseNativeFullscreen/);
-  assert.match(modal, /expanding && willUseNativeFullscreen\(\)/);
-  assert.match(modal, /collapsing && Boolean\(prev\?\.fullscreen/);
-  assert.match(modal, /!nativeInvolved/);
+test('FLIP universal cobre PC/Web, Mini-Player <-> Tela Cheia e retarget no resize', () => {
+  assert.doesNotMatch(modal, /willUseNativeFullscreen/);
+  assert.match(modal, /const miniTransition = prev !== null && prev\.mini !== isMiniPlayer;/);
+  assert.match(modal, /const shouldMorph = expanding \|\| collapsing \|\| miniTransition;/);
+  assert.match(modal, /animateFlipFrom\(stage, visualRect, remainingMs\)/);
+  assert.match(modal, /Boolean\(isOpen && autoFullscreen\)/);
 });
 
-test('mini/PiP fora do FLIP e cleanup em fechar/resize/desmontar', () => {
-  assert.match(modal, /!prev\.mini && !isMiniPlayer && !prev\.pip && !isNativePiP/);
+test('PiP nativo fora do FLIP e cleanup em fechar/resize/desmontar', () => {
+  assert.match(modal, /!prev\.pip && !isNativePiP/);
   // Cleanup do FLIP dentro do fechar (após invalidar epoch/startup em
   // voo — a ordem entre eles não importa, o cancel tem que existir).
   assert.match(modal, /const handleCloseModal = \(\) => \{[\s\S]{0,500}?cancelExpandAnimation\(\);/);
-  assert.match(modal, /window\.addEventListener\("resize", cancel\)/);
+  assert.match(modal, /window\.addEventListener\("resize", onResize\)/);
   assert.match(modal, /window\.addEventListener\("orientationchange", cancel\)/);
   assert.match(modal, /expandAnimationRef\.current\?\.cancel\(\)/);
 });

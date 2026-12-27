@@ -10,6 +10,8 @@ import {
 } from "lucide-react";
 import { adminFetch } from "../../services/adminApi";
 import { ConfirmModal } from "../ConfirmModal";
+import { adminStaggerDelayMs } from "../../utils/adminAnimations";
+import { useAdminExitGhosts } from "./useAdminExitGhosts";
 
 /**
  * Biblioteca HQ própria: upload de capítulo (CBZ/CBR/PDF) pelo admin.
@@ -199,6 +201,18 @@ export function AdminHqLibrary() {
   };
 
   const tools = status?.stats.tools;
+  const chapters = status?.chapters ?? [];
+  const { ghosts: chapterGhosts, ghostIds: chapterGhostIds } = useAdminExitGhosts(chapters);
+  const displayedChapters = React.useMemo(() => {
+    if (chapterGhosts.length === 0) return chapters;
+    const merged = [...chapters];
+    [...chapterGhosts].sort((a, b) => a.index - b.index).forEach(({ item, index }) => {
+      if (!merged.some((c) => c.id === item.id)) {
+        merged.splice(Math.min(index, merged.length), 0, item);
+      }
+    });
+    return merged;
+  }, [chapters, chapterGhosts]);
   return (
     <div className="mt-6 rounded-[28px] border border-white/10 bg-[#1c1c1e]/60 p-6 shadow-xl backdrop-blur-xl animate-fade-in sm:p-8">
       <div className="mb-6 flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
@@ -225,13 +239,13 @@ export function AdminHqLibrary() {
       </div>
 
       {error && (
-        <div className="mb-4 flex items-start gap-3 rounded-xl border border-red-500/20 bg-red-500/10 p-4 text-sm font-medium text-red-400">
+        <div key={error} className="mb-4 flex items-start gap-3 rounded-xl border border-red-500/20 bg-red-500/10 p-4 text-sm font-medium text-red-400 pi-admin-error-shake">
           <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0" />
           <p>{error}</p>
         </div>
       )}
       {notice && (
-        <div className="mb-4 flex items-start gap-3 rounded-xl border border-emerald-500/20 bg-emerald-500/10 p-4 text-sm font-medium text-emerald-300">
+        <div key={notice} className="mb-4 flex items-start gap-3 rounded-xl border border-emerald-500/20 bg-emerald-500/10 p-4 text-sm font-medium text-emerald-300 pi-admin-success-pop">
           <CheckCircle2 className="mt-0.5 h-5 w-5 shrink-0" />
           <p>{notice}</p>
         </div>
@@ -254,7 +268,7 @@ export function AdminHqLibrary() {
           <button
             key={preset.collectionKey}
             onClick={() => applyPreset(preset)}
-            className="rounded-full border border-violet-500/30 bg-violet-500/10 px-4 py-2 text-sm font-bold text-violet-200 transition hover:bg-violet-500/20"
+            className={`rounded-full border border-violet-500/30 bg-violet-500/10 px-4 py-2 text-sm font-bold text-violet-200 transition hover:bg-violet-500/20 ${collectionKey === preset.collectionKey ? "pi-admin-chip-pop ring-2 ring-violet-400/50" : ""}`}
           >
             {preset.label}
           </button>
@@ -307,7 +321,7 @@ export function AdminHqLibrary() {
       <button
         onClick={() => void upload()}
         disabled={!file || busy !== null}
-        className="mt-5 flex items-center gap-2 rounded-xl bg-violet-500 px-5 py-3 font-bold text-white shadow-lg shadow-violet-500/20 transition-all hover:bg-violet-600 disabled:opacity-50"
+        className={`mt-5 flex items-center gap-2 rounded-xl bg-violet-500 px-5 py-3 font-bold text-white shadow-lg shadow-violet-500/20 transition-all hover:bg-violet-600 disabled:opacity-50 ${notice.startsWith("Capítulo guardado") && busy === null ? "pi-admin-save-glow" : ""}`}
       >
         {busy === "upload" ? <Loader2 className="h-4 w-4 animate-spin" /> : <Upload className="h-4 w-4" />}
         Enviar capítulo pra biblioteca
@@ -318,13 +332,19 @@ export function AdminHqLibrary() {
           <BookOpen className="h-4 w-4 text-violet-300" /> Capítulos guardados
         </p>
         {loading && !status ? (
-          <p className="flex items-center gap-2 py-4 text-sm text-white/50">
-            <Loader2 className="h-4 w-4 animate-spin" /> Lendo biblioteca…
-          </p>
-        ) : status && status.chapters.length ? (
+          <div className="space-y-2 py-2" role="status" aria-label="Lendo biblioteca">
+            {[0, 1].map((i) => (
+              <div key={i} className="h-14 rounded-xl border border-white/10 bg-white/[0.02] pi-admin-skeleton" />
+            ))}
+          </div>
+        ) : status && displayedChapters.length ? (
           <div className="flex flex-col gap-2">
-            {status.chapters.map((chapter) => (
-              <div key={chapter.id} className="flex items-center justify-between gap-3 rounded-xl border border-white/10 bg-white/[0.02] px-4 py-3">
+            {displayedChapters.map((chapter, idx) => (
+              <div
+                key={chapter.id}
+                style={!chapterGhostIds.has(chapter.id) ? { animationDelay: `${adminStaggerDelayMs(idx)}ms` } : undefined}
+                className={`flex items-center justify-between gap-3 rounded-xl border border-white/10 bg-white/[0.02] px-4 py-3 ${chapterGhostIds.has(chapter.id) ? "pi-admin-delete-exit" : "pi-admin-row-in"}`}
+              >
                 <div className="min-w-0 text-sm">
                   <p className="truncate font-bold text-white">
                     {chapter.seriesName} — {chapter.chapterName}
@@ -347,7 +367,7 @@ export function AdminHqLibrary() {
             ))}
           </div>
         ) : (
-          <p className="rounded-xl border border-white/10 bg-white/[0.02] px-4 py-6 text-center text-sm text-white/45">
+          <p className="rounded-xl border border-white/10 bg-white/[0.02] px-4 py-6 text-center text-sm text-white/45 pi-admin-empty-in">
             Nenhum capítulo próprio ainda. Suba o primeiro CBZ/CBR/PDF acima.
           </p>
         )}

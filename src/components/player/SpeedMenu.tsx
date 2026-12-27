@@ -14,6 +14,8 @@ import type { NetflixPlayerStatus } from "../NetflixPlayerSkin";
 interface SpeedMenuProps {
   showSpeedMenu: boolean;
   setShowSpeedMenu: React.Dispatch<React.SetStateAction<boolean>>;
+  isClosing?: boolean;
+  onRequestClose?: () => void;
   playerStatus: NetflixPlayerStatus;
   handlePlaybackRate: (rate: number) => void;
   /** Pref "pular abertura/recap automaticamente" (só séries; ausente
@@ -25,15 +27,18 @@ interface SpeedMenuProps {
 export const SpeedMenu = React.memo(function SpeedMenu({
   showSpeedMenu,
   setShowSpeedMenu,
+  isClosing = false,
+  onRequestClose,
   playerStatus,
   handlePlaybackRate,
   autoSkipIntro,
   onAutoSkipIntroChange,
 }: SpeedMenuProps) {
   const dialogRef = useRef<HTMLDivElement | null>(null);
+  const closeMenu = onRequestClose ?? (() => setShowSpeedMenu(false));
   useFocusTrap(dialogRef, {
     active: showSpeedMenu,
-    onEscape: () => setShowSpeedMenu(false),
+    onEscape: closeMenu,
   });
   return (
     <>
@@ -44,9 +49,9 @@ export const SpeedMenu = React.memo(function SpeedMenu({
     <div
       onClick={(e) => {
         e.stopPropagation();
-        setShowSpeedMenu(false);
+        closeMenu();
       }}
-      className="absolute inset-0 z-50 bg-black/90 flex items-center justify-center p-4 [padding-bottom:max(1rem,env(safe-area-inset-bottom))] [padding-top:max(1rem,env(safe-area-inset-top))] animate-in fade-in duration-200 pointer-events-auto motion-reduce:animate-none"
+      className={`absolute inset-0 z-50 bg-black/90 flex items-center justify-center p-4 [padding-bottom:max(1rem,env(safe-area-inset-bottom))] [padding-top:max(1rem,env(safe-area-inset-top))] ${isClosing ? "pi-site-backdrop-out" : "animate-in fade-in duration-200"} pointer-events-auto motion-reduce:animate-none`}
     >
       <div
         ref={dialogRef}
@@ -54,7 +59,7 @@ export const SpeedMenu = React.memo(function SpeedMenu({
         aria-modal="true"
         aria-label="Velocidade de reprodução"
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-sm sm:max-w-md bg-[#161616] border border-neutral-800 rounded-2xl p-5 sm:p-6 shadow-2xl text-white space-y-5 animate-in zoom-in-95 duration-200 motion-reduce:animate-none"
+        className={`w-full max-w-sm sm:max-w-md bg-[#161616] border border-neutral-800 rounded-2xl p-5 sm:p-6 shadow-2xl text-white space-y-5 ${isClosing ? "pi-site-modal-out" : "animate-in zoom-in-95 duration-200"} motion-reduce:animate-none`}
       >
         {/* Cabeçalho */}
         <div className="flex items-center justify-between border-b border-neutral-800 pb-3">
@@ -68,7 +73,7 @@ export const SpeedMenu = React.memo(function SpeedMenu({
             </div>
           </div>
           <button
-            onClick={() => setShowSpeedMenu(false)}
+            onClick={closeMenu}
             aria-label="Fechar velocidade de reprodução"
             className="min-h-[44px] min-w-[44px] flex items-center justify-center p-1.5 rounded-full hover:bg-neutral-800 text-neutral-400 hover:text-white transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 focus-visible:ring-offset-2 focus-visible:ring-offset-black"
             title="Fechar"

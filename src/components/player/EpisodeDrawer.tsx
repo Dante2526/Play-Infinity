@@ -36,6 +36,8 @@ export interface EpisodeDrawerMeta {
 interface EpisodeDrawerProps {
   showEpisodeDrawer: boolean;
   setShowEpisodeDrawer: React.Dispatch<React.SetStateAction<boolean>>;
+  isClosing?: boolean;
+  onRequestClose?: () => void;
   availableSeasons: NetflixPlayerSkinProps["availableSeasons"];
   /** Commit temporada+episódio (único caminho que troca a reprodução). */
   onSeasonEpisodeChange?: (season: number, episode: number) => void;
@@ -69,6 +71,8 @@ function formatRuntime(meta?: EpisodeDrawerMeta): string | null {
 export const EpisodeDrawer = React.memo(function EpisodeDrawer({
   showEpisodeDrawer,
   setShowEpisodeDrawer,
+  isClosing = false,
+  onRequestClose,
   availableSeasons,
   onSeasonEpisodeChange,
   tmdbId,
@@ -133,10 +137,11 @@ export const EpisodeDrawer = React.memo(function EpisodeDrawer({
     });
     return () => cancelAnimationFrame(rafId);
   }, [showEpisodeDrawer, browseSeason, playingSeason, episode, activeDrawerEpisodeRef]);
+  const closeDrawer = onRequestClose ?? (() => setShowEpisodeDrawer(false));
   useFocusTrap(dialogRef, {
     active: showEpisodeDrawer,
     initialFocus: activeDrawerEpisodeRef.current ?? undefined,
-    onEscape: () => setShowEpisodeDrawer(false),
+    onEscape: closeDrawer,
   });
   if (!showEpisodeDrawer) return null;
 
@@ -264,9 +269,9 @@ export const EpisodeDrawer = React.memo(function EpisodeDrawer({
     <div
       onClick={(e) => {
         e.stopPropagation();
-        setShowEpisodeDrawer(false);
+        closeDrawer();
       }}
-      className="absolute inset-0 z-50 bg-black/90 flex justify-end p-2.5 sm:p-4 md:p-6 [padding-top:max(0.625rem,env(safe-area-inset-top))] [padding-bottom:max(0.625rem,env(safe-area-inset-bottom))] [padding-right:max(0.625rem,env(safe-area-inset-right))] animate-in fade-in duration-200 pointer-events-auto motion-reduce:animate-none"
+      className={`absolute inset-0 z-50 bg-black/90 flex justify-end p-2.5 sm:p-4 md:p-6 [padding-top:max(0.625rem,env(safe-area-inset-top))] [padding-bottom:max(0.625rem,env(safe-area-inset-bottom))] [padding-right:max(0.625rem,env(safe-area-inset-right))] ${isClosing ? "pi-site-backdrop-out" : "animate-in fade-in duration-200"} pointer-events-auto motion-reduce:animate-none`}
     >
       <div
         ref={dialogRef}
@@ -274,7 +279,7 @@ export const EpisodeDrawer = React.memo(function EpisodeDrawer({
         aria-modal="true"
         aria-label={`Episódios da temporada ${season}`}
         onClick={(e) => e.stopPropagation()}
-        className="w-full sm:w-96 h-full bg-[#141414] border border-neutral-800/90 rounded-2xl sm:rounded-3xl flex flex-col shadow-2xl overflow-hidden animate-in slide-in-from-right duration-250 pointer-events-auto motion-reduce:animate-none"
+        className={`w-full sm:w-96 h-full bg-[#141414] border border-neutral-800/90 rounded-2xl sm:rounded-3xl flex flex-col shadow-2xl overflow-hidden ${isClosing ? "pi-site-drawer-right-out" : "animate-in slide-in-from-right duration-250"} pointer-events-auto motion-reduce:animate-none`}
       >
         {/* Cabeçalho do Drawer */}
         <div className="p-4 sm:p-5 border-b border-neutral-800 flex items-start justify-between gap-2">
@@ -305,7 +310,7 @@ export const EpisodeDrawer = React.memo(function EpisodeDrawer({
             )}
           </div>
           <button
-            onClick={() => setShowEpisodeDrawer(false)}
+            onClick={closeDrawer}
             aria-label="Fechar episódios"
             className={`min-h-[44px] min-w-[44px] flex items-center justify-center p-2 text-neutral-400 hover:text-white rounded-full hover:bg-neutral-800 transition-colors cursor-pointer ${FOCUS} shrink-0`}
           >
@@ -314,7 +319,7 @@ export const EpisodeDrawer = React.memo(function EpisodeDrawer({
         </div>
 
         {/* Lista de Episódios */}
-        <div className="flex-1 overflow-y-auto p-4 space-y-2 custom-scrollbar" aria-busy={browseLoading || undefined}>
+        <div key={season} className="flex-1 overflow-y-auto p-4 space-y-2 custom-scrollbar pi-site-content-in" aria-busy={browseLoading || undefined}>
           {browsingOtherSeason && browseLoading && !(visibleEpisodes && visibleEpisodes.length > 0) ? (
             <div role="status" aria-label={`Carregando episódios da temporada ${season}`} className="space-y-2">
               {Array.from({ length: 6 }, (_, i) => (

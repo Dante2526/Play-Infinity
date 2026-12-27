@@ -28,7 +28,9 @@ export function ReportBugModal({
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [success, setSuccess] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [isClosing, setIsClosing] = useState(false);
   const successTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // Geração do formulário: reset/troca de título invalida um submit em
   // andamento (o sucesso dele não pode pousar no formulário novo).
   const formGenRef = useRef(0);
@@ -51,10 +53,21 @@ export function ReportBugModal({
   useEffect(() => () => {
     if (successTimerRef.current) clearTimeout(successTimerRef.current);
   }, []);
+  useEffect(() => () => {
+    if (closeTimerRef.current) clearTimeout(closeTimerRef.current);
+  }, []);
   // Abrir em outro título/episódio = formulário novo, mesmo se o pai
   // fechou programaticamente sem passar pelo handleClose.
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen) {
+      setIsClosing(false);
+      if (closeTimerRef.current) {
+        clearTimeout(closeTimerRef.current);
+        closeTimerRef.current = null;
+      }
+      return;
+    }
+    setIsClosing(false);
     const identity = `${mediaId}|${episodeInfo || ''}`;
     if (lastIdentityRef.current !== identity) {
       lastIdentityRef.current = identity;
@@ -67,13 +80,24 @@ export function ReportBugModal({
     // Voltar durante o envio não fecha (X/Cancelar já são disabled):
     // fechar aqui deixava o sucesso/timer pousarem na reabertura.
     if (isSubmitting) return;
+    if (isClosing) return;
     if (success) {
       resetForm();
     } else {
       if (successTimerRef.current) clearTimeout(successTimerRef.current);
       successTimerRef.current = null;
     }
-    onClose();
+    if (typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
+      onClose();
+      return;
+    }
+    setIsClosing(true);
+    if (closeTimerRef.current) clearTimeout(closeTimerRef.current);
+    closeTimerRef.current = setTimeout(() => {
+      closeTimerRef.current = null;
+      setIsClosing(false);
+      onClose();
+    }, 180);
   };
   // Voltar fecha só o report, não a tela/player atrás.
   useBackInterceptor(isOpen, handleClose);
@@ -180,8 +204,8 @@ export function ReportBugModal({
   };
 
   return createPortal(
-    <div className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/80 backdrop-blur-md p-4 animate-in fade-in duration-300 motion-reduce:animate-none">
-      <div className="bg-[#0a0a0a]/90 backdrop-blur-3xl border border-white/10 rounded-3xl max-w-md w-full p-6 sm:p-8 relative overflow-hidden shadow-[0_0_50px_-12px_rgba(239,68,68,0.2)] animate-in zoom-in-95 duration-300 motion-reduce:animate-none">
+    <div className={`fixed inset-0 z-[9999] flex items-center justify-center bg-black/80 backdrop-blur-md p-4 ${isClosing ? "pi-site-backdrop-out" : "animate-in fade-in duration-300"} motion-reduce:animate-none`}>
+      <div className={`bg-[#0a0a0a]/90 backdrop-blur-3xl border border-white/10 rounded-3xl max-w-md w-full p-6 sm:p-8 relative overflow-hidden shadow-[0_0_50px_-12px_rgba(239,68,68,0.2)] ${isClosing ? "pi-site-modal-out" : "animate-in zoom-in-95 duration-300"} motion-reduce:animate-none`}>
         <div className="absolute top-0 left-0 w-full h-1 bg-gradient-to-r from-red-600 to-orange-500"></div>
         
         <button

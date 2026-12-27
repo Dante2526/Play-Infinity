@@ -13,6 +13,7 @@ import { scrollWithinContainer } from '../../utils/scrollWithinContainer';
 interface LiveChannelDrawerProps {
   channel: LiveChannel;
   allChannels: LiveChannel[];
+  isClosing?: boolean;
   onClose: () => void;
   onSelectChannel: (channel: LiveChannel) => void;
 }
@@ -22,6 +23,7 @@ const DRAWER_WINDOW = 80;
 export const LiveChannelDrawer: React.FC<LiveChannelDrawerProps> = ({
   channel,
   allChannels,
+  isClosing = false,
   onClose,
   onSelectChannel,
 }) => {
@@ -65,7 +67,7 @@ export const LiveChannelDrawer: React.FC<LiveChannelDrawerProps> = ({
   return (
     <>
 {/* GAVETA LATERAL DE CANAIS RÁPIDA (QUICK CHANNEL SWITCHER) */}
-<div className="absolute top-16 right-4 md:right-6 bottom-20 w-80 max-w-[85vw] bg-black/95 border border-white/10 rounded-2xl p-3 z-40 flex flex-col shadow-2xl overflow-hidden animate-in fade-in slide-in-from-right-4 duration-200">
+<div className={`absolute top-16 right-4 md:right-6 bottom-20 w-80 max-w-[85vw] bg-black/95 border border-white/10 rounded-2xl p-3 z-40 flex flex-col shadow-2xl overflow-hidden ${isClosing ? 'pi-site-drawer-right-out' : 'animate-in fade-in slide-in-from-right-4 duration-200'}`}>
   <div className="flex items-center justify-between pb-2 mb-2 border-b border-white/10">
     <h4 className="text-white font-bold text-xs uppercase tracking-wider flex items-center gap-1.5">
       <Tv className="w-3.5 h-3.5 text-orange-500" /> Trocar de Canal

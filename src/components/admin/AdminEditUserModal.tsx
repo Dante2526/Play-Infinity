@@ -505,12 +505,39 @@ export function AdminEditUserModal({ controller }: { controller: AdminEditUserCo
     handleSaveEdit,
   } = controller;
 
+  const [closingEdit, setClosingEdit] = React.useState(false);
+  const closeEditTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+  React.useEffect(() => () => {
+    if (closeEditTimerRef.current) clearTimeout(closeEditTimerRef.current);
+  }, []);
+  React.useEffect(() => {
+    setClosingEdit(false);
+    if (closeEditTimerRef.current) {
+      clearTimeout(closeEditTimerRef.current);
+      closeEditTimerRef.current = null;
+    }
+  }, [editingUser]);
+  const closeEditModal = () => {
+    if (closingEdit) return;
+    if (typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) {
+      setEditingUser(null);
+      return;
+    }
+    setClosingEdit(true);
+    if (closeEditTimerRef.current) clearTimeout(closeEditTimerRef.current);
+    closeEditTimerRef.current = setTimeout(() => {
+      closeEditTimerRef.current = null;
+      setClosingEdit(false);
+      setEditingUser(null);
+    }, 180);
+  };
+
   return (
     <>
       {/* Modal de Edição de Credenciais */}
       {editingUser && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-2.5 sm:p-4 bg-black/80 backdrop-blur-md animate-fade-in">
-          <div className="bg-[#1c1c1e] border border-white/10 rounded-2xl p-3.5 sm:p-5 max-w-md w-full shadow-2xl relative flex flex-col pi-admin-modal-in max-h-[85dvh] sm:max-h-[90vh]">
+        <div className={`fixed inset-0 z-50 flex items-center justify-center p-2.5 sm:p-4 bg-black/80 backdrop-blur-md ${closingEdit ? "pi-admin-backdrop-out" : "animate-fade-in"}`}>
+          <div className={`bg-[#1c1c1e] border border-white/10 rounded-2xl p-3.5 sm:p-5 max-w-md w-full shadow-2xl relative flex flex-col ${closingEdit ? "pi-admin-modal-out" : "pi-admin-modal-in"} max-h-[85dvh] sm:max-h-[90vh]`}>
             {/* Cabeçalho do Modal */}
             <div className="flex items-center justify-between gap-2 mb-2.5 shrink-0">
               <div className="flex items-center gap-2.5 min-w-0">
@@ -524,7 +551,7 @@ export function AdminEditUserModal({ controller }: { controller: AdminEditUserCo
               </div>
               <button
                 type="button"
-                onClick={() => setEditingUser(null)}
+                onClick={closeEditModal}
                 className="p-1.5 text-white/40 hover:text-white hover:bg-white/10 rounded-full transition-colors shrink-0"
               >
                 <X className="w-5 h-5" />
@@ -925,7 +952,7 @@ export function AdminEditUserModal({ controller }: { controller: AdminEditUserCo
               <div className="flex items-center justify-end gap-2 pt-3 mt-3 border-t border-white/10 shrink-0">
                 <button
                   type="button"
-                  onClick={() => setEditingUser(null)}
+                  onClick={closeEditModal}
                   className="px-3.5 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 text-white/70 hover:text-white text-xs font-semibold transition-colors"
                 >
                   Cancelar

@@ -7,7 +7,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 
 const root = path.join(__dirname, "..");
-const css = fs.readFileSync(path.join(root, "src/index.css"), "utf8");
+const css = fs.readFileSync(path.join(root, "src/index.css"), "utf8").replace(/\r\n/g, "\n");
 
 function srcFiles(dir) {
   return fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) => {

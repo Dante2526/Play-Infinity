@@ -8,7 +8,7 @@ import { prewarmProviderForServerKey, triggerNextEpisodePrewarm } from "../servi
 import { buildTransitionTelemetry, canConsumePrepared, decideNextEpisodePreload, remainingSeconds, shouldAttemptPrepare, PREPARE_RENEW_MS, resolveTransitionResumeSeconds, shouldDiscardPrepared, shouldStartCountdown, nextSeekBackStreak, isSeekBackConfirmed, shouldFreezeCountdown, countdownSecondsForRemaining, shouldRearmDismissedCountdown, isInCredits, decideNextEpisodeInteraction, shouldAcceptEnded, shouldResendAdvanceAutoplayPlay, transitionCoverLabel, COUNTDOWN_LEAD_SECONDS, TRANSITION_TELEMETRY_EVENT, type PreparedNextStartup, type TransitionOutcome, type TransitionTrigger } from "../services/nextEpisodeTransition";
 import { fetchEpisodeSegments, readEpisodeSegmentsCache, type SkippableSegment } from "../services/creditsMarker";
 import { mergeSkipSegments, providerIntroSegment } from "../services/introSkip";
-import { mapSourceEpisodeToTmdb } from "../utils/tmdbSourceSeasonMapping.ts";
+import { mapSourceEpisodeToTmdb } from "../utils/tmdbSourceSeasonMapping";
 import { getSavedEpisodeResume, getItemPlayback, markExplicitRestartIntent, savePlaybackProgress, clearRemovedTitleSuppression } from "../services/playbackHistory";
 import {
   classifyPendingSeekTick,
@@ -60,7 +60,7 @@ import { buildPlayerServers, withSaimoSessionParam, type PlayerServerItem } from
 import { isCurrentPlayerMessageSource, waitForPlayerLookup } from "../utils/playerFrameMessages";
 import { loadPlayerPrefs, updatePlayerPrefs, normalizePlaybackRate, resolveReconnectServerKey, createSlowConnectionState, observeSlowConnection, tickSlowConnection, introSkipSeconds, nextEpisodeTarget, AUTOPLAY_COUNTDOWN_SECONDS, type PlayerPrefs, type IntroMarker } from "../utils/playerPrefs";
 import { getOfflineEpisodeIndex, markDownloadIncompatible } from "../services/downloadService";
-import { animateFlipFrom, animatePlayerEntrance, type FlipRect } from "../utils/playerExpandAnimation";
+import { animateFlipFrom, animatePlayerEntrance, animatePlayerExit, PLAYER_EXPAND_DURATION_MS, PLAYER_EXIT_DURATION_MS, prefersReducedMotion, type FlipRect } from "../utils/playerExpandAnimation";
 import {
   markEpisodeWatched
 } from "../services/watchedEpisodes";
@@ -582,9 +582,9 @@ export function VideoPlayerModal({
     skipIntro: boolean;
   } | null>(null);
 
-  // Fullscreen & Widescreen state tracking
+  // Fullscreen & Widescreen state tracking (inicia já expandido em autoFullscreen p/ evitar flash de card pequeno)
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
-  const [isWidescreen, setIsWidescreen] = useState<boolean>(false);
+  const [isWidescreen, setIsWidescreen] = useState<boolean>(() => Boolean(isOpen && autoFullscreen));
   const [nativeFsPending, setNativeFsPending] = useState<boolean>(false);
   const [isRotated, setIsRotated] = useState<boolean>(false);
   const isExpanded = isFullscreen || isWidescreen;
@@ -666,7 +666,14 @@ export function VideoPlayerModal({
   const stageRef = useRef<HTMLDivElement>(null);
   const cardRef = useRef<HTMLDivElement>(null);
   const expandAnimationRef = useRef<Animation | null>(null);
+  const expandStartedAtRef = useRef<number>(0);
   const entranceAnimationRef = useRef<Animation | null>(null);
+  const exitAnimationRef = useRef<Animation | null>(null);
+  const closeExitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const skipExitAnimOnceRef = useRef<boolean>(false);
+  const prevViewportLandscapeRef = useRef<boolean>(
+    typeof window !== "undefined" ? window.innerWidth > window.innerHeight : true,
+  );
   const [isExpandAnimating, setIsExpandAnimating] = useState<boolean>(false);
   // Layout assentado anterior (rect sem transform) pra inversão do FLIP.
   const prevStageLayoutRef = useRef<{ expanded: boolean; fullscreen: boolean; mini: boolean; pip: boolean; rect: FlipRect } | null>(null);
@@ -679,37 +686,26 @@ export function VideoPlayerModal({
     setIsExpandAnimating(false);
   }, []);
 
-  // Fullscreen nativo do navegador já anima a transição: FLIP manual por
-  // cima seria dupla animação. Capacitor/SmartTV/sem FS usam widescreen
-  // interno — aí o FLIP é quem suaviza.
-  const willUseNativeFullscreen = useCallback((): boolean => {
-    if (Capacitor.isNativePlatform() || isSmartTvDevice) return false;
-    if (typeof document === "undefined") return false;
-    if ((document as any).fullscreenEnabled === false) return false;
-    const elem = document.documentElement as any;
-    return Boolean(elem.requestFullscreen || elem.webkitRequestFullscreen || elem.mozRequestFullScreen || elem.msRequestFullscreen);
-  }, [isSmartTvDevice]);
-
-  // Expandir/recolher: layout final já aplicado neste layout effect;
-  // inverte com transform a partir do rect anterior e anima até a
-  // identidade. Mini player e PiP nativo têm transições próprias.
+  // Expandir/recolher e Mini-Player <-> Tela Cheia/Card: layout final já
+  // aplicado neste layout effect; inverte com transform a partir do rect
+  // anterior e anima até a identidade no compositor (inclusive no PC/Web,
+  // onde requestFullscreen no documentElement não animava a caixa do palco).
   useLayoutEffect(() => {
     if (!isOpen || !stageRef.current) return;
     const stage = stageRef.current;
     const prev = prevStageLayoutRef.current;
     const expanding = isExpanded && prev !== null && !prev.expanded;
     const collapsing = !isExpanded && prev !== null && prev.expanded;
-    const nativeInvolved =
-      (expanding && willUseNativeFullscreen()) ||
-      (collapsing && Boolean(prev?.fullscreen || isFullscreen || document.fullscreenElement));
+    const miniTransition = prev !== null && prev.mini !== isMiniPlayer;
+    const shouldMorph = expanding || collapsing || miniTransition;
     // Alternar de novo no meio: o First do novo FLIP e o rect VISUAL
     // atual (com transform da animacao em curso), nao o layout assentado
     // anterior — usar o assentado fazia o palco saltar p/ ele e animar
     // de la. Captura antes de cancelar (cancelar apaga o transform).
-    const visualFirstRect = prev && (expanding || collapsing) && expandAnimationRef.current
+    const visualFirstRect = prev && shouldMorph && expandAnimationRef.current
       ? (() => { const r = stage.getBoundingClientRect(); return { left: r.left, top: r.top, width: r.width, height: r.height }; })()
       : null;
-    if (prev && (expanding || collapsing)) {
+    if (prev && shouldMorph) {
       entranceAnimationRef.current?.cancel();
       entranceAnimationRef.current = null;
       expandAnimationRef.current?.cancel();
@@ -718,13 +714,13 @@ export function VideoPlayerModal({
     // Rect do layout final, ainda sem transform da nova animação.
     const finalRect = stage.getBoundingClientRect();
     if (
-      prev && (expanding || collapsing) &&
-      !prev.mini && !isMiniPlayer && !prev.pip && !isNativePiP &&
-      !nativeInvolved
+      prev && shouldMorph &&
+      !prev.pip && !isNativePiP
     ) {
       const animation = animateFlipFrom(stage, visualFirstRect ?? prev.rect);
       if (animation) {
         expandAnimationRef.current = animation;
+        expandStartedAtRef.current = Date.now();
         setIsExpandAnimating(true);
         const settle = () => {
           if (expandAnimationRef.current === animation) {
@@ -735,7 +731,7 @@ export function VideoPlayerModal({
         animation.addEventListener("finish", settle, { once: true });
         animation.addEventListener("cancel", settle, { once: true });
       }
-    } else if (prev && (prev.mini !== isMiniPlayer || prev.pip !== isNativePiP)) {
+    } else if (prev && prev.pip !== isNativePiP) {
       cancelExpandAnimation();
     }
     prevStageLayoutRef.current = {
@@ -745,10 +741,18 @@ export function VideoPlayerModal({
       pip: isNativePiP,
       rect: { left: finalRect.left, top: finalRect.top, width: finalRect.width, height: finalRect.height },
     };
-  }, [isOpen, isExpanded, isFullscreen, isMiniPlayer, isNativePiP, willUseNativeFullscreen, cancelExpandAnimation]);
+  }, [isOpen, isExpanded, isFullscreen, isMiniPlayer, isNativePiP, cancelExpandAnimation]);
 
-  // Abertura: entrada scale/opacity no card (sem slide/layout).
+  // Abertura: entrada scale/opacity no card (ou no palco em autoFullscreen,
+  // já marcando isWidescreen antes do 1º paint p/ eliminar piscada card->tela cheia).
   useLayoutEffect(() => {
+    if (closeExitTimerRef.current) {
+      clearTimeout(closeExitTimerRef.current);
+      closeExitTimerRef.current = null;
+    }
+    exitAnimationRef.current?.cancel();
+    exitAnimationRef.current = null;
+    miniContainerRef.current?.classList.remove("pi-site-backdrop-out");
     if (!isOpen) {
       entranceAnimationRef.current?.cancel();
       entranceAnimationRef.current = null;
@@ -756,15 +760,24 @@ export function VideoPlayerModal({
       prevStageLayoutRef.current = null;
       return;
     }
-    if (cardRef.current && !isExpanded && !isMiniPlayer && !isNativePiP) {
-      entranceAnimationRef.current = animatePlayerEntrance(cardRef.current);
+    if (autoFullscreen && !isExpanded && !isMiniPlayer && !isNativePiP) {
+      setIsWidescreen(true);
+    }
+    const entranceTarget = (autoFullscreen || isExpanded) ? stageRef.current : cardRef.current;
+    if (entranceTarget && !isMiniPlayer && !isNativePiP) {
+      if (entranceTarget === cardRef.current) {
+        entranceAnimationRef.current = animatePlayerEntrance(cardRef.current);
+      } else {
+        entranceAnimationRef.current = animatePlayerEntrance(entranceTarget);
+      }
     }
     // Só na abertura; isExpanded/mini/PiP aqui são os do primeiro render.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen]);
 
-  // Resize/rotação (ex.: orientation lock do Capacitor concluindo no
-  // meio) invalida os rects do FLIP: cancela e assenta no layout final.
+  // Resize/rotação: rotação de eixo cancela e assenta; já o resize de
+  // barras do navegador durante requestFullscreen/exitFullscreen faz
+  // retarget suave do rect visual atual até o novo viewport final.
   useEffect(() => {
     if (!isOpen) return;
     const cancel = () => {
@@ -779,10 +792,47 @@ export function VideoPlayerModal({
         prevStageLayoutRef.current = { ...prevLayout, rect: { left: r.left, top: r.top, width: r.width, height: r.height } };
       }
     };
-    window.addEventListener("resize", cancel);
+    const onResize = () => {
+      const nowLandscape = window.innerWidth > window.innerHeight;
+      const axisFlipped = nowLandscape !== prevViewportLandscapeRef.current;
+      prevViewportLandscapeRef.current = nowLandscape;
+      const activeAnim = expandAnimationRef.current;
+      const stage = stageRef.current;
+      if (!axisFlipped && activeAnim && stage) {
+        const vr = stage.getBoundingClientRect();
+        const visualRect: FlipRect = { left: vr.left, top: vr.top, width: vr.width, height: vr.height };
+        activeAnim.cancel();
+        expandAnimationRef.current = null;
+        const settled = stage.getBoundingClientRect();
+        const prevLayout = prevStageLayoutRef.current;
+        if (prevLayout) {
+          prevStageLayoutRef.current = {
+            ...prevLayout,
+            rect: { left: settled.left, top: settled.top, width: settled.width, height: settled.height },
+          };
+        }
+        const remainingMs = Math.max(90, PLAYER_EXPAND_DURATION_MS - (Date.now() - expandStartedAtRef.current));
+        const retargeted = animateFlipFrom(stage, visualRect, remainingMs);
+        if (retargeted) {
+          expandAnimationRef.current = retargeted;
+          setIsExpandAnimating(true);
+          const settle = () => {
+            if (expandAnimationRef.current === retargeted) {
+              expandAnimationRef.current = null;
+              setIsExpandAnimating(false);
+            }
+          };
+          retargeted.addEventListener("finish", settle, { once: true });
+          retargeted.addEventListener("cancel", settle, { once: true });
+          return;
+        }
+      }
+      cancel();
+    };
+    window.addEventListener("resize", onResize);
     window.addEventListener("orientationchange", cancel);
     return () => {
-      window.removeEventListener("resize", cancel);
+      window.removeEventListener("resize", onResize);
       window.removeEventListener("orientationchange", cancel);
     };
   }, [isOpen, cancelExpandAnimation]);
@@ -791,6 +841,8 @@ export function VideoPlayerModal({
   useEffect(() => () => {
     expandAnimationRef.current?.cancel();
     entranceAnimationRef.current?.cancel();
+    exitAnimationRef.current?.cancel();
+    if (closeExitTimerRef.current) clearTimeout(closeExitTimerRef.current);
   }, []);
 
   const [showStageControls, setShowStageControls] = useState<boolean>(false);
@@ -5876,6 +5928,8 @@ export function VideoPlayerModal({
     cancelExpandAnimation();
     entranceAnimationRef.current?.cancel();
     entranceAnimationRef.current = null;
+    const immediate = skipExitAnimOnceRef.current;
+    skipExitAnimOnceRef.current = false;
     const hasFS = !!(
       document.fullscreenElement ||
       (document as any).webkitFullscreenElement ||
@@ -5904,13 +5958,34 @@ export function VideoPlayerModal({
         (screen.orientation as any).unlock();
       } catch (e) { console.warn("Silenced error:", e); }
     }
-    setNativeFsPending(false);
-    setIsWidescreen(false);
-    setIsRotated(false);
-    setIsMiniPlayer(false);
-    setMiniPosition(null);
-    setIsDragging(false);
-    onClose();
+    const exitTarget = isExpandedRef.current ? stageRef.current : cardRef.current;
+    // Para o áudio/iframe imediatamente em 0ms enquanto o container encena a saída curta.
+    setActiveIframeUrl(null);
+    if (localVideoRef.current) {
+      try { localVideoRef.current.pause(); } catch {}
+    }
+    const finishClose = () => {
+      setNativeFsPending(false);
+      setIsWidescreen(false);
+      setIsRotated(false);
+      setIsMiniPlayer(false);
+      setMiniPosition(null);
+      setIsDragging(false);
+      onClose();
+    };
+    if (!immediate && !isNativePiPRef.current && !prefersReducedMotion() && exitTarget) {
+      if (closeExitTimerRef.current) return;
+      miniContainerRef.current?.classList.add("pi-site-backdrop-out");
+      exitAnimationRef.current = animatePlayerExit(exitTarget);
+      closeExitTimerRef.current = setTimeout(() => {
+        closeExitTimerRef.current = null;
+        exitAnimationRef.current = null;
+        miniContainerRef.current?.classList.remove("pi-site-backdrop-out");
+        finishClose();
+      }, PLAYER_EXIT_DURATION_MS);
+      return;
+    }
+    finishClose();
   };
 
   // Troca de perfil durante o play (mini-player + troca rápida, outra
@@ -5925,6 +6000,7 @@ export function VideoPlayerModal({
     if (!isOpen) return;
     const onProfileChanged = () => {
       if (readActiveProfileId() !== sessionProfileIdRef.current) {
+        skipExitAnimOnceRef.current = true;
         handleCloseModalRef.current();
         return;
       }
@@ -5934,6 +6010,7 @@ export function VideoPlayerModal({
       // Criança -> adulto só atualiza a sessão (nada fica mais restrito).
       const kind = readActiveProfileKind();
       if (sessionProfileKindRef.current === "adult" && kind === "kids") {
+        skipExitAnimOnceRef.current = true;
         handleCloseModalRef.current();
         return;
       }
