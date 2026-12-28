@@ -953,6 +953,61 @@ const paymentActionLimiter = rateLimit({
 // de pagamento sem teto por IP (spam de assinaturas/cobranças).
 // Retry da sincronização do desconto de indicação na entrada do app:
 // aplica crédito pendente / restaura valor cheio se um PUT anterior falhou.
+// Resolução do indicador no SERVIDOR (Admin SDK): as regras do
+// Firestore só deixam ler o próprio doc, então a busca do cliente em
+// usuarios de terceiros sempre tomava permission-denied e nenhuma
+// indicação de cliente comum vinculava linhagem. Retorna só o mínimo
+// público da linhagem — nunca e-mail nem dado do indicador.
+router.post("/api/referral/resolve", paymentActionLimiter, async (req, res) => {
+  try {
+    const authenticated = await authenticatePaymentUser(req);
+    if (!authenticated) {
+      return res.status(401).json({ success: false, error: "Acesso não autorizado: Você precisa estar logado." });
+    }
+    const db = getAdminDb();
+    if (!db) return res.status(503).json({ success: false, error: "Banco de dados indisponível." });
+    const code = typeof req.body?.code === "string" ? req.body.code.trim().toLowerCase() : "";
+    if (!code || code.length > 128) return res.json({ success: true, referrer: null });
+    const pick = (snap: any) => {
+      if (!snap?.exists) return null;
+      const d = snap.data() || {};
+      return {
+        id: snap.id,
+        name: String(d.nome || d.name || d.displayName || "Amigo").slice(0, 120),
+        referralCode: typeof d.referralCode === "string" ? d.referralCode : code,
+        rootReferrer: typeof d.rootReferrer === "string" ? d.rootReferrer : null,
+        rootReferrerName: typeof d.rootReferrerName === "string" ? d.rootReferrerName.slice(0, 120) : null,
+        referralLevel: typeof d.referralLevel === "number" ? d.referralLevel : 0,
+        referralChain: Array.isArray(d.referralChain)
+          ? d.referralChain.filter((x: any) => typeof x === "string").slice(0, 100)
+          : [],
+      };
+    };
+    let referrer: any = null;
+    for (const coll of ["usuarios", "users"]) {
+      const byCode = await db.collection(coll).where("referralCode", "==", code).limit(1).get();
+      if (!byCode.empty) { referrer = pick(byCode.docs[0]); break; }
+    }
+    if (!referrer && code.includes("@")) {
+      for (const coll of ["usuarios", "users"]) {
+        const byEmail = await db.collection(coll).where("email", "==", code).limit(1).get();
+        if (!byEmail.empty) { referrer = pick(byEmail.docs[0]); break; }
+      }
+    }
+    if (!referrer) {
+      for (const coll of ["usuarios", "users"]) {
+        const byId = await db.collection(coll).doc(code).get();
+        if (byId.exists) { referrer = pick(byId); break; }
+      }
+    }
+    if (referrer && referrer.id === authenticated.userId) referrer = null;
+    return res.json({ success: true, referrer });
+  } catch (err: any) {
+    console.error("[ReferralResolve] Erro ao resolver indicador:", err);
+    return res.status(500).json({ success: false, error: "Não foi possível resolver a indicação agora." });
+  }
+});
+
 router.post("/api/referral/sync", paymentActionLimiter, async (req, res) => {
   try {
     const authenticated = await authenticatePaymentUser(req);
@@ -963,7 +1018,17 @@ router.post("/api/referral/sync", paymentActionLimiter, async (req, res) => {
     if (!db) return res.status(503).json({ success: false, error: "Banco de dados indisponível." });
     await syncReferralDiscountBilling(db, authenticated.userId).catch(() => {});
     const summary = await refreshReferralDiscountSummary(db, authenticated.userId).catch(() => null);
-    return res.json({ success: true, summary });
+    // Contador da rede no servidor: query do cliente em usuarios de
+    // terceiros é negada pelas regras (contador ficava 0 p/ comum).
+    let referredFriendsCount: number | null = null;
+    try {
+      const [a, b] = await Promise.all([
+        db.collection("usuarios").where("rootReferrer", "==", authenticated.userId).count().get(),
+        db.collection("users").where("rootReferrer", "==", authenticated.userId).count().get(),
+      ]);
+      referredFriendsCount = Number(a.data().count || 0) + Number(b.data().count || 0);
+    } catch { referredFriendsCount = null; }
+    return res.json({ success: true, summary, referredFriendsCount });
   } catch (err: any) {
     console.error("[ReferralDiscount] Erro na sincronização:", err);
     return res.status(500).json({ success: false, error: "Não foi possível sincronizar o desconto agora." });

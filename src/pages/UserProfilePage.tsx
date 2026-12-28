@@ -147,7 +147,7 @@ import { Gift, Share2, Copy as CopyIcon } from "lucide-react";
 import { auth, db } from "../services/firebase";
 import { registerOwnPassword } from "../services/passwordVaultClient";
 import { unregisterDeviceSession } from "../services/deviceSessionService";
-import { doc, getDoc, updateDoc, collection, query, where, getDocs } from "firebase/firestore";
+import { doc, getDoc, updateDoc } from "firebase/firestore";
 import { signOut, updatePassword, reauthenticateWithCredential, EmailAuthProvider, updateProfile } from "firebase/auth";
 
 const GEEK_AVATARS = [
@@ -449,20 +449,14 @@ export function UserProfilePage({
       
       let vitalicio = false;
 
-      // 1. Verifica se o e-mail consta na coleção 'administradores'
-      if (user.email) {
-        try {
-          const adminQ = query(
-            collection(db, "administradores"),
-            where("email", "==", user.email)
-          );
-          const adminSnap = await getDocs(adminQ);
-          if (!adminSnap.empty) {
-            vitalicio = true;
-          }
-        } catch (adminErr) {
-          console.warn("Verificação de administradores:", adminErr);
-        }
+      // 1. Admin pelo próprio doc (mesmo critério do isAdmin() das
+      // regras): query por e-mail em administradores era negada p/
+      // todo não-admin.
+      try {
+        const adminSnap = await getDoc(doc(db, "administradores", user.uid));
+        if (adminSnap.exists()) vitalicio = true;
+      } catch (adminErr) {
+        console.warn("Verificação de administradores:", adminErr);
       }
 
       // 2. Consulta o documento do usuário
@@ -482,10 +476,21 @@ export function UserProfilePage({
             try { updateDoc(doc(db, "usuarios", user.uid), { referralCode: myRef }).catch(() => {}); } catch(e){}
           }
 
-          // Busca total de amigos na rede deste usuário
+          // Total de amigos na rede vem do servidor (query do cliente
+          // em usuarios de terceiros é negada pelas regras).
           try {
-            const refQ = query(collection(db, "usuarios"), where("rootReferrer", "==", user.uid));
-            getDocs(refQ).then(refSnap => setReferredFriendsCount(refSnap.size)).catch(() => {});
+            const token = await user.getIdToken().catch(() => null);
+            if (token) {
+              fetch("/api/referral/sync", {
+                method: "POST",
+                headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+                body: "{}",
+              }).then((r) => r.json()).then((data) => {
+                if (typeof data?.referredFriendsCount === "number") {
+                  setReferredFriendsCount(data.referredFriendsCount);
+                }
+              }).catch(() => {});
+            }
           } catch (e) {}
 
           // Sincroniza nome

@@ -210,7 +210,7 @@ export function AuthModal({ isOpen, onClose, isDismissible = true }: AuthModalPr
 
           if (refCode) {
             try {
-              const referrer = await resolveReferrerData(refCode);
+              const referrer = await resolveReferrerData(refCode, await userCred.user.getIdToken().catch(() => undefined));
               if (referrer && referrer.id !== userCred.user.uid) {
                 lineage = computeReferralLineage(referrer);
               }

@@ -3,8 +3,7 @@
  * Gerencia captura na URL, persistência e genealogia no Firestore.
  */
 
-import { collection, query, where, getDocs, doc, getDoc } from "firebase/firestore";
-import { db } from "./firebase";
+import { auth } from "./firebase";
 import {
   extractReferralCode,
   generateReferralCode,
@@ -216,69 +215,38 @@ export interface ReferrerInfo {
 }
 
 /**
- * Localiza no Firestore o usuário correspondente ao código de indicação.
- * Procura primeiro por referralCode, depois por id direto ou e-mail.
+ * Localiza o indicador pelo SERVIDOR (/api/referral/resolve): as
+ * regras do Firestore só deixam ler o próprio doc — a busca direta em
+ * usuarios de terceiros tomava permission-denied e a linhagem nunca
+ * vinculava p/ cliente comum. Resposta mínima, sem e-mail.
  */
-export async function resolveReferrerData(code: string): Promise<ReferrerInfo | null> {
+export async function resolveReferrerData(code: string, idToken?: string): Promise<ReferrerInfo | null> {
   if (!code || !code.trim()) return null;
   const cleanCode = code.trim().toLowerCase();
-
   try {
-    // 1. Busca por campo referralCode
-    const q = query(collection(db, "usuarios"), where("referralCode", "==", cleanCode));
-    const snap = await getDocs(q);
-    if (!snap.empty) {
-      const docSnap = snap.docs[0];
-      const d = docSnap.data();
-      return {
-        id: docSnap.id,
-        name: d.nome || d.name || d.displayName || d.email || "Amigo",
-        email: d.email || "",
-        referralCode: d.referralCode || cleanCode,
-        rootReferrer: d.rootReferrer || null,
-        rootReferrerName: d.rootReferrerName || null,
-        referralLevel: typeof d.referralLevel === "number" ? d.referralLevel : 0,
-        referralChain: Array.isArray(d.referralChain) ? d.referralChain : []
-      };
-    }
-
-    // 2. Busca por e-mail exato
-    const qEmail = query(collection(db, "usuarios"), where("email", "==", cleanCode));
-    const snapEmail = await getDocs(qEmail);
-    if (!snapEmail.empty) {
-      const docSnap = snapEmail.docs[0];
-      const d = docSnap.data();
-      return {
-        id: docSnap.id,
-        name: d.nome || d.name || d.displayName || d.email || "Amigo",
-        email: d.email || "",
-        referralCode: d.referralCode || cleanCode,
-        rootReferrer: d.rootReferrer || null,
-        rootReferrerName: d.rootReferrerName || null,
-        referralLevel: typeof d.referralLevel === "number" ? d.referralLevel : 0,
-        referralChain: Array.isArray(d.referralChain) ? d.referralChain : []
-      };
-    }
-
-    // 3. Busca por documento com o ID direto
-    const docRef = doc(db, "usuarios", cleanCode);
-    const docSnap = await getDoc(docRef);
-    if (docSnap.exists()) {
-      const d = docSnap.data();
-      return {
-        id: docSnap.id,
-        name: d.nome || d.name || d.displayName || d.email || "Amigo",
-        email: d.email || "",
-        referralCode: d.referralCode || cleanCode,
-        rootReferrer: d.rootReferrer || null,
-        rootReferrerName: d.rootReferrerName || null,
-        referralLevel: typeof d.referralLevel === "number" ? d.referralLevel : 0,
-        referralChain: Array.isArray(d.referralChain) ? d.referralChain : []
-      };
-    }
+    const token = idToken || (await auth.currentUser?.getIdToken().catch(() => null));
+    if (!token) return null;
+    const res = await fetch("/api/referral/resolve", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ code: cleanCode }),
+    });
+    if (!res.ok) return null;
+    const data = await res.json().catch(() => null);
+    const r = data?.referrer;
+    if (!r || typeof r.id !== "string" || !r.id) return null;
+    return {
+      id: r.id,
+      name: typeof r.name === "string" && r.name ? r.name : "Amigo",
+      email: "",
+      referralCode: typeof r.referralCode === "string" ? r.referralCode : cleanCode,
+      rootReferrer: typeof r.rootReferrer === "string" ? r.rootReferrer : null,
+      rootReferrerName: typeof r.rootReferrerName === "string" ? r.rootReferrerName : null,
+      referralLevel: typeof r.referralLevel === "number" ? r.referralLevel : 0,
+      referralChain: Array.isArray(r.referralChain) ? r.referralChain : [],
+    };
   } catch (err) {
-    console.warn("[Referral] Falha ao resolver indicador no Firestore:", err);
+    console.warn("[Referral] Falha ao resolver indicador no servidor:", err);
+    return null;
   }
-
-  return null;
 }

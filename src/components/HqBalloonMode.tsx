@@ -1,6 +1,6 @@
 import React from "react";
 import { ChevronLeft, ChevronRight, X } from "lucide-react";
-import { balloonMaskFromPixels, balloonTapZone, enhanceBalloonPixels, paintBalloonOutline, sharpenBalloonPixels, type HqBalloon } from "../services/hqBalloonMode";
+import { balloonCropRect, balloonMaskCropTouch, balloonMaskFromPixels, balloonTapZone, enhanceBalloonPixels, initialBalloonCropGrow, paintBalloonOutline, sharpenBalloonPixels, type BalloonCropRect, type BalloonShapeMask, type HqBalloon } from "../services/hqBalloonMode";
 
 interface BalloonShapeImage {
   dataUrl: string;
@@ -36,42 +36,62 @@ function extractBalloonShape(src: string, balloon: HqBalloon): Promise<BalloonSh
       image.src = src;
     });
     if (!image.naturalWidth || !image.naturalHeight) return null;
-    // Folga em volta da caixa pra pontinha do balão não ficar cortada;
-    // a máscara depois recorta justo na forma.
-    const expandX = balloon.w * 0.1;
-    const expandY = balloon.h * 0.16;
-    const cropX = Math.max(0, balloon.x - expandX);
-    const cropY = Math.max(0, balloon.y - expandY);
-    const cropRight = Math.min(1, balloon.x + balloon.w + expandX);
-    const cropBottom = Math.min(1, balloon.y + balloon.h + expandY);
-    const sourceX = cropX * image.naturalWidth;
-    const sourceY = cropY * image.naturalHeight;
-    const sourceW = (cropRight - cropX) * image.naturalWidth;
-    const sourceH = (cropBottom - cropY) * image.naturalHeight;
-    if (sourceW < 24 || sourceH < 16) return null;
-    const scale = Math.min(1, 2000 / sourceW, 2000 / sourceH);
-    const width = Math.max(24, Math.round(sourceW * scale));
-    const height = Math.max(16, Math.round(sourceH * scale));
-    const canvas = document.createElement("canvas");
-    canvas.width = width;
-    canvas.height = height;
-    const context = canvas.getContext("2d", { willReadFrequently: true });
-    if (!context) return null;
-    context.drawImage(image, sourceX, sourceY, sourceW, sourceH, 0, 0, width, height);
-    const pixels = context.getImageData(0, 0, width, height);
-    // Lóbulo de cluster: clip da página vira clip do recorte.
-    const clip = balloon.clip
-      ? {
-          x0: ((balloon.clip.x0 - cropX) / (cropRight - cropX)) * width,
-          y0: ((balloon.clip.y0 - cropY) / (cropBottom - cropY)) * height,
-          x1: ((balloon.clip.x1 - cropX) / (cropRight - cropX)) * width,
-          y1: ((balloon.clip.y1 - cropY) / (cropBottom - cropY)) * height,
-        }
-      : null;
-    const mask = balloonMaskFromPixels(pixels.data, width, height, clip);
-    if (!mask) return null;
-    // Forma na resolução nativa com alfa aplicado e texto realçado
-    // ANTES de ampliar: nitidez depois do upscale só reforça borrão.
+    // Recorte em volta da caixa que CRESCE até a forma caber
+    // inteira: a pontinha passa bem da caixa do lóbulo e a folga
+    // fixa antiga cortava a pontinha reta (print do Near). Se a
+    // máscara encostar na borda do recorte, dobra a folga daquele
+    // lado e segmenta de novo, até caber ou acabar a página.
+    const grow = initialBalloonCropGrow(balloon);
+    let canvas: HTMLCanvasElement | null = null;
+    let mask: BalloonShapeMask | null = null;
+    let rect: BalloonCropRect = balloonCropRect(balloon, grow);
+    for (let attempt = 0; attempt < 6; attempt += 1) {
+      rect = balloonCropRect(balloon, grow);
+      const sourceX = rect.x0 * image.naturalWidth;
+      const sourceY = rect.y0 * image.naturalHeight;
+      const sourceW = (rect.x1 - rect.x0) * image.naturalWidth;
+      const sourceH = (rect.y1 - rect.y0) * image.naturalHeight;
+      if (sourceW < 24 || sourceH < 16) return null;
+      // Resolução nativa da fonte, sem reduzir: reduzir aqui é
+      // jogar fora pixel que o zoom precisa pra ler.
+      const scale = Math.min(1, 2600 / sourceW, 2600 / sourceH);
+      const width = Math.max(24, Math.round(sourceW * scale));
+      const height = Math.max(16, Math.round(sourceH * scale));
+      const attemptCanvas = document.createElement("canvas");
+      attemptCanvas.width = width;
+      attemptCanvas.height = height;
+      const context = attemptCanvas.getContext("2d", { willReadFrequently: true });
+      if (!context) return null;
+      context.imageSmoothingEnabled = true;
+      context.imageSmoothingQuality = "high";
+      context.drawImage(image, sourceX, sourceY, sourceW, sourceH, 0, 0, width, height);
+      const pixels = context.getImageData(0, 0, width, height);
+      // Lóbulo de cluster: clip da página vira clip do recorte.
+      const clip = balloon.clip
+        ? {
+            x0: ((balloon.clip.x0 - rect.x0) / (rect.x1 - rect.x0)) * width,
+            y0: ((balloon.clip.y0 - rect.y0) / (rect.y1 - rect.y0)) * height,
+            x1: ((balloon.clip.x1 - rect.x0) / (rect.x1 - rect.x0)) * width,
+            y1: ((balloon.clip.y1 - rect.y0) / (rect.y1 - rect.y0)) * height,
+          }
+        : null;
+      const attemptMask = balloonMaskFromPixels(pixels.data, width, height, clip);
+      if (!attemptMask) return null;
+      canvas = attemptCanvas;
+      mask = attemptMask;
+      const touch = balloonMaskCropTouch(attemptMask, width, height, rect, balloon.clip);
+      // Forma cobrindo quase o recorte todo é fundo, não pontinha:
+      // crescer mais só traria mais fundo.
+      const coversCrop = attemptMask.width * attemptMask.height > width * height * 0.92;
+      if (coversCrop || (!touch.left && !touch.right && !touch.top && !touch.bottom)) break;
+      if (touch.left) grow.left = grow.left * 2.2 + 0.02;
+      if (touch.right) grow.right = grow.right * 2.2 + 0.02;
+      if (touch.top) grow.top = grow.top * 2.2 + 0.02;
+      if (touch.bottom) grow.bottom = grow.bottom * 2.2 + 0.02;
+    }
+    if (!canvas || !mask) return null;
+    // Forma na resolução nativa com alfa aplicado, sem realce
+    // ainda: realce na nativa engrossa o borrão da fonte.
     const native = document.createElement("canvas");
     native.width = mask.width;
     native.height = mask.height;
@@ -82,11 +102,11 @@ function extractBalloonShape(src: string, balloon: HqBalloon): Promise<BalloonSh
     for (let i = 0; i < mask.alpha.length; i += 1) {
       nativePixels.data[i * 4 + 3] = Math.round((nativePixels.data[i * 4 + 3] * mask.alpha[i]) / 255);
     }
-    nativePixels.data.set(enhanceBalloonPixels(nativePixels.data, mask.width, mask.height));
     nativeContext.putImageData(nativePixels, 0, 0);
     // Amplia em passos de até 2x com suavização de alta qualidade
-    // até ~2000px (teto 5x): um salto só borra o texto.
-    const upscale = Math.min(5, Math.max(1, 2000 / mask.width));
+    // até ~2200px de largura (teto 6x e de altura, pra pontinha
+    // longa não virar canvas gigante): um salto só borra o texto.
+    const upscale = Math.min(6, Math.max(1, 2200 / mask.width, 1), Math.max(1, 2600 / mask.height));
     let current: HTMLCanvasElement = native;
     let remaining = upscale;
     while (remaining > 1.01) {
@@ -111,7 +131,11 @@ function extractBalloonShape(src: string, balloon: HqBalloon): Promise<BalloonSh
     if (!outputContext) return null;
     outputContext.drawImage(current, outlinePad, outlinePad);
     const shaped = outputContext.getImageData(0, 0, output.width, output.height);
-    shaped.data.set(sharpenBalloonPixels(shaped.data, output.width, output.height, 0.35));
+    // Tinta refeita na resolução final: fundo limpo, letra preta
+    // com borda curta e nítida. É aqui que a leitura ganha —
+    // realce na nativa só engrossava o borrão da fonte.
+    shaped.data.set(enhanceBalloonPixels(shaped.data, output.width, output.height));
+    shaped.data.set(sharpenBalloonPixels(shaped.data, output.width, output.height, 0.3));
     // Contorno preto seguindo o layout do balão (pedido do Near).
     shaped.data.set(paintBalloonOutline(shaped.data, output.width, output.height));
     outputContext.putImageData(shaped, 0, 0);

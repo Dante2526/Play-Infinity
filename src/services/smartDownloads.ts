@@ -458,8 +458,10 @@ export async function renewTravelItem(
             { audio: item.audio, quality: item.quality },
           );
     if (!info.available && !options?.manual) return false;
+    // Reler a fila: durante o await o usuário pode ter mexido nela;
+    // gravar o snapshot antigo apagava a mudança (lost update).
     saveTravelQueue(
-      queue.map((q) =>
+      getTravelQueue().map((q) =>
         q.id === id
           ? {
               ...q,
@@ -482,7 +484,7 @@ export async function renewTravelItem(
   const started = await startDownloadFor(item, { manual: options?.manual === true });
   if (started) {
     saveTravelQueue(
-      queue.map((q) =>
+      getTravelQueue().map((q) =>
         q.id === id
           ? { ...q, readyAt: undefined, expiresAt: undefined, warnedAt: undefined, renewedAt: now }
           : q,

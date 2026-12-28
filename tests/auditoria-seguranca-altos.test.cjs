@@ -33,7 +33,9 @@ function sliceBetween(src, startMarker, endMarker) {
 // ---------------------------------------------------------------- 4
 test('4a. payments: usuarios/users só dentro de resolveUserRef (nenhuma escrita direta sombreando legado)', () => {
   const occurrences = payments.match(/collection\(["'](?:usuarios|users)["']\)/g) || [];
-  assert.equal(occurrences.length, 2, 'só as 2 refs de resolveUserRef podem citar as coleções');
+  assert.equal(occurrences.length, 4, 'resolveUserRef (2) + count() de leitura da rede de indicação (2)');
+  assert.equal((payments.match(/\.where\("rootReferrer"[^)]*\)\.count\(\)\.get\(\)/g) || []).length, 2,
+    'refs extras são só count() de leitura, sem escrita');
   const resolver = sliceBetween(payments, 'export async function resolveUserRef', 'export const PAID_ASAAS_STATUSES');
   assert.match(resolver, /collection\("usuarios"\)/);
   assert.match(resolver, /collection\("users"\)/);

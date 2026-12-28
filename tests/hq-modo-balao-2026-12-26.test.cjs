@@ -146,7 +146,7 @@ test('fiação: zonas sem botões no zoom, reorganizar nas configurações', () 
   assert.match(component, /nativePixels\.data\[i \* 4 \+ 3\] = Math\.round\(\(nativePixels\.data\[i \* 4 \+ 3\] \* mask\.alpha\[i\]\) \/ 255\)/, 'alfa da máscara aplicado: fora do balão transparente');
   assert.match(component, /imageSmoothingQuality = "high"/, 'ampliação com suavização de alta qualidade');
   assert.match(component, /sharpenBalloonPixels\(shaped\.data/, 'nitidez no balão ampliado');
-  assert.match(component, /2000 \/ mask\.width/, 'amplia até ~2000px: fonte pequena não borra no zoom');
+  assert.match(component, /2200 \/ mask\.width/, 'amplia até ~2200px: fonte pequena não borra no zoom');
   assert.match(component, /drop-shadow-/, 'sombra segue a forma do balão');
   assert.match(component, /\[border-radius:50%\]/, 'fallback elipse, nunca retângulo da página');
   assert.match(component, /Ordem dos balões/, 'painel reorganizar');
@@ -449,7 +449,9 @@ test('zoom: contorno preto na forma, realce de texto e máscara de caixa colorid
   assert.equal(enhanced[3], 255, 'alfa intocado');
 
   const component = read('src/components/HqBalloonMode.tsx');
-  assert.match(component, /enhanceBalloonPixels\(nativePixels\.data/, 'realce na resolução nativa, antes de ampliar');
+  assert.match(component, /enhanceBalloonPixels\(shaped\.data/, 'tinta refeita na resolução final, depois de ampliar');
+  assert.doesNotMatch(component, /enhanceBalloonPixels\(nativePixels\.data/, 'realce na nativa engrossava o borrão');
+  assert.match(component, /balloonMaskCropTouch/, 'recorte cresce até a pontinha caber');
   assert.match(component, /paintBalloonOutline\(shaped\.data/, 'contorno preto no balão ampliado');
   assert.match(component, /remaining > 1\.01/, 'ampliação em passos de até 2x');
   assert.match(component, /balloonMaskFromPixels\(pixels\.data, width, height, clip\)/, 'clip do lóbulo na máscara');
@@ -476,4 +478,79 @@ test('máscara: caixa amarela no centro vence vizinho branco maior', async () =>
   assert.equal(alphaAt(180,115), 255, 'centro amarelo visível');
   assert.equal(alphaAt(118,78), 255, 'canto da caixa amarela não cortado');
   assert.equal(alphaAt(320,120), 0, 'vizinho branco fora da forma');
+});
+
+test('pontinha longa não corta: recorte cresce até a forma caber (print 2026-12-27)', async () => {
+  const balloon = await loadBalloon();
+  // Página sintética: balão pequeno com pontinha descendo mais de
+  // 2 alturas de balão (o caso do print: corte reto embaixo).
+  const W = 600; const H = 900;
+  const page = new Uint8ClampedArray(W * H * 4);
+  const set = (x, y, r, g, b) => { const i = (y * W + x) * 4; page[i]=r; page[i+1]=g; page[i+2]=b; page[i+3]=255; };
+  for (let y=0;y<H;y+=1) for (let x=0;x<W;x+=1) set(x,y,60,100,160);
+  // Corpo do balão: elipse cx300 cy200 rx90 ry45 com contorno.
+  for (let y=140;y<=260;y+=1) for (let x=195;x<=405;x+=1) {
+    const outer=((x-300)/94)**2+((y-200)/49)**2;
+    const inner=((x-300)/90)**2+((y-200)/45)**2;
+    if (outer<=1&&inner>1) set(x,y,10,10,10); else if (inner<=1) set(x,y,252,252,250);
+  }
+  // Pontinha: triângulo branco com contorno de y=240 até y=430.
+  for (let y=240;y<=430;y+=1) {
+    const half = Math.max(1, 26*(430-y)/190);
+    for (let x=Math.round(300-half-3);x<=Math.round(300+half+3);x+=1) {
+      if (Math.abs(x-300)<=half) set(x,y,252,252,250); else set(x,y,10,10,10);
+    }
+  }
+  for (let y=185;y<=215;y+=6) for (let x=250;x<=350;x+=1) set(x,y,20,20,20);
+  // Caixa do lóbulo = só o corpo (a pontinha fica fora dela).
+  const lobe = { id:'lobe', x:210/W, y:155/H, w:180/W, h:90/H };
+  const grow = balloon.initialBalloonCropGrow(lobe);
+  let mask = null; let rect = null; let attempts = 0;
+  for (; attempts < 6; attempts += 1) {
+    rect = balloon.balloonCropRect(lobe, grow);
+    const cw = Math.round((rect.x1-rect.x0)*W); const ch = Math.round((rect.y1-rect.y0)*H);
+    const crop = new Uint8ClampedArray(cw*ch*4);
+    for (let y=0;y<ch;y+=1) for (let x=0;x<cw;x+=1) {
+      const sx=Math.round(rect.x0*W)+x; const sy=Math.round(rect.y0*H)+y;
+      const si=(sy*W+sx)*4; const di=(y*cw+x)*4;
+      crop[di]=page[si]; crop[di+1]=page[si+1]; crop[di+2]=page[si+2]; crop[di+3]=255;
+    }
+    mask = balloon.balloonMaskFromPixels(crop, cw, ch);
+    assert.ok(mask, 'máscara extraída');
+    const touch = balloon.balloonMaskCropTouch(mask, cw, ch, rect, null);
+    if (!touch.left && !touch.right && !touch.top && !touch.bottom) break;
+    if (touch.left) grow.left = grow.left*2.2+0.02;
+    if (touch.right) grow.right = grow.right*2.2+0.02;
+    if (touch.top) grow.top = grow.top*2.2+0.02;
+    if (touch.bottom) grow.bottom = grow.bottom*2.2+0.02;
+  }
+  assert.ok(attempts >= 1, 'recorte precisou crescer pra pontinha');
+  const maskBottomPageY = (rect.y0*H) + mask.y + mask.height;
+  assert.ok(maskBottomPageY >= 425, `pontinha inteira na forma (fundo em ${maskBottomPageY}, ponta em 430)`);
+  // Clip do lóbulo é corte intencional: não pede crescimento.
+  const clippedTouch = balloon.balloonMaskCropTouch(
+    { x: 10, y: 10, width: 50, height: 88 }, 100, 100,
+    { x0: 0.2, y0: 0.2, x1: 0.8, y1: 0.6 },
+    { x0: 0, y0: 0, x1: 1, y1: 0.6 },
+  );
+  assert.equal(clippedTouch.bottom, false, 'clip não vira crescimento infinito');
+});
+
+test('tinta refeita: fundo limpo, letra preta, cor da caixa preservada', async () => {
+  const balloon = await loadBalloon();
+  const W = 90; const H = 30;
+  const data = new Uint8ClampedArray(W*H*4);
+  const set=(x,r,g,b)=>{const i=x*4;data[i]=r;data[i+1]=g;data[i+2]=b;data[i+3]=255;};
+  for (let x=0;x<W;x+=1) {
+    if (x<30) set(x,232,232,230);        // fundo do balão (cinza da fonte)
+    else if (x<45) set(x,150,150,150);   // borda borrada da letra
+    else if (x<60) set(x,70,70,70);      // núcleo da letra
+    else set(x,245,200,40);              // caixa amarela
+  }
+  const out = balloon.enhanceBalloonPixels(data, W, H);
+  assert.ok(out[5*4] > 245, 'fundo vira branco limpo');
+  assert.ok(out[52*4] < 25, 'núcleo da letra vira preto');
+  assert.ok(out[37*4] > 60 && out[37*4] < 200, 'borda mantém transição (sem serrilha dura)');
+  assert.ok(out[75*4] > 220 && out[75*4+2] < 80, 'amarelo da caixa preservado');
+  assert.equal(out[3], 255, 'alfa intocado');
 });

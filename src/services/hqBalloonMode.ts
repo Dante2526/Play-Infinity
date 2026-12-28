@@ -684,7 +684,10 @@ export function balloonMaskFromPixels(
       centerKindCounts[light[y * width + x]] += 1;
     }
   }
-  const centerKind = centerKindCounts.indexOf(Math.max(...centerKindCounts));
+  // Só entre os tipos de balão (1..3): texto denso no miolo (índice
+  // 0) não pode anular o tipo dominante e deixar vizinho vencer.
+  const centerKindMax = Math.max(centerKindCounts[1], centerKindCounts[2], centerKindCounts[3]);
+  const centerKind = centerKindMax > 0 ? centerKindCounts.indexOf(centerKindMax) : 0;
   const score = (component: Component) => {
     const cx = (component.minX + component.maxX) / 2;
     const cy = (component.minY + component.maxY) / 2;
@@ -838,27 +841,115 @@ export function sharpenBalloonPixels(
 }
 
 /**
- * Realce do texto no zoom: a página da fonte tem poucos pixels e
- * ampliar puro borra a letra. Níveis (preto mais preto, fundo do
- * balão mais limpo) + nitidez forte na resolução nativa, antes de
- * ampliar, devolvem o traço sem inventar detalhe. Alfa intocado.
+ * Realce do texto no zoom, aplicado na resolução FINAL (depois de
+ * ampliar): a página da fonte tem poucos pixels por balão e o
+ * realce na resolução nativa só engrossava o borrão (print do
+ * Near, 2026-12-27). Interior de balão é fundo claro + tinta:
+ * pixel pouco saturado passa por uma curva suave (smoothstep) na
+ * luminância — fundo vira branco limpo, núcleo da letra vira
+ * preto e a borda da letra ganha transição curta e nítida, como
+ * tinta refeita, sem inventar traço que a fonte não tem. Pixel
+ * saturado (caixa amarela/rosa, texto vermelho) mantém a cor, só
+ * com contraste leve. Alfa intocado.
  */
 export function enhanceBalloonPixels(
   data: Uint8ClampedArray,
   width: number,
   height: number,
 ): Uint8ClampedArray {
-  const leveled = new Uint8ClampedArray(data);
-  const blackPoint = 38;
-  const whitePoint = 240;
-  const scale = 255 / (whitePoint - blackPoint);
-  for (let i = 0; i < leveled.length; i += 4) {
-    if (leveled[i + 3] === 0) continue;
-    for (let channel = 0; channel < 3; channel += 1) {
-      leveled[i + channel] = Math.round((leveled[i + channel] - blackPoint) * scale);
+  const out = new Uint8ClampedArray(data);
+  if (width < 3 || height < 3 || data.length < width * height * 4) return out;
+  const inkLow = 82;
+  const inkHigh = 198;
+  for (let i = 0; i < out.length; i += 4) {
+    if (out[i + 3] === 0) continue;
+    const r = data[i];
+    const g = data[i + 1];
+    const b = data[i + 2];
+    const max = Math.max(r, g, b);
+    const min = Math.min(r, g, b);
+    if (max - min <= 64) {
+      const luminance = 0.299 * r + 0.587 * g + 0.114 * b;
+      let t = (luminance - inkLow) / (inkHigh - inkLow);
+      t = Math.min(1, Math.max(0, t));
+      t = t * t * (3 - 2 * t);
+      const value = Math.round(t * 255);
+      out[i] = value;
+      out[i + 1] = value;
+      out[i + 2] = value;
+    } else {
+      // Cor saturada: contraste leve em volta do meio, sem lavar
+      // o amarelo/rosa da caixa nem apagar o texto colorido.
+      for (let channel = 0; channel < 3; channel += 1) {
+        out[i + channel] = Math.round((data[i + channel] - 128) * 1.12 + 128);
+      }
     }
   }
-  return sharpenBalloonPixels(leveled, width, height, 1.5);
+  return out;
+}
+
+/** Recorte da página em volta do balão (frações 0..1). */
+export interface BalloonCropRect {
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+}
+
+/** Folga inicial do recorte por lado (frações da página). */
+export interface BalloonCropGrow {
+  left: number;
+  right: number;
+  top: number;
+  bottom: number;
+}
+
+/**
+ * Folga inicial generosa: a pontinha do balão costuma passar
+ * bem da caixa do lóbulo (no print do Near ela descia mais de
+ * uma altura de balão) e a folga antiga de 16% cortava a
+ * pontinha reta. Se mesmo assim a forma encostar na borda do
+ * recorte, quem extrai dobra a folga daquele lado e tenta de
+ * novo (balloonMaskCropTouch), até a forma caber inteira.
+ */
+export function initialBalloonCropGrow(balloon: HqBalloon): BalloonCropGrow {
+  return {
+    left: Math.max(balloon.w * 0.3, 0.03),
+    right: Math.max(balloon.w * 0.3, 0.03),
+    top: Math.max(balloon.h * 0.6, 0.04),
+    bottom: Math.max(balloon.h * 0.6, 0.04),
+  };
+}
+
+export function balloonCropRect(balloon: HqBalloon, grow: BalloonCropGrow): BalloonCropRect {
+  return {
+    x0: Math.max(0, balloon.x - grow.left),
+    y0: Math.max(0, balloon.y - grow.top),
+    x1: Math.min(1, balloon.x + balloon.w + grow.right),
+    y1: Math.min(1, balloon.y + balloon.h + grow.bottom),
+  };
+}
+
+/**
+ * Lados em que a forma encostou na borda do recorte e pode estar
+ * cortada (pontinha fora do recorte). Não conta borda da página
+ * (não há mais página pra mostrar) nem o clip do lóbulo (corte
+ * intencional na faixa dele).
+ */
+export function balloonMaskCropTouch(
+  mask: BalloonShapeMask,
+  cropWidth: number,
+  cropHeight: number,
+  rect: BalloonCropRect,
+  clip?: { x0: number; y0: number; x1: number; y1: number } | null,
+): { left: boolean; right: boolean; top: boolean; bottom: boolean } {
+  const edge = 2;
+  return {
+    left: mask.x <= edge && rect.x0 > 0.001 && !(clip && clip.x0 >= rect.x0 - 0.001),
+    right: mask.x + mask.width >= cropWidth - edge && rect.x1 < 0.999 && !(clip && clip.x1 <= rect.x1 + 0.001),
+    top: mask.y <= edge && rect.y0 > 0.001 && !(clip && clip.y0 >= rect.y0 - 0.001),
+    bottom: mask.y + mask.height >= cropHeight - edge && rect.y1 < 0.999 && !(clip && clip.y1 <= rect.y1 + 0.001),
+  };
 }
 
 /**
@@ -875,7 +966,7 @@ export function paintBalloonOutline(
 ): Uint8ClampedArray {
   const out = new Uint8ClampedArray(data);
   if (width < 8 || height < 8 || data.length < width * height * 4) return out;
-  const radius = outlineWidth ?? Math.min(6, Math.max(2, Math.round(Math.min(width, height) * 0.008)));
+  const radius = outlineWidth ?? Math.min(4, Math.max(2, Math.round(Math.min(width, height) * 0.005)));
   const shape = new Uint8Array(width * height);
   for (let i = 0; i < width * height; i += 1) {
     if (data[i * 4 + 3] >= 128) shape[i] = 1;

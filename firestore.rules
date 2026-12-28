@@ -41,7 +41,13 @@ service cloud.firestore {
         "rootReferrerName", "referralLevel", "referralChain", "referralStatus",
         // Continuar lendo HQ/mangá por perfil (+ tombstones de remoção):
         // o push cria o doc só com estes campos se ele ainda não existe.
-        "hqProgressoPorPerfil", "hqProgressoRemovidoPorPerfil"
+        "hqProgressoPorPerfil", "hqProgressoRemovidoPorPerfil",
+        // Favoritos/notificações: setDoc merge em doc ainda inexistente
+        // cai em create — sem estes campos o primeiro sync era negado.
+        "favoritosPorPerfil", "favoritosRemovidos", "favoritosTimestamps",
+        "favoritosTipos", "favoritosTodosPerfis", "favoritosRemovidosPorPerfil",
+        "favoritosTimestampsPorPerfil", "favoritosTiposPorPerfil",
+        "readNotifications", "readNotificationsPorPerfil"
       ];
       let keysOk = request.resource.data.keys().hasOnly(allowedKeys);
       let assinaturaOk = !("assinatura" in request.resource.data) || request.resource.data.assinatura == "INATIVA";
@@ -94,7 +100,31 @@ service cloud.firestore {
         && (!("hqProgressoRemovidoPorPerfil" in request.resource.data)
           || (request.resource.data.hqProgressoRemovidoPorPerfil is map
               && request.resource.data.hqProgressoRemovidoPorPerfil.size() <= 50));
-      return keysOk && assinaturaOk && tipoAcessoOk && priceOk && sourceOk && referralOk && hqOk;
+      let favOk =
+        (!("favoritos" in request.resource.data)
+          || (request.resource.data.favoritos is list && request.resource.data.favoritos.size() <= 5000))
+        && (!("favoritosTodosPerfis" in request.resource.data)
+          || (request.resource.data.favoritosTodosPerfis is list
+              && request.resource.data.favoritosTodosPerfis.size() <= 10000))
+        && (!("favoritosRemovidos" in request.resource.data)
+          || (request.resource.data.favoritosRemovidos is map && request.resource.data.favoritosRemovidos.size() <= 5000))
+        && (!("favoritosTimestamps" in request.resource.data)
+          || (request.resource.data.favoritosTimestamps is map && request.resource.data.favoritosTimestamps.size() <= 5000))
+        && (!("favoritosTipos" in request.resource.data)
+          || (request.resource.data.favoritosTipos is map && request.resource.data.favoritosTipos.size() <= 5000))
+        && (!("favoritosPorPerfil" in request.resource.data)
+          || (request.resource.data.favoritosPorPerfil is map && request.resource.data.favoritosPorPerfil.size() <= 50))
+        && (!("favoritosRemovidosPorPerfil" in request.resource.data)
+          || (request.resource.data.favoritosRemovidosPorPerfil is map && request.resource.data.favoritosRemovidosPorPerfil.size() <= 50))
+        && (!("favoritosTimestampsPorPerfil" in request.resource.data)
+          || (request.resource.data.favoritosTimestampsPorPerfil is map && request.resource.data.favoritosTimestampsPorPerfil.size() <= 50))
+        && (!("favoritosTiposPorPerfil" in request.resource.data)
+          || (request.resource.data.favoritosTiposPorPerfil is map && request.resource.data.favoritosTiposPorPerfil.size() <= 50))
+        && (!("readNotifications" in request.resource.data)
+          || (request.resource.data.readNotifications is list && request.resource.data.readNotifications.size() <= 2000))
+        && (!("readNotificationsPorPerfil" in request.resource.data)
+          || (request.resource.data.readNotificationsPorPerfil is map && request.resource.data.readNotificationsPorPerfil.size() <= 50));
+      return keysOk && assinaturaOk && tipoAcessoOk && priceOk && sourceOk && referralOk && hqOk && favOk;
     }
 
     function isSafeUpdate() {
@@ -119,7 +149,16 @@ service cloud.firestore {
         "notifPermission", "notifDecidedAt", "notifPermissionUpdatedAt", "notifPromptCount",
         "readNotifications", "referralCode",
         // Continuar lendo HQ/mangá por perfil (+ tombstones).
-        "hqProgressoPorPerfil", "hqProgressoRemovidoPorPerfil"
+        "hqProgressoPorPerfil", "hqProgressoRemovidoPorPerfil",
+        // Favoritos: tombstones/timestamps/tipos + união de perfis
+        // (sync real do cliente; sem eles TODO sync era negado) e
+        // notificações lidas por perfil secundário/Kids.
+        "favoritosRemovidos", "favoritosTimestamps", "favoritosTipos",
+        "favoritosTodosPerfis", "favoritosRemovidosPorPerfil",
+        "favoritosTimestampsPorPerfil", "favoritosTiposPorPerfil",
+        "readNotificationsPorPerfil",
+        // Legado: só p/ deleteField() de limpeza (validado abaixo).
+        "playbackHistory", "watchedEpisodes"
       ];
       let affectedKeys = request.resource.data.diff(resource.data).affectedKeys();
       let hasOnlyAllowed = affectedKeys.hasOnly(allowedKeys);
@@ -183,8 +222,37 @@ service cloud.firestore {
           || (request.resource.data.hqProgressoRemovidoPorPerfil is map
               && request.resource.data.hqProgressoRemovidoPorPerfil.size() <= 50));
 
+      // Favoritos/notificações por perfil: mapas/listas com teto.
+      let favOk =
+        (!affectedKeys.hasAny(["favoritos"])
+          || (request.resource.data.favoritos is list && request.resource.data.favoritos.size() <= 5000))
+        && (!affectedKeys.hasAny(["favoritosTodosPerfis"])
+          || (request.resource.data.favoritosTodosPerfis is list
+              && request.resource.data.favoritosTodosPerfis.size() <= 10000))
+        && (!affectedKeys.hasAny(["favoritosRemovidos"])
+          || (request.resource.data.favoritosRemovidos is map && request.resource.data.favoritosRemovidos.size() <= 5000))
+        && (!affectedKeys.hasAny(["favoritosTimestamps"])
+          || (request.resource.data.favoritosTimestamps is map && request.resource.data.favoritosTimestamps.size() <= 5000))
+        && (!affectedKeys.hasAny(["favoritosTipos"])
+          || (request.resource.data.favoritosTipos is map && request.resource.data.favoritosTipos.size() <= 5000))
+        && (!affectedKeys.hasAny(["favoritosPorPerfil"])
+          || (request.resource.data.favoritosPorPerfil is map && request.resource.data.favoritosPorPerfil.size() <= 50))
+        && (!affectedKeys.hasAny(["favoritosRemovidosPorPerfil"])
+          || (request.resource.data.favoritosRemovidosPorPerfil is map && request.resource.data.favoritosRemovidosPorPerfil.size() <= 50))
+        && (!affectedKeys.hasAny(["favoritosTimestampsPorPerfil"])
+          || (request.resource.data.favoritosTimestampsPorPerfil is map && request.resource.data.favoritosTimestampsPorPerfil.size() <= 50))
+        && (!affectedKeys.hasAny(["favoritosTiposPorPerfil"])
+          || (request.resource.data.favoritosTiposPorPerfil is map && request.resource.data.favoritosTiposPorPerfil.size() <= 50))
+        && (!affectedKeys.hasAny(["readNotificationsPorPerfil"])
+          || (request.resource.data.readNotificationsPorPerfil is map && request.resource.data.readNotificationsPorPerfil.size() <= 50));
+      // Legado só pode SUMIR (deleteField): escrever payload novo
+      // nesses campos continua negado.
+      let legacyOk =
+        (!affectedKeys.hasAny(["playbackHistory"]) || !("playbackHistory" in request.resource.data))
+        && (!affectedKeys.hasAny(["watchedEpisodes"]) || !("watchedEpisodes" in request.resource.data));
+
       return hasOnlyAllowed && isValidSubscriptionChange && isValidSourceChange
-        && referralCodeOk && pushOk && hqOk;
+        && referralCodeOk && pushOk && hqOk && favOk && legacyOk;
     }
 
     match /usuarios/{userId} {
