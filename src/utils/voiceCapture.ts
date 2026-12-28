@@ -49,6 +49,12 @@ export interface VoiceCaptureOptions {
   onInterim?: (text: string) => void;
   /** Força o motor WebAudio/STT (ex.: dentro do player ao vivo no mobile). */
   preferWebAudio?: boolean;
+  /**
+   * Permite cair para a Web Speech nativa se o STT falhar por rede mesmo
+   * no mobile. Só para one-shot SEM vídeo tocando (busca da home/global):
+   * dentro do player a disputa de AudioFocus continua proibida.
+   */
+  allowNativeFallback?: boolean;
 }
 
 export interface VoiceCaptureHandle {
@@ -136,6 +142,61 @@ export async function runVoiceSttRequest<T>(
   } finally {
     if (timer) clearTimeout(timer);
   }
+}
+
+export interface VoiceSttPostOptions {
+  apiBase: string;
+  lang: string;
+  body: Uint8Array;
+  fetchFn?: typeof fetch;
+  getToken?: () => Promise<string>;
+  attempts?: number;
+  sleep?: (ms: number) => Promise<void>;
+}
+
+/**
+ * POST /api/voice-stt com retry em falha transitória (conexão derrubada,
+ * 502/503/504). Provado em produção em 2026-12-28: a VPS saturada fechava
+ * ~1/4 das conexões sem resposta e a tentativa única virava o toast
+ * "Erro de conexão ao processar voz" mesmo com microfone e chave ok.
+ * Transcrição é idempotente: reenviar o mesmo PCM é seguro. 401/429 e
+ * timeout duro NÃO repetem (cooldown/prazo já são a resposta certa).
+ */
+export async function postVoiceSttWithRetry(opts: VoiceSttPostOptions): Promise<Response> {
+  const attempts = Math.max(1, opts.attempts ?? 3);
+  const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  const fetchFn = opts.fetchFn ?? fetch;
+  const getToken = opts.getToken ?? getVoiceIdToken;
+  let lastError: any = null;
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    try {
+      const response = await runVoiceSttRequest(async (signal) => {
+        const idToken = await getToken();
+        if (!idToken) {
+          const err: any = new Error('STT sem autenticação');
+          err.sttNoRetry = true;
+          err.sttCooldown = true;
+          throw err;
+        }
+        return fetchFn(`${opts.apiBase}/api/voice-stt?lang=${encodeURIComponent(opts.lang)}&rate=16000`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'audio/l16; rate=16000', Authorization: `Bearer ${idToken}` },
+          body: opts.body,
+          signal
+        });
+      });
+      if ((response.status === 502 || response.status === 503 || response.status === 504) && attempt < attempts) {
+        await sleep(attempt === 1 ? 400 : 900);
+        continue;
+      }
+      return response;
+    } catch (err: any) {
+      lastError = err;
+      if (err?.sttNoRetry || err?.name === 'VoiceSttTimeoutError' || attempt >= attempts) throw err;
+      await sleep(attempt === 1 ? 400 : 900);
+    }
+  }
+  throw lastError || new Error('STT fetch error');
 }
 
 const SEARCH_PREFIX_REGEX =
@@ -353,15 +414,10 @@ function startWebAudioCapture(
       const apiBase = voiceSttApiBase(window.location?.protocol || '');
       // /api/voice-stt exige Firebase ID token (mesmo padrão do player).
       // Prazo duro: token/fetch pendurado libera `sending` e a escuta.
-      runVoiceSttRequest(async (signal) => {
-          const idToken = await getVoiceIdToken();
-          if (!idToken) throw new Error('STT sem autenticação');
-          return fetch(`${apiBase}/api/voice-stt?lang=${encodeURIComponent(opts.lang)}&rate=16000`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'audio/l16; rate=16000', Authorization: `Bearer ${idToken}` },
-            body: new Uint8Array(merged.buffer, merged.byteOffset, merged.byteLength),
-            signal
-          });
+      postVoiceSttWithRetry({
+          apiBase,
+          lang: opts.lang,
+          body: new Uint8Array(merged.buffer, merged.byteOffset, merged.byteLength)
         })
         .then((r) => {
           if (!r.ok) throw new Error(`HTTP ${r.status}`);
@@ -550,7 +606,8 @@ export function startVoiceCapture(options: VoiceCaptureOptions = {}): VoiceCaptu
     maxAlternatives: options.maxAlternatives ?? 5,
     timeoutMs: options.timeoutMs ?? 10000,
     onInterim: options.onInterim,
-    preferWebAudio: options.preferWebAudio
+    preferWebAudio: options.preferWebAudio,
+    allowNativeFallback: options.allowNativeFallback
   };
 
   let currentStop: (() => void) | null = null;
@@ -571,11 +628,13 @@ export function startVoiceCapture(options: VoiceCaptureOptions = {}): VoiceCaptu
       try {
         return await startWebAudioCapture(opts, registerStop);
       } catch (err) {
-        // STT fora do ar no desktop: tenta a Web Speech antes de desistir.
-        // No mobile não volta (AudioFocus) e permissão negada não se resolve trocando.
+        // STT fora do ar: tenta a Web Speech antes de desistir. No mobile
+        // só quando quem chamou liberou (busca sem vídeo tocando); dentro
+        // do player a disputa de AudioFocus segue proibida. Permissão
+        // negada não se resolve trocando de motor.
         if (
           webSpeech &&
-          !isMobileAudioFocusSensitive() &&
+          (opts.allowNativeFallback || !isMobileAudioFocusSensitive()) &&
           err instanceof VoiceCaptureError &&
           err.code === 'network'
         ) {

@@ -17,7 +17,7 @@ import {
   syncMicrophonePermission
 } from '../services/voicePermissionService';
 import { getVoiceIdToken, setVoiceIdTokenProvider } from '../services/voiceAuthToken';
-import { runVoiceSttRequest } from '../utils/voiceCapture';
+import { runVoiceSttRequest, postVoiceSttWithRetry } from '../utils/voiceCapture';
 import { getApiBaseUrl } from '../utils/apiBaseUrl';
 
 export { setVoiceIdTokenProvider };
@@ -186,7 +186,6 @@ export function usePlayerVoiceAssistant({
   const recognitionRef = useRef<any>(null);
   const isStartingRef = useRef(false);
   const startingAtRef = useRef(0);
-  const stuckStartStreakRef = useRef(0);
   const isListeningRef = useRef(false);
   const isAwakeRef = useRef(false);
   const awakeTimerRef = useRef<any>(null);
@@ -615,7 +614,6 @@ export function usePlayerVoiceAssistant({
         isListeningRef.current = true;
         setIsListening(true);
         isStartingRef.current = false;
-        stuckStartStreakRef.current = 0;
         consecutiveFailuresRef.current = 0;
         nextRetryAtRef.current = 0;
         finalizedIndicesRef.current.clear();
@@ -880,21 +878,18 @@ export function usePlayerVoiceAssistant({
         // cooldown curto e a escuta segue sem quebrar.
         // Prazo duro no token+fetch: STT pendurado liberava nunca o
         // inFlightRequests e a escuta parava de enviar para sempre.
-        runVoiceSttRequest(async (signal) => {
-            const idToken = await getVoiceIdToken();
-            if (!idToken) {
-              sttCooldownUntilRef.current = Date.now() + 30_000;
-              const err:any=new Error('STT sem autenticação'); err.sttCooldown=true; throw err;
+        // Retry em conexão derrubada/5xx transitório (VPS saturada fecha
+        // ~1/4 das conexões): sem ele, uma queda virava comando perdido.
+        postVoiceSttWithRetry({
+            apiBase,
+            lang,
+            body: new Uint8Array(merged.buffer, merged.byteOffset, merged.byteLength),
+            fetchFn,
+            getToken: async () => {
+              const idToken = await getVoiceIdToken();
+              if (!idToken) sttCooldownUntilRef.current = Date.now() + 30_000;
+              return idToken;
             }
-            return fetchFn(`${apiBase}/api/voice-stt?lang=${encodeURIComponent(lang)}&rate=16000`, {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'audio/l16; rate=16000',
-                Authorization: `Bearer ${idToken}`,
-              },
-              body: new Uint8Array(merged.buffer, merged.byteOffset, merged.byteLength),
-              signal
-            });
           })
           .then((r: Response) => {
             if (r.status === 503) {
@@ -1145,7 +1140,6 @@ export function usePlayerVoiceAssistant({
       webAudioSessionRef.current = { stop: stopSession };
       recognitionRef.current = { isWebAudioFallback: true, abort: stopSession };
       isStartingRef.current = false;
-      stuckStartStreakRef.current = 0;
       isListeningRef.current = true;
       setIsListening(true);
       consecutiveFailuresRef.current = 0;
@@ -1168,24 +1162,8 @@ export function usePlayerVoiceAssistant({
 
     if (isStartingRef.current) {
       if (now - startingAtRef.current < 2000) return;
-      stuckStartStreakRef.current += 1;
-      const streak = stuckStartStreakRef.current;
-      if (streak <= 2) {
-        console.warn('[VoiceAssistant] Destravando start() pendente após 2s.');
-      }
+      console.warn('[VoiceAssistant] Destravando start() pendente após 2s.');
       isStartingRef.current = false;
-      if (!allowOneShot) {
-        if (!useWebAudioFallbackRef.current && streak === 2 && hasWebAudioSttSupport() && now >= sttCooldownUntilRef.current) {
-          useWebAudioFallbackRef.current = true;
-        }
-        const cooldownMs = streak <= 1 ? 3000 : Math.min(60_000, 5000 * Math.pow(2, streak - 2));
-        nextRetryAtRef.current = now + cooldownMs;
-        safeStopCurrentRecognition();
-        if (isContinuousRef.current) {
-          scheduleSessionStart(cooldownMs, false);
-        }
-        return;
-      }
     }
 
     if (typeof document !== 'undefined' && document.visibilityState !== 'visible' && !allowOneShot) {

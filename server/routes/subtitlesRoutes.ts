@@ -830,7 +830,9 @@ subtitlesRouter.post(
 
     const key = req.voiceSttApiKey || "";
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 5000);
+    // 8s (era 5s): VPS saturada + rede móvel estouravam o upstream e o
+    // cliente recebia 502; o prazo do cliente é 15s e ele retenta 5xx.
+    const timer = setTimeout(() => controller.abort(), 8000);
 
     try {
       const url = `https://www.google.com/speech-api/v2/recognize?client=chromium&lang=${encodeURIComponent(lang)}&key=${encodeURIComponent(key)}&maxresults=5&pFilter=0`;

@@ -210,7 +210,7 @@ test('STT com prazo duro: pendurado rejeita e aborta o sinal', async () => {
   assert.equal(await voice.runVoiceSttRequest(async () => 'ok', 1000), 'ok');
   // Ambos os motores usam o helper (inFlight/sending liberam no finally).
   assert.match(read('src/utils/voiceCapture.ts'), /runVoiceSttRequest\(async \(signal\)/);
-  assert.match(read('src/hooks/usePlayerVoiceAssistant.ts'), /runVoiceSttRequest\(async \(signal\)/);
+  assert.match(read('src/hooks/usePlayerVoiceAssistant.ts'), /postVoiceSttWithRetry\(\{/);
 });
 
 // --------------------------------------------------------------- (10)

@@ -240,7 +240,11 @@ test('rota real usa o guard com verifyFirebaseUserToken; fallback vive no guard'
 
 test('cliente envia Authorization Bearer e trata 503 com cooldown', () => {
   const hook = read('src/hooks/usePlayerVoiceAssistant.ts');
-  assert.match(hook, /Authorization: `Bearer \$\{idToken\}`/);
+  // Header mora no helper compartilhado postVoiceSttWithRetry (retry de
+  // conexão derrubada); o player só injeta token/fetch.
+  assert.match(hook, /postVoiceSttWithRetry\(\{/);
+  const capture = read('src/utils/voiceCapture.ts');
+  assert.match(capture, /Authorization: `Bearer \$\{idToken\}`/);
   assert.match(hook, /getVoiceIdToken\(\)/);
   assert.match(hook, /r\.status === 503/);
   assert.match(hook, /sttCooldownUntilRef/);

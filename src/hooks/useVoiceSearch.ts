@@ -84,6 +84,9 @@ export function useVoiceSearch({ onResult, lang = 'pt-BR' }: UseVoiceSearchOptio
     const capture = startVoiceCapture({
       lang,
       maxAlternatives: 5,
+      // Busca one-shot sem vídeo tocando: se o STT cair por rede, a Web
+      // Speech nativa é fallback honesto também no mobile.
+      allowNativeFallback: true,
       onInterim: (text) => { if (isCurrent()) setInterimTranscript(text); }
     });
     captureRef.current = capture;
