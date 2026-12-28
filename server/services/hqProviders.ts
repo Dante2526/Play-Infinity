@@ -143,6 +143,11 @@ function validHttpUrl(raw: string | undefined, fallback: string): string {
   }
 }
 
+/** Escapa metacaracteres p/ interpolar slug em RegExp sem virar padrão. */
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 export function jonSiteUrl(): string {
   return validHttpUrl(process.env.HQ_JON_SITE_URL, DEFAULT_JON_SITE_URL);
 }
@@ -573,7 +578,7 @@ export function mangaChapterSlugFromHref(href: string, slug: string, siteUrl: st
   } catch {
     return null;
   }
-  const nested = new RegExp(`^/manga/${slug}/([^/]+)/?$`, "i").exec(pathname);
+  const nested = new RegExp(`^/manga/${escapeRegExp(slug)}/([^/]+)/?$`, "i").exec(pathname);
   if (nested) return decodeURIComponent(nested[1]).toLowerCase();
   const flat = /^\/capitulo\/([^/]+)\/?$/i.exec(pathname);
   if (flat) {
@@ -851,7 +856,7 @@ export function parseKitsuneSeriesHtml(html: string, slug: string): KitsuneSerie
     genres.some((genre) => isAdultMangaText(genre) || /adulto|maduro/i.test(genre)) ||
     isAdultMangaText(name);
   const byNumber = new Map<number, string>();
-  const re = new RegExp("^/" + slug + "-capitulo-([0-9]+(?:\.[0-9]+)?)/?$", "i");
+  const re = new RegExp("^/" + escapeRegExp(slug) + "-capitulo-([0-9]+(?:\\.[0-9]+)?)/?$", "i");
   $("a[href]").each((_i, el) => {
     const href = String($(el).attr("href") || "");
     let pathname = "";

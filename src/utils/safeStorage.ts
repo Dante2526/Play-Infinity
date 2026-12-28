@@ -133,6 +133,11 @@ export function clearLocalUserData() {
     "playinfinity_favorites",
     "playinfinity_user_favorites",
     "playinfinity_favorite_timestamps",
+    // Tombstones/tipos do perfil principal (sem sufixo __p_): sem
+    // limpar, a conta nova herdava remoções da anterior e apagava
+    // os próprios favoritos da nuvem no merge (auditoria 2026-12-28).
+    "playinfinity_favorite_tombstones",
+    "playinfinity_favorite_types",
     "playinfinity_dynamic_favorites_meta",
     "playinfinity_watched_episodes",
     "playinfinity_watched_seasons",

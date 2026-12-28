@@ -763,7 +763,7 @@ export function balloonMaskFromPixels(
   // Só entre os tipos de balão (1..3): texto denso no miolo (índice
   // 0) não pode anular o tipo dominante e deixar vizinho vencer.
   const centerKindMax = Math.max(centerKindCounts[1], centerKindCounts[2], centerKindCounts[3]);
-  const centerKind = centerKindMax > 0 ? centerKindCounts.indexOf(centerKindMax) : 0;
+  const centerKind = centerKindMax > 0 ? centerKindCounts.indexOf(centerKindMax, 1) : 0;
   const score = (component: Component) => {
     const cx = (component.minX + component.maxX) / 2;
     const cy = (component.minY + component.maxY) / 2;

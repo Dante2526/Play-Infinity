@@ -87,7 +87,7 @@ test('busca: morto confirmado fora, sem nota/match inventados, tokens fora de or
   assert.match(src, /isMediaConfirmedDead\(item\)/);
   assert.doesNotMatch(src, /rating:[^,\n]*'14'/);
   assert.doesNotMatch(src, /match:/);
-  assert.match(src, /queryTokens\.every/);
+  assert.match(src, /tokens\.every\(token => words\.some\(word => word\.startsWith\(token\)\)\)/);
   assert.match(src, /adult: item\.adult === true/);
 });
 

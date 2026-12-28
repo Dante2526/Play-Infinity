@@ -439,7 +439,7 @@ const speedtestLimiter = rateLimit({
         if (match) {
           contentId = match[1];
         } else {
-          const activeMatch = html.match(/class=["'][^"']*episodeOption\\s+active[^"']*["'][^>]*data-contentid=["'](\\d+)["']/i);
+          const activeMatch = html.match(/class=["'][^"']*episodeOption\s+active[^"']*["'][^>]*data-contentid=["'](\d+)["']/i);
           if (activeMatch) contentId = activeMatch[1];
         }
       }

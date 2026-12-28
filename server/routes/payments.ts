@@ -966,8 +966,9 @@ router.post("/api/referral/resolve", paymentActionLimiter, async (req, res) => {
     }
     const db = getAdminDb();
     if (!db) return res.status(503).json({ success: false, error: "Banco de dados indisponível." });
-    const code = typeof req.body?.code === "string" ? req.body.code.trim().toLowerCase() : "";
-    if (!code || code.length > 128) return res.json({ success: true, referrer: null });
+    const rawCode = typeof req.body?.code === "string" ? req.body.code.trim() : "";
+    const code = rawCode.toLowerCase();
+    if (!rawCode || rawCode.length > 128) return res.json({ success: true, referrer: null });
     const pick = (snap: any) => {
       if (!snap?.exists) return null;
       const d = snap.data() || {};
@@ -989,14 +990,20 @@ router.post("/api/referral/resolve", paymentActionLimiter, async (req, res) => {
       if (!byCode.empty) { referrer = pick(byCode.docs[0]); break; }
     }
     if (!referrer && code.includes("@")) {
-      for (const coll of ["usuarios", "users"]) {
-        const byEmail = await db.collection(coll).where("email", "==", code).limit(1).get();
-        if (!byEmail.empty) { referrer = pick(byEmail.docs[0]); break; }
+      // Contas antigas podem ter e-mail gravado com maiúsculas:
+      // tenta normalizado e como veio.
+      for (const emailVariant of code === rawCode ? [code] : [code, rawCode]) {
+        for (const coll of ["usuarios", "users"]) {
+          const byEmail = await db.collection(coll).where("email", "==", emailVariant).limit(1).get();
+          if (!byEmail.empty) { referrer = pick(byEmail.docs[0]); break; }
+        }
+        if (referrer) break;
       }
     }
     if (!referrer) {
       for (const coll of ["usuarios", "users"]) {
-        const byId = await db.collection(coll).doc(code).get();
+        // UID do Firebase Auth é case-sensitive: usa como veio.
+        const byId = await db.collection(coll).doc(rawCode).get();
         if (byId.exists) { referrer = pick(byId); break; }
       }
     }

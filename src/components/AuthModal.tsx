@@ -228,7 +228,7 @@ export function AuthModal({ isOpen, onClose, isDismissible = true }: AuthModalPr
           try {
             await setDoc(doc(db, "usuarios", userCred.user.uid), {
               nome: name.trim(),
-              email: email.trim(),
+              email: email.trim().toLowerCase(),
               // Senha NÃO vai no documento (o cliente lê o próprio doc):
               // o servidor guarda criptografada no cofre, logo abaixo.
               assinatura: "INATIVA",

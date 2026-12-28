@@ -222,7 +222,9 @@ export interface ReferrerInfo {
  */
 export async function resolveReferrerData(code: string, idToken?: string): Promise<ReferrerInfo | null> {
   if (!code || !code.trim()) return null;
-  const cleanCode = code.trim().toLowerCase();
+  // Sem toLowerCase: fallback por UID é case-sensitive e o servidor
+  // normaliza só onde cabe (referralCode/e-mail).
+  const cleanCode = code.trim();
   try {
     const token = idToken || (await auth.currentUser?.getIdToken().catch(() => null));
     if (!token) return null;

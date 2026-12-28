@@ -17,7 +17,7 @@ beforeEach(async () => {
     plugins: [{ name: 'metadata-fixture', setup(build) {
       build.onResolve({ filter: /\/tmdb$/ }, args => ({ path: args.path, namespace: 'fixture' }));
       build.onLoad({ filter: /.*/, namespace: 'fixture' }, () => ({ contents: `
-        export const searchMultiOutcome=async(query,page=1)=>globalThis.__searchFixture.error?{ok:false,response:{results:[]}}:{ok:true,response:{results:page===1?globalThis.__searchFixture.metadata:[]}};
+        export const searchMultiOutcome=async(query,page=1)=>{const f=globalThis.__searchFixture;(f.queries??=[]).push(query);return f.error?{ok:false,response:{results:[]}}:{ok:true,response:{results:page===1?(f.byQuery?.[query]??f.metadata):[]}};};
         export const formatImageUrl=p=>p; export const formatResponsiveBackdropUrl=p=>p; export const getGenreNames=()=>[];
       ` }));
     } }],
@@ -150,4 +150,80 @@ test('Vizer-only lookup sources are included in search results when Encontrei ha
   const updates = [];
   await api.searchCatalog('veronica', [], new AbortController().signal, items => updates.push(items));
   assert.deepEqual(updates.at(-1).map(item => item.id), [210224]);
+});
+
+test('one-letter typo in a stopword still finds the local title (em nome do outro)', async () => {
+  fixture.metadata = [];
+  global.fetch = () => assert.fail('Confirmed local item must not be probed');
+  const updates = [];
+  await api.searchCatalog('em nome do outro', [local(7, 'Em Nome de Outro')], new AbortController().signal, items => updates.push(items));
+  assert.deepEqual(updates.at(-1).map(i => i.title), ['Em Nome de Outro']);
+});
+
+test('typo variants match locally: wrong letter, swapped letters, single long word', async () => {
+  fixture.metadata = [];
+  global.fetch = () => assert.fail('Confirmed local item must not be probed');
+  const cases = [
+    ['homen aranha', 'Homem Aranha'],
+    ['homme aranha', 'Homem Aranha'],
+    ['vingadorez', 'Vingadores'],
+    ['vingadores ultimato', 'Vingadores Ultimato'],
+  ];
+  for (const [query, title] of cases) {
+    const updates = [];
+    await api.searchCatalog(query, [local(8, title)], new AbortController().signal, items => updates.push(items));
+    assert.deepEqual(updates.at(-1).map(i => i.title), [title], query);
+  }
+});
+
+test('exact match ranks above the fuzzy one and numbers are never fuzzy', async () => {
+  fixture.metadata = [];
+  global.fetch = () => assert.fail('Confirmed local item must not be probed');
+  const updates = [];
+  await api.searchCatalog('em nome de outro',
+    [local(9, 'Em Nome do Outro'), local(10, 'Em Nome de Outro')],
+    new AbortController().signal, items => updates.push(items));
+  assert.deepEqual(updates.at(-1).map(i => i.id), [10, 9]);
+  const sequel = [];
+  await api.searchCatalog('missao impossivel 8', [local(11, 'Missão Impossível 7')],
+    new AbortController().signal, items => sequel.push(items));
+  assert.deepEqual(sequel.at(-1), []);
+});
+
+test('all-fuzzy multi-token query is a guess and does not match', async () => {
+  fixture.metadata = [];
+  global.fetch = async () => Response.json({});
+  const updates = [];
+  await api.searchCatalog('homen arana', [local(12, 'Homem Aranha')], new AbortController().signal, items => updates.push(items));
+  assert.deepEqual(updates.at(-1), []);
+});
+
+test('typo with title outside the snapshot falls back to variant TMDB queries', async () => {
+  fixture.metadata = [];
+  fixture.byQuery = {
+    'em nome do outro': [],
+    'nome outro': [{ id: 42, title: 'Em Nome de Outro', media_type: 'movie', poster_path: '/p.jpg' }],
+  };
+  global.fetch = async raw => Response.json(raw.startsWith('/api/check')
+    ? { playableMovieIds: [42], playableSeriesIds: [] } : {});
+  const updates = [];
+  await api.searchCatalog('em nome do outro', [], new AbortController().signal, items => updates.push(items));
+  assert.ok(fixture.queries.includes('nome outro'), fixture.queries.join(' | '));
+  assert.deepEqual(updates.at(-1).map(i => [i.id, i.title]), [[42, 'Em Nome de Outro']]);
+});
+
+test('fallback variants do not run when the original query already finds a title', async () => {
+  global.fetch = async () => Response.json({});
+  const updates = [];
+  await api.searchCatalog('veronica com k', [], new AbortController().signal, items => updates.push(items));
+  assert.deepEqual([...new Set(fixture.queries)], ['veronica com k']);
+});
+
+test('fallback query generation drops stopwords first and caps at four', () => {
+  assert.deepEqual(api.catalogSearchFallbackQueries('em nome do outro')[0], 'nome outro');
+  assert.ok(api.catalogSearchFallbackQueries('um dois tres quatro cinco seis').length <= 4);
+  assert.deepEqual(api.catalogSearchFallbackQueries('vingadores'), []);
+  assert.equal(api.fuzzyTokenMatches('do', 'de'), true);
+  assert.equal(api.fuzzyTokenMatches('2048', '2049'), false);
+  assert.equal(api.fuzzyTokenMatches('tor', 'thor'), false);
 });

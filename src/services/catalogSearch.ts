@@ -16,6 +16,88 @@ export const catalogSearchKey = (item: Pick<CatalogItem, 'id' | 'type'>) => `${i
 export const normalizeCatalogSearch = (value: string) => value.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
 const apiBase = getApiBaseUrl;
 
+/** Palavras de ligação: "em nome DO outro" tem que achar "Em Nome DE
+ *  Outro" — uma letra trocada numa preposição zerava a busca inteira
+ *  (local exigia prefixo exato de cada token e o TMDB também não
+ *  devolvia nada). Com palavra de conteúdo na consulta, a de ligação
+ *  não veta o match; ela só desempata (match exato ranqueia acima). */
+const CATALOG_STOPWORDS = new Set([
+  'a', 'o', 'as', 'os', 'e', 'de', 'do', 'da', 'dos', 'das', 'em', 'no', 'na',
+  'nos', 'nas', 'um', 'uma', 'uns', 'umas', 'ao', 'aos', 'the', 'of', 'and',
+]);
+
+/** Distância de edição (Damerau: troca de letras vizinhas conta 1, o
+ *  erro de digitação mais comum) até o teto; acima dele, false sem
+ *  terminar a matriz. */
+export function editDistanceWithin(a: string, b: string, max: number): boolean {
+  if (Math.abs(a.length - b.length) > max) return false;
+  let prev2: number[] | null = null;
+  let prev = Array.from({ length: b.length + 1 }, (_, j) => j);
+  for (let i = 1; i <= a.length; i++) {
+    const row = [i];
+    let rowMin = i;
+    for (let j = 1; j <= b.length; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      let value = Math.min(prev[j] + 1, row[j - 1] + 1, prev[j - 1] + cost);
+      if (prev2 && i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) {
+        value = Math.min(value, prev2[j - 2] + 1);
+      }
+      row.push(value);
+      if (value < rowMin) rowMin = value;
+    }
+    if (rowMin > max) return false;
+    prev2 = prev;
+    prev = row;
+  }
+  return prev[b.length] <= max;
+}
+
+/** Token digitado casa a palavra do título com erro de digitação?
+ *  1 letra errada/faltando/sobrando/trocada (2 em palavra longa).
+ *  Número nunca é fuzzy: "2048" não pode virar "2049" nem o 8 de
+ *  "Missão Impossível 8" virar o 7. */
+export function fuzzyTokenMatches(token: string, word: string): boolean {
+  if (/\d/.test(token) || /\d/.test(word)) return false;
+  const max = token.length >= 7 ? 2 : token.length >= 2 ? 1 : 0;
+  if (!max) return false;
+  // Token curto só casa palavra do mesmo tamanho ("do"→"de", "tor"→"tho"
+  // não): sem isso "de" casava qualquer palavra de 3 letras vizinha.
+  if (token.length <= 3 && word.length !== token.length) return false;
+  // Pré-filtro barato (snapshot tem milhares de títulos e o fuzzy roda
+  // por palavra): com 1 edição, o começo das duas palavras sempre se
+  // encosta — sem isso nem monta a matriz de distância.
+  if (max === 1 && token[0] !== word[0] && token[1] !== word[0]
+    && token[0] !== word[1] && token[1] !== word[1]) return false;
+  return editDistanceWithin(token, word, max);
+}
+
+/** Consultas reserva pro TMDB quando a original não acha obra nenhuma
+ *  (título fora do snapshot local + erro de digitação = TMDB vazio):
+ *  sem as palavras de ligação e sem um token por vez (o token errado
+ *  some da consulta). Teto de 4, só página 1 de cada. */
+export function catalogSearchFallbackQueries(query: string): string[] {
+  const tokens = normalizeCatalogSearch(query).split(' ').filter(Boolean);
+  if (tokens.length < 2) return [];
+  const variants: string[] = [];
+  const push = (parts: string[]) => {
+    const variant = parts.join(' ');
+    if (variant && variant !== tokens.join(' ') && !variants.includes(variant)) variants.push(variant);
+  };
+  const meaningful = tokens.filter(token => !CATALOG_STOPWORDS.has(token));
+  if (meaningful.length) push(meaningful);
+  // Derrubar palavra de ligação/curta primeiro: é onde o erro de uma
+  // letra mora ("do" por "de") e a consulta restante segue específica.
+  const dropOrder = tokens.map((token, index) => ({ token, index }))
+    .sort((a, b) => Number(CATALOG_STOPWORDS.has(b.token)) - Number(CATALOG_STOPWORDS.has(a.token))
+      || a.token.length - b.token.length);
+  for (const { index } of dropOrder) {
+    const rest = tokens.filter((_, i) => i !== index);
+    if (rest.some(token => !CATALOG_STOPWORDS.has(token))) push(rest);
+    if (variants.length >= 4) break;
+  }
+  return variants.slice(0, 4);
+}
+
 const isGenericStockImage = (url?: string | null) =>
   !url || url.includes('images.unsplash.com');
 
@@ -137,17 +219,40 @@ export async function searchCatalog(
     return itemYear(item) === null ? 1 : 2;
   };
 
-  // Match local por prefixo de palavra (título e título original):
-  // substring crua casava "arte" dentro de "Quarteto" e escondia o
-  // título pelo nome original ("Spirited Away").
-  const matchesQuery = (value: string | null | undefined, wanted: string, tokens: string[]) => {
-    if (!value) return false;
-    const title = normalizeCatalogSearch(value);
-    if (!title) return false;
-    if (title === wanted || title.startsWith(wanted)) return true;
-    const words = title.split(' ');
-    return tokens.every(token => words.some(word => word.startsWith(token)));
+  // Match por prefixo de palavra (título e título original): substring
+  // crua casava "arte" dentro de "Quarteto" e escondia o título pelo
+  // nome original ("Spirited Away"). Erro de digitação de uma letra e
+  // palavra de ligação trocada ("do" por "de") também casam, atrás do
+  // match exato: 0 título igual, 1 prefixo da frase, 2 cada token é
+  // prefixo de uma palavra, 2.6 aproximado (fuzzy/ligação ignorada),
+  // 3 sem match.
+  const tokenScore = (tokens: string[], words: string[]): number => {
+    if (tokens.every(token => words.some(word => word.startsWith(token)))) return 2;
+    const meaningful = tokens.filter(token => !CATALOG_STOPWORDS.has(token));
+    const use = meaningful.length ? meaningful : tokens;
+    let exact = 0;
+    let fuzzy = 0;
+    for (const token of use) {
+      if (words.some(word => word.startsWith(token))) exact++;
+      else if (words.some(word => fuzzyTokenMatches(token, word))) fuzzy++;
+      else return 3;
+    }
+    // Aproximado sem nenhuma palavra certa é chute ("homen arana" não
+    // vira Homem-Aranha); token único longo pode ser só o erro.
+    if (fuzzy > 0 && use.length > 1 && exact === 0) return 3;
+    if (fuzzy > 2) return 3;
+    return 2.6;
   };
+  const matchScore = (value: string | null | undefined, wanted: string, tokens: string[]) => {
+    if (!value) return 3;
+    const title = normalizeCatalogSearch(value);
+    if (!title) return 3;
+    if (title === wanted) return 0;
+    if (title.startsWith(wanted)) return 1;
+    return tokenScore(tokens, title.split(' '));
+  };
+  const matchesQuery = (value: string | null | undefined, wanted: string, tokens: string[]) =>
+    matchScore(value, wanted, tokens) < 3;
   const titleMatches = (item: CatalogItem) =>
     matchesQuery(item.title, normalized, queryTokens)
     || matchesQuery(item.originalTitle, normalized, queryTokens)
@@ -157,22 +262,11 @@ export async function searchCatalog(
       && (matchesQuery(item.title, titleQuery, titleTokens)
         || matchesQuery(item.originalTitle, titleQuery, titleTokens)));
   const relevanceOf = (title?: string | null) => {
-    if (!title) return 3;
-    const value = normalizeCatalogSearch(title);
-    if (value === normalized) return 0;
-    if (value.startsWith(normalized)) return 1;
-    const words = value.split(' ');
-    // Consulta com espaço nunca é prefixo de uma palavra só: exige cada
-    // token como prefixo de alguma palavra do título.
-    if (queryTokens.every(token => words.some(word => word.startsWith(token)))) return 2;
+    const score = matchScore(title, normalized, queryTokens);
     // Sem o ano: "Avatar" exato p/ "Avatar 2009" é match de título
     // cheio; o ano desempata via yearRank, não rebaixa a relevância.
-    if (queryYear) {
-      if (value === titleQuery) return 0;
-      if (value.startsWith(titleQuery)) return 1;
-      if (titleTokens.every(token => words.some(word => word.startsWith(token)))) return 2;
-    }
-    return 3;
+    if (!queryYear) return score;
+    return Math.min(score, matchScore(title, titleQuery, titleTokens));
   };
   const relevance = (item: CatalogItem) =>
     Math.min(relevanceOf(item.title), relevanceOf(item.originalTitle));
@@ -303,16 +397,32 @@ export async function searchCatalog(
       // há mais páginas E poucos candidatos de obra casando o título —
       // busca precisa não paga o custo.
       const totalPages = Math.max(0, ...pages.map(page => page.response.total_pages || 0));
-      const titleCandidates = metadata.filter(item =>
+      const countTitleCandidates = () => metadata.filter(item =>
         (item.media_type === 'movie' || item.media_type === 'tv') &&
         relevance({ title: item.title || item.name, originalTitle: item.original_title || item.original_name } as CatalogItem) < 3
       ).length;
-      if (!controller.signal.aborted && totalPages > 3 && titleCandidates < 20) {
+      if (!controller.signal.aborted && totalPages > 3 && countTitleCandidates() < 20) {
         const deep = await Promise.all([4, 5, 6]
           .filter(page => page <= totalPages)
           .map(page => searchMultiOutcome(queryYear ? titleQuery : query, page)));
         metadata = [...metadata, ...deep.flatMap(page => page.response.results || [])];
         if (deep.some(page => !page.ok)) metadataFailed = true;
+      }
+      // Erro de digitação com título fora do snapshot: TMDB devolve
+      // vazio e o match fuzzy local não tem o que casar. Consultas
+      // reserva (sem palavra de ligação / sem um token) acham a obra;
+      // só entra candidato que casa o título (aproximado incluso) ou
+      // pessoa — variante especulativa não despeja lixo confirmado.
+      if (!controller.signal.aborted && !localMatches.length && countTitleCandidates() === 0) {
+        const variants = catalogSearchFallbackQueries(queryYear ? titleQuery : query);
+        if (variants.length) {
+          const fallback = await Promise.all(variants.map(variant => searchMultiOutcome(variant, 1)));
+          const found = fallback.flatMap(page => page.response.results || []).filter(item =>
+            item.media_type === 'person'
+            || relevance({ title: item.title || item.name, originalTitle: item.original_title || item.original_name } as CatalogItem) < 3);
+          metadata = [...metadata, ...found];
+          if (fallback.every(page => !page.ok)) metadataFailed = true;
+        }
       }
     } catch { metadataFailed = true; /* Keep local matches. */ }
     if (signal.aborted) { await localEnrichment.catch(() => {}); return { incomplete: false }; }

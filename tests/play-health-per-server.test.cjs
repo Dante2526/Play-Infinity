@@ -65,7 +65,7 @@ describe("saúde por servidor: stall + início médio + alerta", () => {
     assert.match(read("src/components/AdminMascotWidget.tsx"), /Por servidor:/);
     assert.match(read("server/services/playTelemetry.ts"), /server\.stalls = increment/);
     const search = read("src/services/catalogSearch.ts");
-    assert.match(search, /totalPages > 3 && titleCandidates < 20/);
+    assert.match(search, /totalPages > 3 && countTitleCandidates\(\) < 20/);
     assert.match(search, /\[4, 5, 6\]/);
   });
 });
