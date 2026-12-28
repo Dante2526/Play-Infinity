@@ -1371,109 +1371,37 @@ export default function App() {
     appliedRemoteHistoryRef.current = null;
   }, [currentUser]);
 
-  // Monitora a existência do usuário no Firestore em tempo real com proteção anti-falso-positivo para mobile
+  // Monitora a existência do usuário no Firestore em tempo real com proteção anti-falso-positivo para mobile.
+  // Conta legada (só users/{uid}) ganha listener secundário no doc
+  // legado: nome/histórico/perfis/HQ/notificações e revogação em
+  // tempo real, sem reload (auditoria v1.5.170). No máximo um
+  // listener legado; morre quando usuarios/{uid} passar a existir,
+  // no logout/troca (cleanup do efeito) e na revogação.
   useEffect(() => {
     if (!currentUser) return;
 
     let isSubscribed = true;
+    let revoking = false;
     const userRef = doc(db, "usuarios", currentUser.uid);
+    const legacyRef = doc(db, "users", currentUser.uid);
+    let unsubscribeLegacyUserDoc: (() => void) | null = null;
+    let legacyExists: boolean | null = null;
 
     // Contador de verificações para evitar deslogar por oscilação de rede móvel ou suspensão de aba
     let missingConfirmations = 0;
 
-    const unsubscribeUserDoc = onSnapshot(userRef, { includeMetadataChanges: false }, async (snap) => {
-      if (!isSubscribed) return;
-      // Se o admin estiver visualizando o painel administrativo, não deslogar
-      if (sessionStorage.getItem("isAdmin") === "true" && viewStateTypeRef.current === 'admin') return;
+    const clearLegacyListener = () => {
+      unsubscribeLegacyUserDoc?.();
+      unsubscribeLegacyUserDoc = null;
+    };
 
-      // Se o dispositivo estiver offline, não tenta revogar
-      if (typeof navigator !== "undefined" && !navigator.onLine) {
-        return;
-      }
-
-      // Se o snapshot veio do cache local sem dados do servidor durante transição de rede, ignora
-      if (snap.metadata?.fromCache && !snap.exists()) {
-        return;
-      }
-
-      // Se o documento não existir em 'usuarios', verifica coleções alternativas com confirmação
-      if (!snap.exists()) {
-        missingConfirmations++;
-
-        // Exige pelo menos 3 leituras consecutivas confirmadas antes de revogar
-        if (missingConfirmations < 3) {
-          return;
-        }
-
-        // Se a conta for recém-criada (ex: menos de 60 segundos), não desloga por condição de corrida
-        const userCreationTime = currentUser.metadata?.creationTime ? new Date(currentUser.metadata.creationTime).getTime() : 0;
-        const isRecentlyCreated = (Date.now() - userCreationTime) < 60000;
-        if (isRecentlyCreated) {
-          return;
-        }
-
-        try {
-          const { getDoc } = await import("firebase/firestore");
-          
-          // Re-checagem direta contra o Firestore
-          const directCheck = await getDoc(userRef);
-          if (directCheck.exists()) {
-            missingConfirmations = 0;
-            return;
-          }
-
-          const legacySnap = await getDoc(doc(db, "users", currentUser.uid));
-          if (legacySnap.exists()) {
-            const data = legacySnap.data();
-            const name = data.nome || data.name || data.displayName;
-            if (name && isSubscribed) {
-              setUserDisplayName(name);
-            }
-            return;
-          }
-
-          const adminEmails = ["naylanmoreira350@gmail.com", "cbeth761@gmail.com"];
-          if (currentUser.email && adminEmails.includes(currentUser.email)) {
-            return; // É administrador (baseado no e-mail real do Auth), não desloga
-          }
-        } catch (e) {
-          // Erro de rede na checagem - não desloga
-          return;
-        }
-
-        console.warn("[Auth] Conta revogada ou removida do banco de dados. Encerrando sessão...");
-        clearLocalUserData();
-        clearLocalPlaybackHistoryState();
-        clearLocalWatchedEpisodesState();
-        clearLocalFavoritesState();
-        clearLocalHqProgressSyncState();
-        clearLocalProfilesState();
-        clearLocalSmartDownloadsState();
-        
-        // Derruba Live+VOD+cast e volta p/ login ANTES do signOut:
-        // se ele falhar, nada segue tocando p/ conta revogada.
-        teardownPlaybackForAccountChange();
-        setCurrentUser(null);
-        clearDownloadsOnLogout();
-        setActiveProfile(getActiveProfile());
-        setViewState({ type: 'home' });
-        setUserDisplayName("");
-        try {
-          await signOut(auth);
-        } catch (e) {
-          console.error("Erro ao encerrar sessão:", e);
-        }
-        return;
-      }
-
-      // Se existe, reseta o contador de ausência e mantém o nome sincronizado
-      missingConfirmations = 0;
-      const data = snap.data();
+    // Aplica o doc do usuário (principal ou legado): nome, perfis,
+    // histórico, HQ e notificações lidas em tempo real.
+    const handleUserDocData = (data: any, hasPendingWrites: boolean) => {
       const name = data.nome || data.name || data.displayName;
       if (name && isSubscribed) {
         setUserDisplayName(name);
       }
-      
       // Histórico em tempo real: progresso feito em outro aparelho entra
       // sem reabrir o app. Merge direto deste snapshot via
       // applyRemoteHistory (por updatedAt/tombstone, dispara
@@ -1482,10 +1410,10 @@ export default function App() {
       // assinatura impede reaplicar o mesmo snapshot, e o merge só
       // empurra de volta se difere da nuvem (converge no push seguinte).
       // Perfis em tempo real (lista criada em outro aparelho aparece).
-      if (isSubscribed && !snap.metadata?.hasPendingWrites && data.perfis) {
+      if (isSubscribed && !hasPendingWrites && data.perfis) {
         applyRemoteProfiles(data.perfis);
       }
-      if (isSubscribed && !snap.metadata?.hasPendingWrites &&
+      if (isSubscribed && !hasPendingWrites &&
           (data.historicoReproducao || data.historicoRemovido || data.historicoReproducaoPorPerfil)) {
         const remoteHistory = data.historicoReproducao || {};
         const remoteItems: any[] = Array.isArray(remoteHistory)
@@ -1522,7 +1450,7 @@ export default function App() {
       // própria pendente é ignorada e o push-back só agenda quando o
       // local difere da nuvem (converge, sem loop). Sem campo HQ na
       // nuvem, o progresso local antigo sobe (migração pré-sync).
-      if (isSubscribed && !snap.metadata?.hasPendingWrites) {
+      if (isSubscribed && !hasPendingWrites) {
         applyRemoteHqProgress(data, currentUser.uid);
       }
 
@@ -1531,8 +1459,91 @@ export default function App() {
       if (isSubscribed && applyRemoteReadNotifications(data)) {
         window.dispatchEvent(new CustomEvent("playinfinity:notifications_updated"));
       }
-    }, (err) => {
-      console.warn("[Auth] Listener do documento do usuário:", err);
+    };
+
+    // Revogação só com confirmação direta nos dois docs (nunca por
+    // oscilação de rede/cache/conta recém-criada/admin).
+    const confirmAndRevokeIfMissing = async () => {
+      if (!isSubscribed || revoking) return;
+      if (sessionStorage.getItem("isAdmin") === "true" && viewStateTypeRef.current === 'admin') return;
+      if (typeof navigator !== "undefined" && !navigator.onLine) return;
+      const userCreationTime = currentUser.metadata?.creationTime ? new Date(currentUser.metadata.creationTime).getTime() : 0;
+      if ((Date.now() - userCreationTime) < 60000) return;
+      try {
+        const { getDoc } = await import("firebase/firestore");
+        const directCheck = await getDoc(userRef);
+        if (directCheck.exists()) {
+          missingConfirmations = 0;
+          return;
+        }
+        const legacySnap = await getDoc(legacyRef);
+        if (legacySnap.exists()) {
+          missingConfirmations = 0;
+          attachLegacyListener();
+          return;
+        }
+        const adminEmails = ["naylanmoreira350@gmail.com", "cbeth761@gmail.com"];
+        if (currentUser.email && adminEmails.includes(currentUser.email)) return;
+      } catch (e) {
+        return;
+      }
+      if (!isSubscribed || revoking) return;
+      revoking = true;
+      console.warn("[Auth] Conta revogada ou removida do banco de dados. Encerrando sessão...");
+      clearLegacyListener();
+      clearLocalUserData();
+      clearLocalPlaybackHistoryState();
+      clearLocalWatchedEpisodesState();
+      clearLocalFavoritesState();
+      clearLocalHqProgressSyncState();
+      clearLocalProfilesState();
+      clearLocalSmartDownloadsState();
+      // Derruba Live+VOD+cast e volta p/ login ANTES do signOut:
+      // se ele falhar, nada segue tocando p/ conta revogada.
+      teardownPlaybackForAccountChange();
+      setCurrentUser(null);
+      clearDownloadsOnLogout();
+      setActiveProfile(getActiveProfile());
+      setViewState({ type: 'home' });
+      setUserDisplayName("");
+      try {
+        await signOut(auth);
+      } catch (e) {
+        console.error("Erro ao encerrar sessão:", e);
+      }
+    };
+
+    const attachLegacyListener = () => {
+      if (!isSubscribed || revoking || unsubscribeLegacyUserDoc) return;
+      unsubscribeLegacyUserDoc = onSnapshot(legacyRef, { includeMetadataChanges: false }, (snap) => {
+        if (!isSubscribed || revoking) return;
+        if (sessionStorage.getItem("isAdmin") === "true" && viewStateTypeRef.current === 'admin') return;
+        if (typeof navigator !== "undefined" && !navigator.onLine) return;
+        if (snap.metadata?.fromCache && !snap.exists()) return;
+        if (snap.exists()) {
+          legacyExists = true;
+          missingConfirmations = 0;
+          handleUserDocData(snap.data(), !!snap.metadata?.hasPendingWrites);
+          return;
+        }
+        // Legado sumiu: se ele existia, é revogação em tempo real
+        // (confirma nos dois docs antes de deslogar). Se nunca
+        // existiu, quem decide é o contador do principal — conta
+        // recém-criada pode ainda estar gravando o doc.
+        const wasLegacy = legacyExists === true;
+        legacyExists = false;
+        if (wasLegacy) void confirmAndRevokeIfMissing();
+      }, (err) => {
+        console.warn("[Auth] Listener do documento legado do usuário:", err);
+        // Listener morto: zera p/ reanexar no próximo snapshot do
+        // principal/epoch; quota/token seguem o mesmo retry limitado.
+        unsubscribeLegacyUserDoc = null;
+        legacyExists = null;
+        handleListenerError(err);
+      });
+    };
+
+    const handleListenerError = (err: any) => {
       // Quota estourada: reinscrever na hora só martela BatchGet
       // (log 2026-12-27). Espera a janela do disjuntor fechar.
       if (isFirestoreQuotaError(err)) {
@@ -1552,15 +1563,55 @@ export default function App() {
         } catch {
           /* segue para a nova tentativa de qualquer forma */
         }
-        if (userDocRetriesRef.current < 2) {
+        if (isSubscribed && userDocRetriesRef.current < 2) {
           userDocRetriesRef.current += 1;
           setUserDocEpoch((v) => v + 1);
         }
       })();
+    };
+
+    const unsubscribeUserDoc = onSnapshot(userRef, { includeMetadataChanges: false }, async (snap) => {
+      if (!isSubscribed || revoking) return;
+      // Se o admin estiver visualizando o painel administrativo, não deslogar
+      if (sessionStorage.getItem("isAdmin") === "true" && viewStateTypeRef.current === 'admin') return;
+
+      // Se o dispositivo estiver offline, não tenta revogar
+      if (typeof navigator !== "undefined" && !navigator.onLine) {
+        return;
+      }
+
+      // Se o snapshot veio do cache local sem dados do servidor durante transição de rede, ignora
+      if (snap.metadata?.fromCache && !snap.exists()) {
+        return;
+      }
+
+      if (!snap.exists()) {
+        // Principal ausente confirmado pelo servidor: legado entra em
+        // tempo real já (sem esperar o contador anti-revogação).
+        attachLegacyListener();
+        if (legacyExists === true) return;
+        missingConfirmations++;
+        // Exige pelo menos 3 leituras consecutivas confirmadas antes de revogar
+        if (missingConfirmations < 3) {
+          return;
+        }
+        await confirmAndRevokeIfMissing();
+        return;
+      }
+
+      // Principal existe: ele manda, listener legado sai de cena.
+      clearLegacyListener();
+      legacyExists = null;
+      missingConfirmations = 0;
+      handleUserDocData(snap.data(), !!snap.metadata?.hasPendingWrites);
+    }, (err) => {
+      console.warn("[Auth] Listener do documento do usuário:", err);
+      handleListenerError(err);
     });
 
     return () => {
       isSubscribed = false;
+      clearLegacyListener();
       unsubscribeUserDoc();
     };
   }, [currentUser, userDocEpoch, teardownPlaybackForAccountChange, clearDownloadsOnLogout]);

@@ -137,6 +137,27 @@ export function useSubscription() {
       }
     };
 
+    // Listeners do doc do usuário (principal + legado) vivem no escopo
+    // do useEffect: o Firebase Auth IGNORA o retorno do callback de
+    // onAuthStateChanged, então cleanup declarado lá dentro nunca
+    // rodava e cada logout/troca/retry vazava um onSnapshot zumbi
+    // (auditoria v1.5.170). No máximo um de cada, sempre limpos antes
+    // de reanexar, na troca de conta e no cleanup real do efeito.
+    let activeUnsubscribeSnap: (() => void) | null = null;
+    let legacyUnsubscribeSnap: (() => void) | null = null;
+    const clearSnapshotListener = () => {
+      activeUnsubscribeSnap?.();
+      activeUnsubscribeSnap = null;
+    };
+    const clearLegacySnapshotListener = () => {
+      legacyUnsubscribeSnap?.();
+      legacyUnsubscribeSnap = null;
+    };
+    const clearAllSnapshotListeners = () => {
+      clearSnapshotListener();
+      clearLegacySnapshotListener();
+    };
+
     // Agenda uma nova verificação para o próximo vencimento (assinatura ou teste).
     // Sem isso, o isPremium só mudaria quando o doc do Firestore fosse alterado.
     const scheduleExpiryCheck = (data: any, gen: number) => {
@@ -197,6 +218,10 @@ export function useSubscription() {
     // Escuta a autenticação para atrelar o snapshot ao usuário logado
     const unsubscribeAuth = auth.onAuthStateChanged((user) => {
       const gen = ++authGeneration;
+      // Logout, troca de conta ou re-login: listeners da sessão
+      // anterior morrem aqui (o gen guard barra callbacks atrasados,
+      // mas só o unsubscribe para as leituras/quota).
+      clearAllSnapshotListeners();
       if (user) {
         // Troca de conta com o hook montado: o estado da conta anterior
         // (Plus/premium) não pode valer p/ a nova enquanto o snapshot
@@ -239,12 +264,96 @@ export function useSubscription() {
           });
           setLoading(false);
         }
-        let activeUnsubscribeSnap: (() => void) | null = null;
+        // Aplica o doc (principal ou legado) e, se estava ATIVA mas
+        // já expirou, marca EXPIRADA no MESMO doc de onde veio.
+        const applyUserDoc = async (data: any, ref: any) => {
+          applyStatus(data, gen);
+          const isExplicitlyActive = data.subscription === "ACTIVE" || data.assinatura === "ATIVA";
+          const expDateStr = data.dataExpiracao || data.expirationDate;
+          let isExpired = false;
+          if (expDateStr) {
+            const expDate = new Date(expDateStr);
+            if (!isNaN(expDate.getTime()) && expDate.getFullYear() < 2099) {
+              isExpired = expDate.getTime() <= Date.now();
+            }
+          }
+          if (isExplicitlyActive && isExpired) {
+            try {
+              const { updateDoc } = await import("firebase/firestore");
+              if (disposed || gen !== authGeneration) return;
+              await updateDoc(ref, {
+                assinatura: "EXPIRADA",
+                subscription: "INACTIVE",
+              });
+            } catch (e) {
+              console.warn("Silenced error:", e);
+            }
+          }
+          if (!disposed && gen === authGeneration) setLoading(false);
+        };
+
+        const applyNoUserDoc = () => {
+          if (disposed || gen !== authGeneration) return;
+          clearExpiryTimer();
+          markSnapshotReceived();
+          if (isAdminEmail(emailRef.current)) {
+            setIsPremium(true);
+            setIsVitalicio(true);
+            setLoading(false);
+            return;
+          }
+          setIsPremium(isDev);
+          setTrial(NO_TRIAL);
+          setIsPlus(false);
+          setIsVitalicio(false);
+          setLoading(false);
+        };
+
+        // Conta legada (só users/{uid}): listener em tempo real no
+        // doc legado — pagamento/upgrade/revogação refletem sem
+        // reload (auditoria v1.5.170). No máximo um; morre quando o
+        // principal passar a existir, no logout/troca e no cleanup.
+        let legacyRetryAttempt = 0;
+        let primaryDocExists = false;
+        const attachLegacySubscriptionListener = (targetUser: any) => {
+          if (disposed || gen !== authGeneration || legacyUnsubscribeSnap || primaryDocExists) return;
+          const legacyRef = doc(db, "users", targetUser.uid);
+          legacyUnsubscribeSnap = onSnapshot(
+            legacyRef,
+            async (legacySnap) => {
+              if (disposed || gen !== authGeneration) return;
+              if (legacySnap.metadata?.fromCache && !legacySnap.exists()) return;
+              legacyRetryAttempt = 0;
+              if (legacySnap.exists()) {
+                await applyUserDoc(legacySnap.data(), legacyRef);
+              } else {
+                applyNoUserDoc();
+              }
+            },
+            (err) => {
+              // Listener morto por erro: zera e reanexa com retry
+              // limitado (o principal ausente pode nunca reemitir);
+              // status atual preservado durante a janela.
+              console.warn("[useSubscription] Listener legado indisponível:", err?.message || err);
+              legacyUnsubscribeSnap = null;
+              if (legacyRetryAttempt < 2) {
+                legacyRetryAttempt += 1;
+                window.setTimeout(() => {
+                  if (!disposed && gen === authGeneration) {
+                    attachLegacySubscriptionListener(targetUser);
+                  }
+                }, 600);
+              }
+            }
+          );
+        };
 
         const attachUserSubscriptionListener = (targetUser: any, retryAttempt = 0) => {
           if (disposed || gen !== authGeneration) return;
           const userRef = doc(db, "usuarios", targetUser.uid);
 
+          // Retry nunca sobrescreve sem cancelar o anterior.
+          clearSnapshotListener();
           activeUnsubscribeSnap = onSnapshot(
             userRef,
             async (snapshot) => {
@@ -256,63 +365,13 @@ export function useSubscription() {
                 return;
               }
               if (snapshot.exists()) {
-                const data = snapshot.data();
-                applyStatus(data, gen);
-
-                // Se o documento estava como ATIVA mas já expirou, atualiza no Firestore
-                const isExplicitlyActive = data.subscription === "ACTIVE" || data.assinatura === "ATIVA";
-                const expDateStr = data.dataExpiracao || data.expirationDate;
-                let isExpired = false;
-                if (expDateStr) {
-                  const expDate = new Date(expDateStr);
-                  if (!isNaN(expDate.getTime()) && expDate.getFullYear() < 2099) {
-                    isExpired = expDate.getTime() <= Date.now();
-                  }
-                }
-                if (isExplicitlyActive && isExpired) {
-                  try {
-                    const { updateDoc } = await import("firebase/firestore");
-                    if (disposed || gen !== authGeneration) return;
-                    await updateDoc(userRef, {
-                      assinatura: "EXPIRADA",
-                      subscription: "INACTIVE",
-                    });
-                  } catch (e) {
-                    console.warn("Silenced error:", e);
-                  }
-                }
-
-                setLoading(false);
+                // Principal existe: ele manda, legado sai de cena.
+                primaryDocExists = true;
+                clearLegacySnapshotListener();
+                await applyUserDoc(snapshot.data(), userRef);
               } else {
-                try {
-                  const { getDoc } = await import("firebase/firestore");
-                  const legacySnap = await getDoc(doc(db, "users", targetUser.uid));
-                  // Troca de conta durante o await: dado da anterior não
-                  // aplica (nem cai no bloco "sem doc" abaixo, que zeraria
-                  // o status da conta nova).
-                  if (disposed || gen !== authGeneration) return;
-                  if (legacySnap.exists()) {
-                    applyStatus(legacySnap.data(), gen);
-                    setLoading(false);
-                    return;
-                  }
-                } catch (e) {
-                  console.warn("Silenced error:", e);
-                }
-                if (disposed || gen !== authGeneration) return;
-                clearExpiryTimer();
-                markSnapshotReceived();
-                if (isAdminEmail(emailRef.current)) {
-                  setIsPremium(true);
-                  setIsVitalicio(true);
-                  setLoading(false);
-                  return;
-                }
-                setIsPremium(isDev);
-                setTrial(NO_TRIAL);
-                setIsPlus(false);
-                setIsVitalicio(false);
-                setLoading(false);
+                primaryDocExists = false;
+                attachLegacySubscriptionListener(targetUser);
               }
             },
             (err) => {
@@ -356,8 +415,15 @@ export function useSubscription() {
                   const retrySnap = await getDoc(docFn(db, "usuarios", targetUser.uid));
                   if (disposed || gen !== authGeneration) return;
                   if (retrySnap.exists()) {
-                    applyStatus(retrySnap.data(), gen);
-                    setLoading(false);
+                    await applyUserDoc(retrySnap.data(), userRef);
+                    return;
+                  }
+                  // Principal ausente: cai pro legado antes de desistir.
+                  const legacySnap = await getDoc(docFn(db, "users", targetUser.uid));
+                  if (disposed || gen !== authGeneration) return;
+                  if (legacySnap.exists()) {
+                    await applyUserDoc(legacySnap.data(), docFn(db, "users", targetUser.uid));
+                    attachLegacySubscriptionListener(targetUser);
                     return;
                   }
                 } catch (retryErr) {
@@ -388,13 +454,6 @@ export function useSubscription() {
         };
 
         attachUserSubscriptionListener(user, 0);
-
-        return () => {
-          clearExpiryTimer();
-          if (activeUnsubscribeSnap) {
-            activeUnsubscribeSnap();
-          }
-        };
       } else {
         // Só limpa o cache quando um usuário REALMENTE saiu (vimos um logado
         // antes nesta página). O callback null inicial do boot não limpa —
@@ -432,6 +491,7 @@ export function useSubscription() {
       disposed = true;
       window.clearTimeout(safetyTimeout);
       clearExpiryTimer();
+      clearAllSnapshotListeners();
       unsubscribeAuth();
     };
   }, []);

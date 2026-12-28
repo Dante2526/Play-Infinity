@@ -130,15 +130,35 @@ export function setOfflinePrefs(partial: Partial<OfflinePrefs>): OfflinePrefs {
   return next;
 }
 
+let prefsFetchInFlightUid: string | null = null;
+
+/** prefsFetchedUid só persiste DEPOIS da leitura concluir: marcar
+ *  antes da rede fazia uma falha transitória na 1ª abertura matar a
+ *  busca da preferência da nuvem pra sempre neste aparelho
+ *  (auditoria v1.5.170). Recarrega o estado p/ não atropelar o scan. */
+function markPrefsFetched(uid: string): void {
+  if (auth?.currentUser?.uid !== uid) return;
+  const fresh = loadState();
+  fresh.prefsFetchedUid = uid;
+  saveState(fresh);
+}
+
 /** Adota a preferência da nuvem só se este aparelho nunca definiu
  *  (retrocompatível: sem campo na nuvem, nada muda). */
 async function fetchOfflinePrefsFromCloud(uid: string): Promise<void> {
-  if (safeLocalStorage.getItem(PREFS_KEY)) return;
+  if (prefsFetchInFlightUid === uid) return;
+  if (safeLocalStorage.getItem(PREFS_KEY)) {
+    markPrefsFetched(uid);
+    return;
+  }
+  prefsFetchInFlightUid = uid;
   try {
     const userRef = await resolveUserDocRef(uid);
     if (!userRef) return;
     const snap = await getDoc(userRef);
     if (!snap.exists()) return;
+    // Troca de conta durante a leitura: prefs da anterior não entram.
+    if (auth?.currentUser?.uid !== uid) return;
     const data = snap.data() as Record<string, unknown>;
     const cloudPrefs = normalizeOfflinePrefs({
       ...(data.offlinePrefs && typeof data.offlinePrefs === "object"
@@ -150,7 +170,12 @@ async function fetchOfflinePrefsFromCloud(uid: string): Promise<void> {
     });
     safeLocalStorage.setItem(PREFS_KEY, JSON.stringify(cloudPrefs));
     dispatch("playinfinity:offline_prefs_updated", cloudPrefs);
-  } catch {}
+    markPrefsFetched(uid);
+  } catch {
+    // Falha transitória: prefsFetchedUid NÃO marca; próximo scan tenta.
+  } finally {
+    if (prefsFetchInFlightUid === uid) prefsFetchInFlightUid = null;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -544,6 +569,17 @@ async function syncSeriesAssistindo(state: SmartState): Promise<void> {
     await setDoc(userRef, { seriesAssistindo: ids }, { merge: true });
     state.syncedSeriesHash = hash;
     state.syncedSeriesUid = user.uid;
+    // Persiste o hash: o scan dispara isto sem await e já gravou o
+    // estado antes da rede voltar — sem saveState aqui, o hash morria
+    // em memória e TODO scan repetia o setDoc (auditoria v1.5.170).
+    // Recarrega o estado atual p/ não sobrescrever seeds/telemetry
+    // que o scan gravou nesse meio-tempo.
+    if (auth?.currentUser?.uid === user.uid) {
+      const fresh = loadState();
+      fresh.syncedSeriesHash = hash;
+      fresh.syncedSeriesUid = user.uid;
+      saveState(fresh);
+    }
   } catch {}
 }
 
@@ -587,8 +623,14 @@ export async function runSmartDownloadScan(): Promise<void> {
     // (8) preferência da nuvem (1x por conta) + audiência direcionada.
     const user = auth?.currentUser;
     if (user && state.prefsFetchedUid !== user.uid) {
-      state.prefsFetchedUid = user.uid;
-      void fetchOfflinePrefsFromCloud(user.uid);
+      // Não marcar antes da rede: quem marca é o fetch, após concluir
+      // (ou já, se este aparelho já tem preferência local definida —
+      // aí o saveState deste scan preserva a marca).
+      if (safeLocalStorage.getItem(PREFS_KEY)) {
+        state.prefsFetchedUid = user.uid;
+      } else {
+        void fetchOfflinePrefsFromCloud(user.uid);
+      }
     }
     void syncSeriesAssistindo(state);
 

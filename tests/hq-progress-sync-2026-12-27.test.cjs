@@ -166,7 +166,8 @@ test('fiação: ComicsPage baixa, marca dirty e ouve outro aparelho', () => {
 test('fiação: App aplica do snapshot, baixa no login/perfil e limpa na troca', () => {
   const app = read('src/App.tsx');
   assert.match(app, /applyRemoteHqProgress\(data, currentUser\.uid\)/);
-  assert.match(app, /!snap\.metadata\?\.hasPendingWrites[\s\S]{0,200}applyRemoteHqProgress/);
+  assert.match(app, /handleUserDocData\(snap\.data\(\), !!snap\.metadata\?\.hasPendingWrites\)/);
+  assert.match(app, /if \(isSubscribed && !hasPendingWrites\) \{\s*applyRemoteHqProgress\(data, currentUser\.uid\);/);
   assert.match(app, /fetchHqProgressFromCloud\(\)/);
   assert.match(app, /fetchHqProgressFromCloud\(auth\.currentUser\.uid, activeProfile\.id\)/);
   assert.ok(

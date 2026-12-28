@@ -161,10 +161,10 @@ service cloud.firestore {
         "playbackHistory", "watchedEpisodes"
       ];
       let affectedKeys = request.resource.data.diff(resource.data).affectedKeys();
-      let hasOnlyAllowed = affectedKeys.hasOnly(allowedKeys);
-
-      let tryingToChangeSubscription = affectedKeys.hasAny(["assinatura", "subscription"]);
-      let isValidSubscriptionChange = !tryingToChangeSubscription || (
+      // hasOnlyAllowed inline no return e tryingToChangeSubscription
+      // inline abaixo: o Firestore limita 10 variáveis por função e
+      // favOk/legacyOk precisaram dos slots (publicado em 2026-12-28).
+      let isValidSubscriptionChange = !affectedKeys.hasAny(["assinatura", "subscription"]) || (
         request.resource.data.assinatura == "EXPIRADA" && 
         request.resource.data.subscription == "INACTIVE"
       );
@@ -225,33 +225,33 @@ service cloud.firestore {
       // Favoritos/notificações por perfil: mapas/listas com teto.
       let favOk =
         (!affectedKeys.hasAny(["favoritos"])
-          || (request.resource.data.favoritos is list && request.resource.data.favoritos.size() <= 5000))
+          || !("favoritos" in request.resource.data) || (request.resource.data.favoritos is list && request.resource.data.favoritos.size() <= 5000))
         && (!affectedKeys.hasAny(["favoritosTodosPerfis"])
-          || (request.resource.data.favoritosTodosPerfis is list
+          || !("favoritosTodosPerfis" in request.resource.data) || (request.resource.data.favoritosTodosPerfis is list
               && request.resource.data.favoritosTodosPerfis.size() <= 10000))
         && (!affectedKeys.hasAny(["favoritosRemovidos"])
-          || (request.resource.data.favoritosRemovidos is map && request.resource.data.favoritosRemovidos.size() <= 5000))
+          || !("favoritosRemovidos" in request.resource.data) || (request.resource.data.favoritosRemovidos is map && request.resource.data.favoritosRemovidos.size() <= 5000))
         && (!affectedKeys.hasAny(["favoritosTimestamps"])
-          || (request.resource.data.favoritosTimestamps is map && request.resource.data.favoritosTimestamps.size() <= 5000))
+          || !("favoritosTimestamps" in request.resource.data) || (request.resource.data.favoritosTimestamps is map && request.resource.data.favoritosTimestamps.size() <= 5000))
         && (!affectedKeys.hasAny(["favoritosTipos"])
-          || (request.resource.data.favoritosTipos is map && request.resource.data.favoritosTipos.size() <= 5000))
+          || !("favoritosTipos" in request.resource.data) || (request.resource.data.favoritosTipos is map && request.resource.data.favoritosTipos.size() <= 5000))
         && (!affectedKeys.hasAny(["favoritosPorPerfil"])
-          || (request.resource.data.favoritosPorPerfil is map && request.resource.data.favoritosPorPerfil.size() <= 50))
+          || !("favoritosPorPerfil" in request.resource.data) || (request.resource.data.favoritosPorPerfil is map && request.resource.data.favoritosPorPerfil.size() <= 50))
         && (!affectedKeys.hasAny(["favoritosRemovidosPorPerfil"])
-          || (request.resource.data.favoritosRemovidosPorPerfil is map && request.resource.data.favoritosRemovidosPorPerfil.size() <= 50))
+          || !("favoritosRemovidosPorPerfil" in request.resource.data) || (request.resource.data.favoritosRemovidosPorPerfil is map && request.resource.data.favoritosRemovidosPorPerfil.size() <= 50))
         && (!affectedKeys.hasAny(["favoritosTimestampsPorPerfil"])
-          || (request.resource.data.favoritosTimestampsPorPerfil is map && request.resource.data.favoritosTimestampsPorPerfil.size() <= 50))
+          || !("favoritosTimestampsPorPerfil" in request.resource.data) || (request.resource.data.favoritosTimestampsPorPerfil is map && request.resource.data.favoritosTimestampsPorPerfil.size() <= 50))
         && (!affectedKeys.hasAny(["favoritosTiposPorPerfil"])
-          || (request.resource.data.favoritosTiposPorPerfil is map && request.resource.data.favoritosTiposPorPerfil.size() <= 50))
+          || !("favoritosTiposPorPerfil" in request.resource.data) || (request.resource.data.favoritosTiposPorPerfil is map && request.resource.data.favoritosTiposPorPerfil.size() <= 50))
         && (!affectedKeys.hasAny(["readNotificationsPorPerfil"])
-          || (request.resource.data.readNotificationsPorPerfil is map && request.resource.data.readNotificationsPorPerfil.size() <= 50));
+          || !("readNotificationsPorPerfil" in request.resource.data) || (request.resource.data.readNotificationsPorPerfil is map && request.resource.data.readNotificationsPorPerfil.size() <= 50));
       // Legado só pode SUMIR (deleteField): escrever payload novo
       // nesses campos continua negado.
       let legacyOk =
         (!affectedKeys.hasAny(["playbackHistory"]) || !("playbackHistory" in request.resource.data))
         && (!affectedKeys.hasAny(["watchedEpisodes"]) || !("watchedEpisodes" in request.resource.data));
 
-      return hasOnlyAllowed && isValidSubscriptionChange && isValidSourceChange
+      return affectedKeys.hasOnly(allowedKeys) && isValidSubscriptionChange && isValidSourceChange
         && referralCodeOk && pushOk && hqOk && favOk && legacyOk;
     }
 

@@ -35,8 +35,9 @@ async function compileModule(entry) {
 test('7: useSubscription checa geração após cada await e no applyStatus', () => {
   const src = read('src/hooks/useSubscription.ts');
   assert.match(src, /const applyStatus = \(data: any, gen: number\) => \{\s*if \(disposed \|\| gen !== authGeneration\) return;/);
-  // Legado: guarda entre o getDoc e o applyStatus/bloco sem-doc.
-  assert.match(src, /const legacySnap = await getDoc\(doc\(db, "users", targetUser\.uid\)\);[\s\S]{0,400}?if \(disposed \|\| gen !== authGeneration\) return;\s*if \(legacySnap\.exists\(\)\) \{\s*applyStatus\(legacySnap\.data\(\), gen\);/);
+  // Legado: listener em tempo real em users/{uid} com guarda de
+  // geração no callback (auditoria v1.5.170).
+  assert.match(src, /legacyUnsubscribeSnap = onSnapshot\(\s*legacyRef,\s*async \(legacySnap\) => \{\s*if \(disposed \|\| gen !== authGeneration\) return;/);
   // Retry do listener com erro: mesma guarda.
   assert.match(src, /const retrySnap = await getDoc\(docFn\(db, "usuarios", targetUser\.uid\)\);\s*if \(disposed \|\| gen !== authGeneration\) return;/);
   // Nenhum applyStatus sem geração sobrou.
