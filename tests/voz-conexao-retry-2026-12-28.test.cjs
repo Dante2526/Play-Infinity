@@ -69,7 +69,8 @@ test('voz: busca one-shot libera fallback nativo no mobile; player não', () => 
   const search = fs.readFileSync(path.join(root, 'src/hooks/useVoiceSearch.ts'), 'utf8');
   const live = fs.readFileSync(path.join(root, 'src/components/LivePlayerModal.tsx'), 'utf8');
   assert.match(capture, /opts\.allowNativeFallback \|\| !isMobileAudioFocusSensitive\(\)/);
-  assert.match(search, /allowNativeFallback: true/);
+  // Fallback nativo só sem vídeo atrás: acompanha preferNative (revisão dual).
+  assert.match(search, /allowNativeFallback: preferNative/);
   assert.doesNotMatch(live, /allowNativeFallback/);
 });
 

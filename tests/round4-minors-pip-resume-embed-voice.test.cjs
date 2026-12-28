@@ -34,13 +34,6 @@ const voice = loadPureModule('src/utils/voiceCommandParser.ts', [
   'parseVoiceCommand', 'hasVoiceNegation', 'normalizeVoiceText',
   'extractCommandAfterWakeWord',
 ]);
-const liveVoice = loadPureModule('src/utils/liveVoiceCommands.ts', [
-  'parseLiveVoiceCommand', 'matchLiveChannelByName',
-], {
-  normalizeVoiceText: voice.normalizeVoiceText,
-  extractCommandAfterWakeWord: voice.extractCommandAfterWakeWord,
-  hasVoiceNegation: voice.hasVoiceNegation,
-});
 
 // ---------------------------------------------------------------- (a)
 test('PiP: dono reivindicado manda; auto-PiP infere foreground/tocando', () => {
@@ -249,22 +242,4 @@ test('voz: números — meia hora, um e meio minuto, pouquinho, zero, temporada'
   // Velocidade continua funcionando sem unidade de tempo.
   assert.equal(voice.parseVoiceCommand('um e meio')?.playbackRate, 1.5);
   assert.equal(voice.parseVoiceCommand('velocidade um e meio')?.playbackRate, 1.5);
-});
-
-test('voz Live: negação não executa; número por extenso acha o canal', () => {
-  const channels = [
-    { id: 'globo', name: 'Globo HD' },
-    { id: 'premiere', name: 'Premiere' },
-    { id: 'premiere2', name: 'Premiere 2' },
-    { id: 'sportv2', name: 'SporTV 2' },
-  ];
-  for (const phrase of ['não fecha', 'não troca de canal', 'não próximo canal', 'não coloca na globo', 'não muta', 'não aumenta o volume']) {
-    assert.equal(liveVoice.parseLiveVoiceCommand(phrase, channels), null, phrase);
-  }
-  assert.equal(liveVoice.parseLiveVoiceCommand('fecha', channels)?.action, 'CLOSE');
-  assert.equal(liveVoice.parseLiveVoiceCommand('premiere dois', channels)?.channelId, 'premiere2');
-  assert.equal(liveVoice.parseLiveVoiceCommand('coloca no sportv dois', channels)?.channelId, 'sportv2');
-  assert.equal(liveVoice.parseLiveVoiceCommand('premiere 2', channels)?.channelId, 'premiere2');
-  // Número solto continua não trocando p/ canal arbitrário.
-  assert.equal(liveVoice.parseLiveVoiceCommand('canal dois', channels), null);
 });

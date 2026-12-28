@@ -27,13 +27,6 @@ const voice = loadPureModule('src/utils/voiceCommandParser.ts', [
   'parseVoiceCommand', 'hasVoiceNegation', 'normalizeVoiceText',
   'extractCommandAfterWakeWord',
 ]);
-const liveVoice = loadPureModule('src/utils/liveVoiceCommands.ts', [
-  'parseLiveVoiceCommand',
-], {
-  normalizeVoiceText: voice.normalizeVoiceText,
-  extractCommandAfterWakeWord: voice.extractCommandAfterWakeWord,
-  hasVoiceNegation: voice.hasVoiceNegation,
-});
 
 const history = loadProduction('src/services/playbackHistory.ts', [
   'MAX_CLOCK_SKEW_MS', 'clampFutureTimestamp', 'nextUpdatedAt',
@@ -100,11 +93,6 @@ test('voz: "sem/deixa de + infinitivo" é negação, não comando', () => {
   // Substantivo continua comando.
   assert.equal(voice.parseVoiceCommand('sem legenda')?.action, 'SUBTITLES_OFF');
   assert.equal(voice.parseVoiceCommand('sem som')?.action, 'MUTE');
-  // Live herda a guarda.
-  const channels = [{ id: 'globo', name: 'Globo HD' }];
-  assert.equal(liveVoice.parseLiveVoiceCommand('sem fechar', channels), null);
-  assert.equal(liveVoice.parseLiveVoiceCommand('sem trocar de canal', channels), null);
-  assert.equal(liveVoice.parseLiveVoiceCommand('fecha', channels)?.action, 'CLOSE');
 });
 
 test('voz: seek composto soma o segundo termo', () => {
@@ -125,9 +113,8 @@ test('embed Live suspenso: pausa intencional, resume pelos controles, sem isPlay
   assert.match(modal, /setEmbedSuspended\(true\);\s*setIsPlaying\(false\);[\s\S]{0,400}userPausedRef\.current = true;/);
   // Efeito do player não marca tocando com iframe desmontado.
   assert.match(modal, /setIsPlaying\(!embedSuspendedRef\.current && !castActiveRef\.current\)/);
-  // togglePlay (botão/teclado) e voz PLAY saem da suspensão.
+  // togglePlay (botão/teclado) sai da suspensão.
   assert.match(modal, /if \(isEmbedStream && embedSuspended\) \{/);
-  assert.match(modal, /!\(embedSuspended && \(cmd\.action === 'PLAY' \|\| cmd\.action === 'PAUSE'\)\)/);
   // Reload manual e escolha manual de servidor saem da suspensão.
   assert.ok((modal.match(/embedSuspendedRef\.current = false;/g) || []).length >= 4);
   // MediaSession (fone) alcança o embed via pipControlAction etiquetado.

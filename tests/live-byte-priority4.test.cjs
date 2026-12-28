@@ -1,6 +1,6 @@
 // Prioridade 4 Live/Byte: auto-remoção com re-sondagem fresca, guarda
 // anti-tranches, dispensa respeitada, servidor único com teto/backoff,
-// voz só da hipótese primária, troca externa sem vazar servidor/embed,
+// troca externa sem vazar servidor/embed,
 // embed honesto, referer/UA, DASH sem canal fixo, prev/next fora da
 // lista, snapshot vivo, bloqueado que não ressuscita em rename e cópia
 // custom que não congela URL antiga. Hermético: sem rede/streams.
@@ -36,10 +36,9 @@ async function loadModule(entry) {
   }
 }
 
-let shared, voice, liveData, streamUrl;
+let shared, liveData, streamUrl;
 before(async () => {
   shared = await loadModule('server/services/sentinelShared');
-  voice = await loadModule('src/utils/liveVoiceCommands');
   liveData = await loadModule('src/data/liveChannels');
   streamUrl = await loadModule('src/services/liveStreamUrl');
 });
@@ -111,39 +110,6 @@ test('byte wiring: re-sonda persistidos antes de remover e exige frescor', () =>
   assert.match(src, /lastConclusiveDeadAt\.delete\(alertId\)/);
   // Auto-remoção continua ligada por padrão.
   assert.match(src, /autoRemove: process\.env\.SENTINEL_AUTO_REMOVE !== "0"/);
-});
-
-// ── Voz #15 + mudo + número solto ──────────────────────────────────────────
-const CHANNELS = [
-  { id: 'globo', name: 'Globo HD' },
-  { id: 'sportv', name: 'SporTV' },
-  { id: 'sportv5', name: 'SporTV 5' },
-  { id: 'premiere5', name: 'Premiere 5' },
-  { id: 'record', name: 'Record TV' },
-];
-
-test('voz: nome de canal só da hipótese primária', () => {
-  assert.equal(voice.parseBestLiveVoiceAlternative(['coloca na globo', 'coloca na record'], CHANNELS)?.channelId, 'globo');
-  // Secundária fantasiosa casando nome não troca o canal.
-  assert.equal(voice.parseBestLiveVoiceAlternative(['blablabla qualquer', 'coloca na globo'], CHANNELS), null);
-  assert.equal(voice.parseBestLiveVoiceAlternative(['hmm', 'globo'], CHANNELS), null);
-  // Comando explícito em hipótese secundária continua valendo.
-  assert.equal(voice.parseBestLiveVoiceAlternative(['proximo canau', 'próximo canal'], CHANNELS)?.action, 'NEXT_CHANNEL');
-});
-
-test('voz: "tira o mudo" ativa o som (não silencia)', () => {
-  assert.equal(voice.parseLiveVoiceCommand('tira o mudo', CHANNELS)?.action, 'MUTE_OFF');
-  assert.equal(voice.parseLiveVoiceCommand('tirar o mudo', CHANNELS)?.action, 'MUTE_OFF');
-  assert.equal(voice.parseLiveVoiceCommand('tirar do mudo', CHANNELS)?.action, 'MUTE_OFF');
-  assert.equal(voice.parseLiveVoiceCommand('mudo', CHANNELS)?.action, 'MUTE_ON');
-  assert.equal(voice.parseLiveVoiceCommand('tirar o som', CHANNELS)?.action, 'MUTE_ON');
-});
-
-test('voz: "canal 5" não pega o primeiro canal com token 5', () => {
-  assert.equal(voice.parseLiveVoiceCommand('canal 5', CHANNELS), null);
-  assert.equal(voice.matchLiveChannelByName('5', CHANNELS), null);
-  assert.equal(voice.parseLiveVoiceCommand('premiere 5', CHANNELS)?.channelId, 'premiere5');
-  assert.equal(voice.parseLiveVoiceCommand('sportv 5', CHANNELS)?.channelId, 'sportv5');
 });
 
 // ── Bloqueado x rename / custom fresco / prev-next ─────────────────────────

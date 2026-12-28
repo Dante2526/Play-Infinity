@@ -17,7 +17,7 @@ import {
   syncMicrophonePermission
 } from '../services/voicePermissionService';
 import { getVoiceIdToken, setVoiceIdTokenProvider } from '../services/voiceAuthToken';
-import { runVoiceSttRequest, postVoiceSttWithRetry } from '../utils/voiceCapture';
+import { runVoiceSttRequest, postVoiceSttWithRetry, createVoiceWorkletNode } from '../utils/voiceCapture';
 import { getApiBaseUrl } from '../utils/apiBaseUrl';
 
 export { setVoiceIdTokenProvider };
@@ -757,6 +757,9 @@ export function usePlayerVoiceAssistant({
 
     isStartingRef.current = true;
     startingAtRef.current = Date.now();
+    // Token em paralelo: 1º uso carrega o chunk do Firebase (ida à VPS);
+    // sem prefetch isso entrava serial no 1º comando enviado.
+    void getVoiceIdToken().catch(() => {});
 
     const AudioCtx = (window as any).AudioContext || (window as any).webkitAudioContext;
     const createPlaybackAudioCtx = (): AudioContext => {
@@ -1052,32 +1055,18 @@ export function usePlayerVoiceAssistant({
       // mantém fallback automático para ScriptProcessorNode apenas em navegadores/ambientes antigos.
       let processor: any = null;
       let isWorkletNode = false;
-      const WorkletCtor = (window as any)?.AudioWorkletNode || (typeof AudioWorkletNode !== 'undefined' ? AudioWorkletNode : null);
-      if (WorkletCtor && (ctx as any).audioWorklet && typeof (ctx as any).audioWorklet.addModule === 'function') {
-        try {
-          await (ctx as any).audioWorklet.addModule('/voice-capture-worklet.js');
-          if (!isContinuousRef.current && !oneShotPendingRef.current) {
-            try { stream.getTracks().forEach(t => t.stop()); } catch {}
-            try { if (ctx.state !== 'closed') void ctx.close(); } catch {}
-            isStartingRef.current = false;
-            return;
-          }
-          const workletNode = new WorkletCtor(ctx, 'voice-capture-processor', {
-            numberOfInputs: 1,
-            numberOfOutputs: 1,
-            outputChannelCount: [1],
-            processorOptions: { bufferSize },
-          });
-          workletNode.port.onmessage = (ev: MessageEvent) => {
-            if (ev.data instanceof Float32Array) {
-              processAudioFrame(ev.data);
-            }
-          };
-          processor = workletNode;
-          isWorkletNode = true;
-        } catch {
-          processor = null;
-        }
+      // Worklet inline via Blob (sem ida à VPS a cada sessão); arquivo
+      // público e ScriptProcessor seguem como fallback no helper.
+      processor = await createVoiceWorkletNode(ctx, bufferSize, processAudioFrame);
+      if (processor) isWorkletNode = true;
+      // Parou enquanto o worklet carregava (inclusive fallback de rede
+      // retornando null): não montar ScriptProcessor com stream/ctx abertos.
+      if (!isContinuousRef.current && !oneShotPendingRef.current) {
+        try { processor?.port?.close?.(); } catch {}
+        try { stream.getTracks().forEach(t => t.stop()); } catch {}
+        try { if (ctx.state !== 'closed') void ctx.close(); } catch {}
+        isStartingRef.current = false;
+        return;
       }
 
       if (!processor) {

@@ -131,7 +131,7 @@ test('captura: downsample 48k→16k e base da API STT', async () => {
   assert.equal(voiceSttApiBase('capacitor:'), 'https://play-infinity.stream');
 });
 
-test('integração: fallback WebAudio/STT e mic na home/live sem remontar o video', () => {
+test('integração: fallback WebAudio/STT e mic na home, sem mic no player Live, sem remontar o video', () => {
   const root = path.resolve(__dirname, '..');
   const capture = fs.readFileSync(path.join(root, 'src/utils/voiceCapture.ts'), 'utf8');
   assert.match(capture, /\/api\/voice-stt/);
@@ -147,8 +147,7 @@ test('integração: fallback WebAudio/STT e mic na home/live sem remontar o vide
   assert.match(app, /initialQuery=\{voiceSearch\.query\}/);
 
   const live = fs.readFileSync(path.join(root, 'src/components/LivePlayerModal.tsx'), 'utf8');
-  assert.match(live, /parseBestLiveVoiceAlternative/);
-  assert.match(live, /Comando de voz do canal ao vivo/);
+  assert.doesNotMatch(live, /toggleLiveVoice|Comando de voz do canal ao vivo/);
   // O <video> do Live continua sem key (mini player não remonta)
   assert.doesNotMatch(live, /<video[^>]*\bkey=/);
 });

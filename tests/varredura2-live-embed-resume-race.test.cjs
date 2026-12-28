@@ -54,10 +54,11 @@ test('troca canal/servidor/embed e cleanup incrementam a geração', () => {
   assert.match(modal, /useEffect\(\(\) => \{\s*\n\s*embedResumeSeqRef\.current \+= 1;\s*\n\s*if \(!isEmbedStream\) \{\s*\n\s*embedSuspendedRef\.current = false;\s*\n\s*setEmbedSuspended\(false\);\s*\n\s*\}\s*\n\s*\}, \[isEmbedStream, channel\.id, selectedServerIndex\]\);/);
   // Cleanup: disposed + gerações; setup limpa disposed (StrictMode).
   assert.match(modal, /modalDisposedRef\.current = false;\s*\n\s*return \(\) => \{\s*\n\s*modalDisposedRef\.current = true;\s*\n\s*embedResumeSeqRef\.current \+= 1;\s*\n\s*liveCatalogueReloadSeqRef\.current \+= 1;/);
-  // suspend + cleanup + efeito de troca + 7 saídas manuais da
-  // suspensão (toggle, reload, zap prev/next, voz, overlay, menu de
-  // servidor, gaveta) = 10 incrementos síncronos.
-  assert.equal((modal.match(/embedResumeSeqRef\.current \+= 1;/g) || []).length, 10);
+  // suspend + cleanup + efeito de troca + 6 saídas manuais da
+  // suspensão (toggle, reload, zap prev/next, overlay, menu de
+  // servidor, gaveta) = 9 incrementos síncronos (voz do Live removida
+  // em 2026-12-28 a pedido de Near).
+  assert.equal((modal.match(/embedResumeSeqRef\.current \+= 1;/g) || []).length, 9);
 });
 
 test('irmão: fetch do reload manual com geração e cast sem índice velho', () => {
@@ -70,11 +71,4 @@ test('irmão: fetch do reload manual com geração e cast sem índice velho', ()
 
 test('irmão: timer de servidor único rearma pausado/suspenso sem contar', () => {
   assert.match(modal, /if \(userPausedRef\.current \|\| embedSuspendedRef\.current\) \{\s*\n\s*singleServerReloadTimerRef\.current = setTimeout\(fireSingleServerReload, 5000\);\s*\n\s*return;\s*\n\s*\}/);
-});
-
-test('irmão: voz não executa comando após zap/unmount durante captura', () => {
-  assert.match(modal, /const voiceChannelId = channel\.id;/);
-  assert.match(modal, /const voiceStale = \(\) => modalDisposedRef\.current\s*\n\s*\|\| channelIdRef\.current !== voiceChannelId;/);
-  // Permissão, captura e erro: os três awaits guardados.
-  assert.equal((modal.match(/if \(voiceStale\(\)\) return;/g) || []).length, 3);
 });

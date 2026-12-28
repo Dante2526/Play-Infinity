@@ -55,6 +55,13 @@ export interface VoiceCaptureOptions {
    * dentro do player a disputa de AudioFocus continua proibida.
    */
   allowNativeFallback?: boolean;
+  /**
+   * Web Speech nativa PRIMEIRO mesmo no mobile (busca one-shot sem player
+   * aberto): é o caminho rápido do PC (streaming, sem worklet/PCM/POST).
+   * Se a nativa falhar por rede/indisponível, cai para o WebAudio/STT.
+   * Dentro do player/Live continua proibido (disputa de AudioFocus).
+   */
+  preferNative?: boolean;
 }
 
 export interface VoiceCaptureHandle {
@@ -151,6 +158,8 @@ export interface VoiceSttPostOptions {
   fetchFn?: typeof fetch;
   getToken?: () => Promise<string>;
   attempts?: number;
+  /** Prazo por tentativa (token+fetch). Padrão VOICE_STT_TIMEOUT_MS. */
+  timeoutMs?: number;
   sleep?: (ms: number) => Promise<void>;
 }
 
@@ -184,7 +193,7 @@ export async function postVoiceSttWithRetry(opts: VoiceSttPostOptions): Promise<
           body: opts.body,
           signal
         });
-      });
+      }, opts.timeoutMs ?? VOICE_STT_TIMEOUT_MS);
       if ((response.status === 502 || response.status === 503 || response.status === 504) && attempt < attempts) {
         await sleep(attempt === 1 ? 400 : 900);
         continue;
@@ -197,6 +206,90 @@ export async function postVoiceSttWithRetry(opts: VoiceSttPostOptions): Promise<
     }
   }
   throw lastError || new Error('STT fetch error');
+}
+
+
+/**
+ * Fonte do AudioWorklet inline (Blob): addModule('/voice-capture-worklet.js')
+ * custava uma ida à VPS a CADA captura (no-cache/must-revalidate; medido
+ * 0,71–0,97s em 2026-12-28 com a VPS saturada) com o microfone já aberto
+ * esperando. Blob elimina a rede; o arquivo público segue como fallback
+ * se a CSP/WebView recusar blob:, e o ScriptProcessor é o último recurso.
+ * Manter em sincronia com public/voice-capture-worklet.js.
+ */
+export const VOICE_WORKLET_SOURCE = `
+class VoiceCaptureProcessor extends AudioWorkletProcessor {
+  constructor(options) {
+    super();
+    const requested = Number(options?.processorOptions?.bufferSize) || 4096;
+    this.targetSize = Math.max(256, Math.min(8192, requested));
+    this.buffer = new Float32Array(this.targetSize);
+    this.offset = 0;
+    this.active = true;
+    this.port.onmessage = (event) => {
+      if (event?.data?.type === 'stop') this.active = false;
+    };
+  }
+  process(inputs) {
+    if (!this.active) return false;
+    const input = inputs?.[0]?.[0];
+    if (!input || input.length === 0) return true;
+    let readOffset = 0;
+    while (readOffset < input.length) {
+      const remaining = this.targetSize - this.offset;
+      const toCopy = Math.min(remaining, input.length - readOffset);
+      this.buffer.set(input.subarray(readOffset, readOffset + toCopy), this.offset);
+      this.offset += toCopy;
+      readOffset += toCopy;
+      if (this.offset >= this.targetSize) {
+        const chunk = this.buffer;
+        this.port.postMessage(chunk, [chunk.buffer]);
+        this.buffer = new Float32Array(this.targetSize);
+        this.offset = 0;
+      }
+    }
+    return true;
+  }
+}
+registerProcessor('voice-capture-processor', VoiceCaptureProcessor);
+`;
+
+/** Cria o AudioWorkletNode de captura sem rede (Blob) ou via arquivo público. */
+export async function createVoiceWorkletNode(
+  ctx: AudioContext,
+  bufferSize: number,
+  onFrame: (frame: Float32Array) => void
+): Promise<any | null> {
+  const WorkletCtor = (window as any).AudioWorkletNode;
+  if (!WorkletCtor || !(ctx as any).audioWorklet?.addModule) return null;
+  const build = () => {
+    const node = new WorkletCtor(ctx, 'voice-capture-processor', {
+      numberOfInputs: 1,
+      numberOfOutputs: 1,
+      outputChannelCount: [1],
+      processorOptions: { bufferSize }
+    });
+    node.port.onmessage = (ev: MessageEvent) => {
+      if (ev.data instanceof Float32Array) onFrame(ev.data);
+    };
+    return node;
+  };
+  try {
+    const blobUrl = URL.createObjectURL(new Blob([VOICE_WORKLET_SOURCE], { type: 'application/javascript' }));
+    try {
+      await (ctx as any).audioWorklet.addModule(blobUrl);
+    } finally {
+      try { URL.revokeObjectURL(blobUrl); } catch {}
+    }
+    return build();
+  } catch {
+    try {
+      await (ctx as any).audioWorklet.addModule('/voice-capture-worklet.js');
+      return build();
+    } catch {
+      return null;
+    }
+  }
 }
 
 const SEARCH_PREFIX_REGEX =
@@ -375,13 +468,22 @@ function startWebAudioCapture(
     let noiseFloor = 0.0025;
     let sending = false;
 
-    const cleanup = () => {
-      if (timeoutTimer) clearTimeout(timeoutTimer);
+    let captureReleased = false;
+    const releaseCapture = () => {
+      // Solta o microfone assim que a frase fecha: antes ele ficava aberto
+      // durante todo o POST/retry do STT (indicador do Android aceso por
+      // segundos e AudioFocus preso à toa enquanto só se espera rede).
+      if (captureReleased) return;
+      captureReleased = true;
       try { if (processor?.port) processor.port.postMessage({ type: 'stop' }); } catch {}
       try { processor?.disconnect?.(); } catch {}
       try { source?.disconnect?.(); } catch {}
       try { stream?.getTracks().forEach((t) => t.stop()); } catch {}
       try { if (ctx && ctx.state !== 'closed') void ctx.close(); } catch {}
+    };
+    const cleanup = () => {
+      if (timeoutTimer) clearTimeout(timeoutTimer);
+      releaseCapture();
     };
     const settleResolve = (alts: string[]) => {
       if (settled) return;
@@ -405,6 +507,8 @@ function startWebAudioCapture(
         return;
       }
       sending = true;
+      if (timeoutTimer) clearTimeout(timeoutTimer);
+      releaseCapture();
       const merged = new Int16Array(total);
       let offset = 0;
       for (const c of chunks) {
@@ -417,6 +521,9 @@ function startWebAudioCapture(
       postVoiceSttWithRetry({
           apiBase,
           lang: opts.lang,
+          // One-shot: tentativa pendurada não pode segurar 15s x3 antes do
+          // fallback nativo; 8s cobre o upstream (timeout do servidor).
+          timeoutMs: 8000,
           body: new Uint8Array(merged.buffer, merged.byteOffset, merged.byteLength)
         })
         .then((r) => {
@@ -482,19 +589,24 @@ function startWebAudioCapture(
         speechMs += frameMs;
         utteranceMs += frameMs;
         silenceMs = 0;
-        if (utteranceMs >= 6000) flushIfSpeech();
+        if (utteranceMs >= 4500) flushIfSpeech();
       } else if (utteranceChunks.length > 0) {
         utteranceChunks.push(pcm16);
         utteranceMs += frameMs;
         silenceMs += frameMs;
-        // 450ms de silêncio fecha a frase (comando/busca é curto)
-        if (silenceMs >= 450) flushIfSpeech();
+        // 340ms de silêncio fecha a frase (alinhado ao motor do player:
+        // 360ms; busca/comando é curto e cada 100ms aqui é delay puro)
+        if (silenceMs >= 340) flushIfSpeech();
       } else {
         noiseFloor = Math.max(0.0018, Math.min(0.012, noiseFloor * 0.94 + rms * 0.06));
         preRoll.push(pcm16);
         if (preRoll.length > maxPreRollChunks) preRoll.shift();
       }
     };
+
+    // Token em paralelo com a fala: o 1º getVoiceIdToken carrega o chunk
+    // do Firebase (ida à VPS); sem prefetch isso entrava serial no envio.
+    void getVoiceIdToken().catch(() => {});
 
     (async () => {
       const AudioCtx = (window as any).AudioContext || (window as any).webkitAudioContext;
@@ -560,25 +672,8 @@ function startWebAudioCapture(
         const muteGain = ctx.createGain();
         muteGain.gain.value = 1e-9; // silêncio sem congelar o grafo (propagatesSilence)
 
-        const WorkletCtor = (window as any).AudioWorkletNode;
-        if (WorkletCtor && (ctx as any).audioWorklet?.addModule) {
-          try {
-            await (ctx as any).audioWorklet.addModule('/voice-capture-worklet.js');
-            if (settled) return;
-            const workletNode = new WorkletCtor(ctx, 'voice-capture-processor', {
-              numberOfInputs: 1,
-              numberOfOutputs: 1,
-              outputChannelCount: [1],
-              processorOptions: { bufferSize }
-            });
-            workletNode.port.onmessage = (ev: MessageEvent) => {
-              if (ev.data instanceof Float32Array) processAudioFrame(ev.data);
-            };
-            processor = workletNode;
-          } catch {
-            processor = null;
-          }
-        }
+        processor = await createVoiceWorkletNode(ctx, bufferSize, processAudioFrame);
+        if (settled) return;
         if (!processor) {
           const legacy = ctx.createScriptProcessor(bufferSize, 1, 1);
           legacy.onaudioprocess = (e: AudioProcessingEvent) => {
@@ -607,7 +702,8 @@ export function startVoiceCapture(options: VoiceCaptureOptions = {}): VoiceCaptu
     timeoutMs: options.timeoutMs ?? 10000,
     onInterim: options.onInterim,
     preferWebAudio: options.preferWebAudio,
-    allowNativeFallback: options.allowNativeFallback
+    allowNativeFallback: options.allowNativeFallback,
+    preferNative: options.preferNative
   };
 
   let currentStop: (() => void) | null = null;
@@ -619,8 +715,13 @@ export function startVoiceCapture(options: VoiceCaptureOptions = {}): VoiceCaptu
 
   const webSpeech = hasWebSpeech();
   const webAudio = hasWebAudioStt();
+  // Sem Web Speech (ou preferWebAudio explícito) o WebAudio vem primeiro
+  // mesmo com preferNative: preferNative só desliga a preferência mobile
+  // pelo WebAudio, nunca força um motor que não existe no aparelho.
   const useWebAudioFirst =
-    webAudio && (opts.preferWebAudio || !webSpeech || isMobileAudioFocusSensitive());
+    webAudio &&
+    (!webSpeech || opts.preferWebAudio ||
+      (!opts.preferNative && isMobileAudioFocusSensitive()));
 
   const promise = (async (): Promise<string[]> => {
     if (!webSpeech && !webAudio) throw new VoiceCaptureError('unsupported');

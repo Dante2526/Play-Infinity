@@ -104,9 +104,6 @@ test('zap: onSelectChannel boolean e efeitos só após aceite', () => {
       < goAdjacent.indexOf('userPausedRef.current = false;'),
     'aceite antes de despausar/resetar',
   );
-  const voice = modal.slice(modal.indexOf("case 'CHANNEL_BY_NAME'"), modal.indexOf("case 'MUTE_ON'"));
-  assert.match(voice, /if \(!onSelectChannel\(target\)\) \{\s*\n\s*showVoiceFeedback\(`Não foi possível trocar/);
-  assert.ok(voice.indexOf('onSelectChannel(target)') < voice.indexOf('userPausedRef.current = false;'));
   const drawer = modal.slice(modal.indexOf('<LiveChannelDrawer'));
   assert.match(drawer, /if \(!onSelectChannel\(c\)\) return;/);
   const app = read('src/App.tsx');

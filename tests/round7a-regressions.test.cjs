@@ -34,13 +34,6 @@ const voice = loadPureModule('src/utils/voiceCommandParser.ts', [
   'parseVoiceCommand', 'parseBestVoiceAlternative', 'hasVoiceNegation',
   'normalizeVoiceText', 'extractCommandAfterWakeWord',
 ]);
-const liveVoice = loadPureModule('src/utils/liveVoiceCommands.ts', [
-  'parseLiveVoiceCommand', 'parseBestLiveVoiceAlternative',
-], {
-  normalizeVoiceText: voice.normalizeVoiceText,
-  extractCommandAfterWakeWord: voice.extractCommandAfterWakeWord,
-  hasVoiceNegation: voice.hasVoiceNegation,
-});
 
 // ---------------------------------------------------------------- kids Live
 test('kids Live: oficial editado (isCustom) continua visível, só servidores oficiais', () => {
@@ -145,9 +138,6 @@ test('voz: negação na primária veta hipótese secundária sem o "não"', () =
   assert.equal(voice.parseBestVoiceAlternative(['infinity não aumenta o volume', 'aumenta o volume']).command, null);
   // Sem negação, secundária continua valendo.
   assert.equal(voice.parseBestVoiceAlternative(['xyz', 'pausa']).command?.action, 'PAUSE');
-  const channels = [{ id: 'globo', name: 'Globo' }];
-  assert.equal(liveVoice.parseBestLiveVoiceAlternative(['não troca de canal', 'troca de canal'], channels), null);
-  assert.equal(liveVoice.parseBestLiveVoiceAlternative(['não coloca na globo', 'coloca na globo'], channels), null);
 });
 
 test('voz: seek composto com segundo termo composto soma certo', () => {

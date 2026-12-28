@@ -10,8 +10,7 @@ import {
   Tv,
   Settings,
   Radio,
-  AlertCircle,
-  Mic
+  AlertCircle
 } from 'lucide-react';
 import { LiveChannel, dedupeLiveServers, decideLiveFreezeRecovery, resolveAdjacentChannelIndex } from '../data/liveChannels';
 import { CastModal, controlCastMedia, endCastSession, getCastSessionState, reloadCastMedia, subscribeCastSession } from './CastModal';
@@ -33,11 +32,7 @@ import { useLiveMiniPlayer } from '../hooks/useLiveMiniPlayer';
 import { useLiveFullscreen } from '../hooks/useLiveFullscreen';
 import { registerBackInterceptor, shouldHandlePipEvent, shouldSuspendLiveEmbed } from '../utils/playerShellState';
 import { getPipOwner } from '../utils/pipPlugin';
-import { startVoiceCapture, isVoiceCaptureSupported, VoiceCaptureError, type VoiceCaptureHandle } from '../utils/voiceCapture';
-import { parseBestLiveVoiceAlternative, type ParsedLiveVoiceCommand } from '../utils/liveVoiceCommands';
-import { isMicrophonePermissionGranted, requestMicrophonePermission } from '../services/voicePermissionService';
 import { resolveLiveMediaKey } from '../utils/smartTvKeys';
-import { animatePlayerEntrance, animatePlayerExit, PLAYER_EXIT_DURATION_MS, prefersReducedMotion } from '../utils/playerExpandAnimation';
 
 interface LivePlayerModalProps {
   channel: LiveChannel;
@@ -45,7 +40,7 @@ interface LivePlayerModalProps {
   onClose: () => void;
   /**
    * true = troca aceita (kids/assinatura ok). Efeitos colaterais do
-   * zap (reset de servidor, sair da suspensão/pausa, feedback de voz)
+   * zap (reset de servidor, sair da suspensão/pausa)
    * só acontecem após o aceite — rejeitado não pode despausar nem
    * anunciar sucesso do canal que não trocou.
    */
@@ -139,7 +134,7 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
   // Embed 'dead' escolhido manualmente: auto-troca não desfaz na hora.
   const manualEmbedOverrideRef = useRef<number | null>(null);
   // Pausa intencional do usuário: recovery/online/watchdog nunca dão
-  // play por cima dela (só toggle/voz/canal novo limpam).
+  // play por cima dela (só toggle/canal novo limpam).
   const userPausedRef = useRef(false);
   // Servidor escolhido manualmente neste canal: reconexão (online)
   // mantém a escolha em vez de voltar p/ o Servidor 1.
@@ -249,61 +244,6 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
     };
   }, []);
 
-  const liveEntranceAnimRef = useRef<Animation | null>(null);
-  const liveExitAnimRef = useRef<Animation | null>(null);
-  const liveCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const [closingChannelDrawer, setClosingChannelDrawer] = useState(false);
-  const channelDrawerCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  const requestCloseChannelDrawer = useCallback(() => {
-    if (channelDrawerCloseTimerRef.current) clearTimeout(channelDrawerCloseTimerRef.current);
-    if (prefersReducedMotion()) {
-      setClosingChannelDrawer(false);
-      setShowChannelList(false);
-      return;
-    }
-    setClosingChannelDrawer(true);
-    channelDrawerCloseTimerRef.current = setTimeout(() => {
-      channelDrawerCloseTimerRef.current = null;
-      setClosingChannelDrawer(false);
-      setShowChannelList(false);
-    }, 180);
-  }, []);
-
-  const requestAnimatedLiveClose = useCallback(() => {
-    if (liveCloseTimerRef.current) return;
-    // Silencia áudio/embed na hora (0ms) enquanto o container faz fade/scale de saída.
-    if (videoRef.current) {
-      try { videoRef.current.pause(); } catch {}
-    }
-    embedSuspendedRef.current = true;
-    setEmbedSuspended(true);
-    const el = containerRef.current;
-    if (el && !prefersReducedMotion()) {
-      liveEntranceAnimRef.current?.cancel();
-      liveExitAnimRef.current = animatePlayerExit(el);
-      liveCloseTimerRef.current = setTimeout(() => {
-        liveCloseTimerRef.current = null;
-        liveExitAnimRef.current = null;
-        onClose();
-      }, PLAYER_EXIT_DURATION_MS);
-      return;
-    }
-    onClose();
-  }, [onClose]);
-
-  useEffect(() => {
-    if (containerRef.current && !prefersReducedMotion()) {
-      liveEntranceAnimRef.current = animatePlayerEntrance(containerRef.current);
-    }
-    return () => {
-      liveEntranceAnimRef.current?.cancel();
-      liveExitAnimRef.current?.cancel();
-      if (liveCloseTimerRef.current) clearTimeout(liveCloseTimerRef.current);
-      if (channelDrawerCloseTimerRef.current) clearTimeout(channelDrawerCloseTimerRef.current);
-    };
-  }, []);
-
   const {
     isNativePiP,
     isMiniPlayer,
@@ -324,7 +264,7 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
     setIsFullscreen,
     isFullscreen,
     setShowChannelList,
-    onClose: requestAnimatedLiveClose,
+    onClose,
     channelTitle: channel.name,
     onUserPausedChange: (paused) => { userPausedRef.current = paused; },
     channelNavRef,
@@ -355,7 +295,7 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
   }, [channel.id]);
 
   // Desmonte: nenhum timer de reload pendente sobrevive ao modal e
-  // nenhum fetch async (resume embed/reload/voz) conclui depois dele.
+  // nenhum fetch async (resume embed/reload) conclui depois dele.
   // O setup limpa o disposed p/ a remontagem do StrictMode (dev) não
   // nascer morta.
   useEffect(() => {
@@ -1881,7 +1821,7 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
 
   // Embed (iframe cross-origin): play/pausa/mudo/volume NÃO são
   // controláveis daqui. Nada de no-op anunciando sucesso — avisa e
-  // devolve false para voz/teclado não confirmarem o que não fizeram.
+  // devolve false para o teclado não confirmar o que não fizeram.
   const embedControlNotice = 'Neste servidor o controle é pelo player da fonte (embed).';
   const togglePlay = (): boolean => {
     // Item 6: com cast ativo, play/pause agem NA TV (controlCastMedia),
@@ -1902,7 +1842,7 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
       return true;
     }
     if (isEmbedStream && embedSuspended) {
-      // Suspenso é estado NOSSO (iframe desmontado): play/teclado/voz
+      // Suspenso é estado NOSSO (iframe desmontado): play/teclado
       // retomam remontando — antes caíam no aviso de embed e só o
       // toque no overlay/PiP saía da suspensão.
       // Saída manual supersede resume com fetch pendente (item 3).
@@ -2103,159 +2043,6 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
   const handleNextChannel = () => { goAdjacentChannel(1); };
   channelNavRef.current = { next: handleNextChannel, previous: handlePrevChannel };
 
-  // ─────────────────────────────────────────────────────────────────────────
-  // Voz no Live (one-shot pelo botão mic; NÃO remonta o elemento de vídeo: overlay
-  // irmão dos controles, comandos reusam os handlers existentes).
-  // Captura: Web Speech c/ alternativas ou WebAudio+/api/voice-stt
-  // (mobile prefere WebAudio p/ não disputar AudioFocus) — voiceCapture.ts.
-  // Parser próprio: utils/liveVoiceCommands.ts.
-  // ─────────────────────────────────────────────────────────────────────────
-  const [isVoiceListening, setIsVoiceListening] = useState<boolean>(false);
-  const [voiceFeedback, setVoiceFeedback] = useState<{ text: string; type: 'listening' | 'success' | 'error' } | null>(null);
-  const voiceCaptureRef = useRef<VoiceCaptureHandle | null>(null);
-  const voiceFeedbackTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  const showVoiceFeedback = useCallback((text: string, type: 'listening' | 'success' | 'error', ms = 2800) => {
-    setVoiceFeedback({ text, type });
-    if (voiceFeedbackTimer.current) clearTimeout(voiceFeedbackTimer.current);
-    if (type !== 'listening') {
-      voiceFeedbackTimer.current = setTimeout(() => setVoiceFeedback(null), ms);
-    }
-  }, []);
-
-  useEffect(() => {
-    return () => {
-      voiceCaptureRef.current?.stop();
-      if (voiceFeedbackTimer.current) clearTimeout(voiceFeedbackTimer.current);
-    };
-  }, []);
-
-  const executeLiveVoiceCommand = (cmd: ParsedLiveVoiceCommand) => {
-    // Embed: play/pausa/mudo/volume não executam daqui — feedback
-    // honesto em vez de anunciar sucesso de um no-op.
-    if (isEmbedStream && !(embedSuspended && (cmd.action === 'PLAY' || cmd.action === 'PAUSE')) && ['PLAY', 'PAUSE', 'MUTE_ON', 'MUTE_OFF', 'VOLUME_UP', 'VOLUME_DOWN'].includes(cmd.action)) {
-      showVoiceFeedback(embedControlNotice, 'error');
-      resetControlsTimeout();
-      return;
-    }
-    switch (cmd.action) {
-      case 'NEXT_CHANNEL':
-        if (!goAdjacentChannel(1)) { showVoiceFeedback('Não foi possível trocar de canal', 'error'); return; }
-        break;
-      case 'PREV_CHANNEL':
-        if (!goAdjacentChannel(-1)) { showVoiceFeedback('Não foi possível trocar de canal', 'error'); return; }
-        break;
-      case 'CHANNEL_BY_NAME': {
-        const target = allChannels.find((c) => c.id === cmd.channelId);
-        if (!target) return;
-        if (target.id === channel.id) {
-          showVoiceFeedback(`Já está no canal ${target.name}`, 'success');
-          return;
-        }
-        if (!onSelectChannel(target)) {
-          showVoiceFeedback(`Não foi possível trocar para ${target.name}`, 'error');
-          return;
-        }
-        // Saída manual supersede resume com fetch pendente (item 3).
-        embedResumeSeqRef.current += 1;
-        embedSuspendedRef.current = false;
-        setEmbedSuspended(false);
-        userPausedRef.current = false;
-        setCastPaused(false);
-        castPausedRef.current = false;
-        setSelectedServerIndex(0);
-        break;
-      }
-      case 'MUTE_ON':
-        // Direcional: só silencia se ainda não estiver mudo (não é toggle)
-        if (!isMuted) handleToggleMute();
-        break;
-      case 'MUTE_OFF':
-        if (isMuted) handleToggleMute();
-        break;
-      case 'FULLSCREEN':
-        if (!isFullscreen) void toggleFullscreen();
-        break;
-      case 'EXIT_FULLSCREEN':
-        if (isFullscreen) void toggleFullscreen();
-        break;
-      case 'BACK':
-        if (isFullscreen) void toggleFullscreen();
-        else handleClose();
-        break;
-      case 'CLOSE':
-        handleClose();
-        break;
-      case 'VOLUME_UP':
-        adjustVolumeGuarded(0.1);
-        break;
-      case 'VOLUME_DOWN':
-        adjustVolumeGuarded(-0.1);
-        break;
-      case 'PLAY':
-        if (!isPlaying) togglePlay();
-        break;
-      case 'PAUSE':
-        if (isPlaying) togglePlay();
-        break;
-    }
-    showVoiceFeedback(cmd.label, 'success');
-    resetControlsTimeout();
-  };
-
-  const toggleLiveVoice = async () => {
-    if (isVoiceListening) {
-      voiceCaptureRef.current?.stop();
-      return;
-    }
-    if (!isVoiceCaptureSupported()) {
-      showVoiceFeedback('Voz não suportada neste aparelho.', 'error');
-      return;
-    }
-    // Comando de voz é do canal onde foi pedido: zap/unmount durante
-    // a permissão/captura (até 8s) não pode executar PLAY/PAUSE/zap
-    // com o contexto capturado do canal anterior.
-    const voiceChannelId = channel.id;
-    const voiceStale = () => modalDisposedRef.current
-      || channelIdRef.current !== voiceChannelId;
-    if (!isMicrophonePermissionGranted()) {
-      const granted = await requestMicrophonePermission();
-      if (voiceStale()) return;
-      if (!granted && !isMicrophonePermissionGranted()) {
-        showVoiceFeedback('Permissão de microfone negada.', 'error');
-        return;
-      }
-    }
-    setIsVoiceListening(true);
-    showVoiceFeedback('Ouvindo… diga "próximo canal", o nome do canal, "mudo" ou "fechar"', 'listening');
-    const capture = startVoiceCapture({ lang: 'pt-BR', maxAlternatives: 5, timeoutMs: 8000 });
-    voiceCaptureRef.current = capture;
-    try {
-      const alternatives = await capture.promise;
-      if (voiceStale()) return;
-      const cmd = parseBestLiveVoiceAlternative(alternatives, allChannels);
-      if (cmd) {
-        executeLiveVoiceCommand(cmd);
-      } else {
-        showVoiceFeedback(`Não entendi: "${alternatives[0] || ''}"`, 'error');
-      }
-    } catch (err) {
-      if (voiceStale()) return;
-      if (err instanceof VoiceCaptureError && err.code === 'aborted') {
-        setVoiceFeedback(null);
-      } else if (err instanceof VoiceCaptureError && err.code === 'not-allowed') {
-        showVoiceFeedback('Permissão de microfone negada.', 'error');
-      } else if (err instanceof VoiceCaptureError && err.code === 'no-speech') {
-        showVoiceFeedback('Nenhuma voz detectada. Toque no microfone e fale o comando.', 'error');
-      } else {
-        showVoiceFeedback('Não foi possível reconhecer o áudio. Tente novamente.', 'error');
-      }
-    } finally {
-      if (voiceCaptureRef.current === capture) voiceCaptureRef.current = null;
-      setIsVoiceListening(false);
-    }
-  };
-
   // Keyboard navigation
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -2271,7 +2058,7 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
       if (overlayOpen && !resolveLiveMediaKey(e)) {
         if (e.key === 'Escape') {
           e.preventDefault();
-          if (showChannelList) requestCloseChannelDrawer();
+          setShowChannelList(false);
           setShowServerMenu(false);
           setShowQualityMenu(false);
           setShowCastModal(false);
@@ -2681,18 +2468,7 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
           onOpenChange: setShowQualityMenu,
         }}
         onClose={handleClose}
-        onToggleChannelList={() => {
-          if (showChannelList && !closingChannelDrawer) {
-            requestCloseChannelDrawer();
-          } else {
-            if (channelDrawerCloseTimerRef.current) {
-              clearTimeout(channelDrawerCloseTimerRef.current);
-              channelDrawerCloseTimerRef.current = null;
-            }
-            setClosingChannelDrawer(false);
-            setShowChannelList(true);
-          }
-        }}
+        onToggleChannelList={() => setShowChannelList(!showChannelList)}
         onPrevChannel={handlePrevChannel}
         onTogglePlay={togglePlay}
         onNextChannel={handleNextChannel}
@@ -2707,13 +2483,12 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
           <LiveChannelDrawer
             channel={channel}
             allChannels={allChannels}
-            isClosing={closingChannelDrawer}
-            onClose={requestCloseChannelDrawer}
+            onClose={() => setShowChannelList(false)}
             onSelectChannel={(c) => {
               // Item 40: clicar no canal atual não reinicia — só
               // fecha a gaveta, stream/pausa/servidor intactos.
               if (c.id === channel.id) {
-                requestCloseChannelDrawer();
+                setShowChannelList(false);
                 return;
               }
               // Rejeitado (kids/paywall): gaveta fica aberta e nada
@@ -2732,41 +2507,6 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
           />
         )}
       </LivePlayerControls>
-      )}
-      {/* Voz no Live: botão mic + feedback (overlay; o elemento de vídeo não remonta) */}
-      {!isMiniPlayer && !isNativePiP && (showControls || isVoiceListening || voiceFeedback) && (
-        <>
-          {voiceFeedback && (
-            <div className={`absolute top-16 sm:top-20 left-1/2 -translate-x-1/2 z-40 max-w-[92%] flex items-center gap-2 rounded-full px-4 py-2 text-xs sm:text-sm shadow-lg pointer-events-none backdrop-blur-sm border ${
-              voiceFeedback.type === 'error'
-                ? 'bg-red-950/85 border-red-500/50 text-red-200'
-                : voiceFeedback.type === 'listening'
-                  ? 'bg-black/85 border-orange-500/50 text-white'
-                  : 'bg-black/85 border-white/15 text-white/90'
-            }`}>
-              <Mic className={`w-4 h-4 shrink-0 ${voiceFeedback.type === 'listening' ? 'text-orange-500 animate-pulse' : ''}`} />
-              <span className="truncate">{voiceFeedback.text}</span>
-            </div>
-          )}
-          {isVoiceCaptureSupported() && (
-            <button
-              type="button"
-              onClick={(e) => { e.stopPropagation(); void toggleLiveVoice(); }}
-              className={`absolute right-4 bottom-24 sm:bottom-28 z-40 p-3 rounded-full backdrop-blur-md border transition-all cursor-pointer shadow-xl ${
-                isVoiceListening
-                  ? 'bg-gradient-to-r from-red-600 to-orange-600 text-white border-red-500/60 shadow-[0_0_18px_rgba(239,68,68,0.7)] scale-105'
-                  : 'bg-white/10 hover:bg-orange-500/20 text-white border-white/15 hover:border-orange-500/50'
-              }`}
-              title={isVoiceListening ? 'Parar de ouvir' : 'Comando de voz: próximo canal, nome do canal, mudo, tela cheia, fechar'}
-              aria-label={isVoiceListening ? 'Parar de ouvir' : 'Comando de voz do canal ao vivo'}
-            >
-              {isVoiceListening && (
-                <span className="absolute inset-0 rounded-full bg-red-500/40 animate-ping pointer-events-none" />
-              )}
-              <Mic className={`w-5 h-5 relative z-10 ${isVoiceListening ? 'animate-pulse' : ''}`} />
-            </button>
-          )}
-        </>
       )}
       {castNotice && !isMiniPlayer && (
         <div

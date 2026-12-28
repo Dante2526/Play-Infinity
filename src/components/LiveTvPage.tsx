@@ -299,6 +299,8 @@ export const LiveTvPage: React.FC<LiveTvPageProps> = ({ activeChannel, onPlayCha
     toggleListening: toggleVoiceListening,
     clearError: clearVoiceError
   } = useVoiceSearch({
+    // TV ao vivo atrás da busca: WebAudio primeiro (sem disputar AudioFocus).
+    preferNative: false,
     onResult: (spokenText) => {
       setSearchQuery(spokenText);
     }

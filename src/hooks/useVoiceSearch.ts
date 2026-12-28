@@ -14,6 +14,11 @@ import {
 export interface UseVoiceSearchOptions {
   onResult?: (transcript: string) => void;
   lang?: string;
+  /**
+   * Web Speech nativa primeiro (rápido, igual ao PC). Desligar onde há
+   * vídeo tocando atrás da busca (disputa de AudioFocus no Android).
+   */
+  preferNative?: boolean;
 }
 
 /**
@@ -22,7 +27,7 @@ export interface UseVoiceSearchOptions {
  * /api/voice-stt onde não existe (ou quando a Web Speech falha por rede) —
  * ver src/utils/voiceCapture.ts. Antes, sem Web Speech o botão nem aparecia.
  */
-export function useVoiceSearch({ onResult, lang = 'pt-BR' }: UseVoiceSearchOptions = {}) {
+export function useVoiceSearch({ onResult, lang = 'pt-BR', preferNative = true }: UseVoiceSearchOptions = {}) {
   const [isListening, setIsListening] = useState(false);
   const [transcript, setTranscript] = useState('');
   const [interimTranscript, setInterimTranscript] = useState('');
@@ -85,8 +90,11 @@ export function useVoiceSearch({ onResult, lang = 'pt-BR' }: UseVoiceSearchOptio
       lang,
       maxAlternatives: 5,
       // Busca one-shot sem vídeo tocando: se o STT cair por rede, a Web
-      // Speech nativa é fallback honesto também no mobile.
-      allowNativeFallback: true,
+      // Speech nativa é fallback honesto também no mobile. Com vídeo atrás
+      // (preferNative=false, ex. TV ao vivo) o fallback nativo também fica
+      // desligado pra não disputar AudioFocus.
+      allowNativeFallback: preferNative,
+      preferNative,
       onInterim: (text) => { if (isCurrent()) setInterimTranscript(text); }
     });
     captureRef.current = capture;
@@ -128,7 +136,7 @@ export function useVoiceSearch({ onResult, lang = 'pt-BR' }: UseVoiceSearchOptio
         setIsListening(false);
       }
     }
-  }, [lang]);
+  }, [lang, preferNative]);
 
   const stopListening = useCallback(() => {
     generationRef.current += 1;
