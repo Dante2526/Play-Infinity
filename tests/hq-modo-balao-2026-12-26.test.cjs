@@ -373,8 +373,8 @@ test('detecção: página do Near 2026-12-27 — 13 balões, amarelos e vermelho
   assert.equal(found.length, 8, `sem duplicata nem fantasma: ${found.length}`);
   const lobes = found.filter((b) => b.clip);
   assert.ok(lobes.length >= 2, 'lóbulos ligados do cluster com clip pro zoom');
-  // Clip persiste no storage e chave é v3 (re-scan da página).
-  assert.match(balloon.BALLOON_STORAGE_PREFIX, /:v3:$/, 'storage v3 força re-scan');
+  // Clip persiste no storage e chave é v4 (re-scan da página).
+  assert.match(balloon.BALLOON_STORAGE_PREFIX, /:v4:$/, 'storage v4 força re-scan (lista de 21 da v3 morre)');
   const stored = balloon.parseStoredBalloons(JSON.stringify(lobes));
   assert.ok(stored[0].clip && stored[0].clip.y1 > stored[0].clip.y0, 'clip sobrevive ao storage');
 });
@@ -553,4 +553,60 @@ test('tinta refeita: fundo limpo, letra preta, cor da caixa preservada', async (
   assert.ok(out[37*4] > 60 && out[37*4] < 200, 'borda mantém transição (sem serrilha dura)');
   assert.ok(out[75*4] > 220 && out[75*4+2] < 80, 'amarelo da caixa preservado');
   assert.equal(out[3], 255, 'alfa intocado');
+});
+
+test('formas falsas (print 2026-12-27 p.7): balão largo não fatia, brilho sem texto fora, calha não vira forma', async () => {
+  const balloon = await loadBalloon();
+  const W = 900; const H = 1200;
+  const data = new Uint8ClampedArray(W * H * 4);
+  const set = (x, y, r, g, b) => { if (x<0||y<0||x>=W||y>=H) return; const i=(y*W+x)*4; data[i]=r;data[i+1]=g;data[i+2]=b;data[i+3]=255; };
+  for (let y=0;y<H;y+=1) for (let x=0;x<W;x+=1) set(x,y,70,110,170);
+  // Balão largo e baixo com 4 linhas de texto: antes fatiava em
+  // vários "lóbulos" (texto virava sela na distância).
+  for (let y=180;y<=340;y+=1) for (let x=140;x<=760;x+=1) {
+    const outer=((x-450)/314)**2+((y-260)/84)**2;
+    const inner=((x-450)/310)**2+((y-260)/80)**2;
+    if (outer<=1&&inner>1) set(x,y,10,10,10); else if (inner<=1) set(x,y,252,252,250);
+  }
+  for (let line=0;line<4;line+=1) {
+    const y0=222+line*26;
+    for (let y=y0;y<y0+11;y+=1) for (let x=270;x<=630;x+=3) set(x,y,20,20,20);
+  }
+  // Brilho amarelo sem texto (magia/pele): fora.
+  for (let y=520;y<=640;y+=1) for (let x=560;x<=780;x+=1) {
+    const d=((x-670)/110)**2+((y-580)/60)**2;
+    if (d<=1) set(x,y,248,205,90);
+  }
+  // Céu claro com contorno de quadro, sem texto: fora.
+  for (let y=500;y<=660;y+=1) for (let x=80;x<=420;x+=1) {
+    const edge=x<84||x>416||y<504||y>656;
+    if (edge) set(x,y,10,10,10); else set(x,y,225,238,248);
+  }
+  const found = balloon.detectBalloonsFromPixels(data, W, H, false);
+  assert.equal(found.length, 1, `só o balão largo, sem fatia nem falso: ${JSON.stringify(found.map((b)=>b.id))}`);
+  assert.ok(found[0].w > 0.6, 'balão largo inteiro, não fatia');
+
+  // Máscara: anel de calha branca em volta de quadro colorido não
+  // preenche o quadro (forma branca gigante do print).
+  const MW = 400; const MH = 300;
+  const crop = new Uint8ClampedArray(MW * MH * 4);
+  const cset = (x,y,r,g,b)=>{const i=(y*MW+x)*4;crop[i]=r;crop[i+1]=g;crop[i+2]=b;crop[i+3]=255;};
+  for (let y=0;y<MH;y+=1) for (let x=0;x<MW;x+=1) {
+    const gutter = x<26||x>MW-27||y<26||y>MH-27;
+    if (gutter) cset(x,y,250,250,250); else cset(x,y,60,110,175);
+  }
+  // Balão de verdade no centro do quadro.
+  for (let y=105;y<=195;y+=1) for (let x=130;x<=270;x+=1) {
+    const outer=((x-200)/74)**2+((y-150)/49)**2;
+    const inner=((x-200)/70)**2+((y-150)/45)**2;
+    if (outer<=1&&inner>1) cset(x,y,10,10,10); else if (inner<=1) cset(x,y,252,252,250);
+  }
+  for (let y=140;y<=160;y+=7) for (let x=165;x<=235;x+=1) cset(x,y,20,20,20);
+  const mask = balloon.balloonMaskFromPixels(crop, MW, MH);
+  assert.ok(mask, 'máscara do balão central');
+  const alphaAt=(x,y)=>{const mx=x-mask.x,my=y-mask.y;return(mx<0||my<0||mx>=mask.width||my>=mask.height)?0:mask.alpha[my*mask.width+mx];};
+  assert.equal(alphaAt(200,150),255,'balão visível');
+  assert.equal(alphaAt(60,60),0,'quadro não foi preenchido de branco');
+  assert.equal(alphaAt(10,10),0,'calha fora da forma');
+  assert.ok(mask.width < MW*0.6 && mask.height < MH*0.6, 'forma é o balão, não o recorte');
 });

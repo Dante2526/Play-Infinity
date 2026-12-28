@@ -76,14 +76,19 @@ function extractBalloonShape(src: string, balloon: HqBalloon): Promise<BalloonSh
           }
         : null;
       const attemptMask = balloonMaskFromPixels(pixels.data, width, height, clip);
-      if (!attemptMask) return null;
+      // Recorte maior pode perder a forma (fundo conectado):
+      // fica com a última forma boa em vez de desistir.
+      if (!attemptMask) break;
       canvas = attemptCanvas;
       mask = attemptMask;
       const touch = balloonMaskCropTouch(attemptMask, width, height, rect, balloon.clip);
       // Forma cobrindo quase o recorte todo é fundo, não pontinha:
       // crescer mais só traria mais fundo.
       const coversCrop = attemptMask.width * attemptMask.height > width * height * 0.92;
-      if (coversCrop || (!touch.left && !touch.right && !touch.top && !touch.bottom)) break;
+      const touchSides = [touch.left, touch.right, touch.top, touch.bottom].filter(Boolean).length;
+      // Encostar em 3+ lados é rede de calha/margem, não pontinha:
+      // crescer só traz mais fundo e a forma vira o quadro.
+      if (coversCrop || touchSides >= 3 || touchSides === 0) break;
       if (touch.left) grow.left = grow.left * 2.2 + 0.02;
       if (touch.right) grow.right = grow.right * 2.2 + 0.02;
       if (touch.top) grow.top = grow.top * 2.2 + 0.02;
