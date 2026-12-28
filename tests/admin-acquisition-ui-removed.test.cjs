@@ -41,7 +41,7 @@ test('save da edição omite o campo: valor existente no Firestore é preservado
   // Sem a chave no objeto de updates, o updateDoc não toca no campo
   // (nem sobrescreve com null). O restante do save segue igual.
   const saveStart = editModal.indexOf('const handleSaveEdit');
-  const saveEnd = editModal.indexOf('await updateDoc(doc(db, "usuarios", editingUser.id), updates);');
+  const saveEnd = editModal.indexOf('await updateAdminUserDocs(editingUser.id, updates);');
   assert.ok(saveStart >= 0 && saveEnd > saveStart);
   const saveBody = editModal.slice(saveStart, saveEnd);
   assert.doesNotMatch(saveBody, /acquisitionSource/);

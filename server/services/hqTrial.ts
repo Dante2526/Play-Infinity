@@ -370,12 +370,16 @@ export async function authorizeHqRead(
     // O doc mora em `usuarios`, ou `users` legado (mesma regra do
     // trial geral/download): a janela grava no doc que o cliente lê.
     // Coleção já conhecida pelo cache pula a leitura de descoberta.
-    let collection: "usuarios" | "users" = cached?.collection ?? "usuarios";
+    // Entrada só de erro (cold-start, data:null) NÃO conhece a
+    // coleção: tratá-la como conhecida pulava o fallback legado e
+    // prendia conta users/{uid} em 403 falso após o backoff.
+    const hasKnownCollection = Boolean(cached?.data);
+    let collection: "usuarios" | "users" = hasKnownCollection ? cached!.collection : "usuarios";
     let userRef = db.collection(collection).doc(user.uid);
 
     if (opts.mode === "peek") {
       let snap = await userRef.get();
-      if (!snap.exists && !cached) {
+      if (!snap.exists && !hasKnownCollection) {
         const legacyRef = db.collection("users").doc(user.uid);
         const legacySnap = await legacyRef.get();
         if (legacySnap.exists) {
@@ -389,7 +393,7 @@ export async function authorizeHqRead(
       return toResult(user.uid, decideHqAccess(data, decideOpts));
     }
 
-    if (!cached) {
+    if (!hasKnownCollection) {
       if (!(await userRef.get()).exists) {
         const legacyRef = db.collection("users").doc(user.uid);
         if ((await legacyRef.get()).exists) {

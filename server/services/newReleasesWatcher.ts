@@ -2,6 +2,7 @@ import fs from "fs";
 import path from "path";
 import { getAdminDb, getAdminMessaging, getAdminFieldValue } from "../firebaseAdmin";
 import { buildPushPayload, isDeadFcmTokenError, isMarketingQuietHours, isPrimaryPushInstance } from "./pushPayload";
+import { mergeAuthoritativeUserDocs } from "./userDocs";
 import { readCatalogOverlay, atomicWriteJsonSync, type CatalogOverlay } from "./catalogueSync";
 
 /**
@@ -255,14 +256,7 @@ async function sendReleasePush(message: { title: string; body: string }): Promis
     db.collection("usuarios").where("notifPermission", "==", "granted").get(),
     db.collection("users").where("notifPermission", "==", "granted").get(),
   ]);
-  const audience: any[] = [...primarySnap.docs];
-  const primaryIds = new Set(primarySnap.docs.map((d: any) => d.id));
-  for (const legacyDoc of legacySnap.docs) {
-    if (primaryIds.has(legacyDoc.id)) continue;
-    const primaryDoc = await db.collection("usuarios").doc(legacyDoc.id).get();
-    if (primaryDoc.exists) continue; // principal manda (inclusive opt-out)
-    audience.push(legacyDoc);
-  }
+  const audience: any[] = await mergeAuthoritativeUserDocs(db, primarySnap.docs, legacySnap.docs);
   const seenDocs = new Map<string, { ref: any; tokens: string[] }>();
   const tokenOwners = new Map<string, any[]>(); // token -> refs dos donos
   for (const docSnap of audience) {

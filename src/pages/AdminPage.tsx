@@ -7,7 +7,7 @@ import {
   type SubscriptionEventType,
   type SubscriptionHistoryEntry,
 } from "../utils/subscriptionHistory";
-import { collection, getDocs, query, where, doc, deleteDoc, updateDoc, arrayUnion } from "firebase/firestore";
+import { collection, getDocs, query, where, doc, deleteDoc, arrayUnion } from "firebase/firestore";
 import { auth, db } from "../services/firebase";
 import { getFriendlyErrorMessage } from "../utils/errorTranslator";
 import { AdminDeployMonitor } from "../components/AdminDeployMonitor";
@@ -39,7 +39,7 @@ import {
 } from "../utils/adminUsers";
 
 import { registerAdminFcmToken } from "../services/pushNotifications";
-import { loadAdminUsers } from "../services/adminUsersService";
+import { loadAdminUsers, updateAdminUserDocs } from "../services/adminUsersService";
 
 export type { ClientUser } from "../types/admin";
 
@@ -456,10 +456,7 @@ export function AdminPage({ onBack }: AdminPageProps) {
         ...(!isTrialExtend && !hadFirstSub ? { firstSubscribedAt: nowIso } : {}),
       };
 
-      await updateDoc(doc(db, "usuarios", client.id), updates);
-      try {
-        await updateDoc(doc(db, "users", client.id), updates);
-      } catch(e){console.warn("Silenced error:", e);}
+      await updateAdminUserDocs(client.id, updates);
 
       setRecentlyExtended({ id: client.id, label: durationLabel, at: Date.now() });
       setTimeout(() => setRecentlyExtended((prev) => (prev?.id === client.id ? null : prev)), 1500);

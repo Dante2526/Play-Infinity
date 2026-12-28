@@ -3,7 +3,7 @@ import { Capacitor } from "@capacitor/core";
 import { FirebaseMessaging } from "@capacitor-firebase/messaging";
 import { doc, updateDoc, getDoc, arrayUnion, arrayRemove } from "firebase/firestore";
 import { auth, db, app } from "./firebase";
-import { resolveUserDocRef } from "./userDocCloudFetch";
+import { fetchUserDocShared, resolveUserDocRef } from "./userDocCloudFetch";
 
 const FCM_LOCAL_TOKEN_KEY = "playinfinity_fcm_token";
 const FCM_ADMIN_LOCAL_TOKEN_KEY = "playinfinity_admin_fcm_token";
@@ -408,8 +408,10 @@ export function setupFcmTokenRefreshListener(): () => void {
       // sem isto, desligar no perfil removia o token e a próxima rotação
       // gravava de novo por baixo dos panos.
       try {
-        const snap = await getDoc(doc(db, "usuarios", user.uid));
-        const perm = snap.exists() ? snap.data()?.notifPermission : undefined;
+        // Doc real: opt-out gravado no legado users/{uid} também
+        // barra a ressurreição do token na rotação.
+        const shared = await fetchUserDocShared(user.uid);
+        const perm = shared.exists ? shared.data?.notifPermission : undefined;
         if (perm === "denied" || perm === "dismissed") return;
       } catch { /* doc ilegível: mantém comportamento de atualizar */ }
       localStorage.setItem(FCM_LOCAL_TOKEN_KEY, token);

@@ -14,8 +14,7 @@ import {
 } from "lucide-react";
 import type { User } from "firebase/auth";
 import { Capacitor } from "@capacitor/core";
-import { doc, getDoc } from "firebase/firestore";
-import { db } from "../services/firebase";
+import { fetchUserDocShared } from "../services/userDocCloudFetch";
 import {
   registerFcmToken,
   markNotifGranted,
@@ -115,8 +114,10 @@ export function NotificationPermissionGate({
       // Lê o doc do usuário no Firestore uma única vez.
       let userDoc: any = null;
       try {
-        const snap = await getDoc(doc(db, "usuarios", uid));
-        if (snap.exists()) userDoc = snap.data();
+        // Doc real (usuarios ou legado users): leitura fixa em
+        // usuarios tratava legada como 1ª visita toda sessão.
+        const shared = await fetchUserDocShared(uid);
+        if (shared.exists) userDoc = shared.data;
       } catch { /* doc ilegível — segue com userDoc null (trata como 1ª vez) */ }
 
       const action = decideNotifGate(userDoc, browserPerm, Date.now());

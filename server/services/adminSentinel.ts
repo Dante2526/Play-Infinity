@@ -823,12 +823,14 @@ export async function registerAdminPushToken(token: string, userEmail?: string):
       // coleção inteira por e-mail a cada token novo (quota,
       // auditoria 2026-12-27): quem tem o token gravado é o dono,
       // qualquer que seja a caixa do e-mail.
-      const [byArray, byField] = await Promise.all([
-        db.collection("usuarios").where("fcmTokens", "array-contains", cleanToken).select("fcmToken", "fcmTokens").get(),
-        db.collection("usuarios").where("fcmToken", "==", cleanToken).select("fcmToken", "fcmTokens").get(),
-      ]);
+      const ownerSnaps = await Promise.all(
+        ["usuarios", "users"].flatMap((coll) => [
+          db.collection(coll).where("fcmTokens", "array-contains", cleanToken).select("fcmToken", "fcmTokens").get(),
+          db.collection(coll).where("fcmToken", "==", cleanToken).select("fcmToken", "fcmTokens").get(),
+        ]),
+      );
       const ownerDocs = new Map<string, any>();
-      for (const d of [...byArray.docs, ...byField.docs]) ownerDocs.set(d.id, d);
+      for (const snap of ownerSnaps) for (const d of snap.docs) ownerDocs.set(d.ref.path, d);
       for (const userDoc of ownerDocs.values()) {
         const userData = userDoc.data() || {};
         const updatePayload: Record<string, any> = {

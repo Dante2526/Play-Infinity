@@ -12,6 +12,7 @@ import { getAnidigitalCatalogStatus, isAnidigitalSqliteAvailable, getAnidigitalS
 import { checkVizerHealth } from "../services/vizerDomains";
 import { getSentinelStatusShared, requestSentinelCheck, dismissSentinelAlerts, setSentinelPruneConfig, restorePrunedChannel, pruneConfirmedChannelsNow, registerAdminPushToken, sendPushToAdmins } from "../services/adminSentinel";
 import { isDelinquentUser } from "../services/dunningWatcher";
+import { mergeAuthoritativeUserDocs } from "../services/userDocs";
 import { listAllReferralCredits, revokeReferralCreditById } from "../services/referralDiscount";
 import { buildPushPayload, isDeadFcmTokenError } from "../services/pushPayload";
 import { probeHealthMedia } from "../services/playbackHealth";
@@ -1747,7 +1748,7 @@ adminOpsRouter.get("/notif-stats", async (req: Request, res: Response) => {
     // select enxuto: doc do usuário carrega histórico/favoritos
     // grandes; stats só precisam destes campos (leituras = N igual,
     // mas sem baixar o doc inteiro por usuário).
-    const snapshot = await db.collection("usuarios").select(
+    const statsFields = [
       "email", "nome", "name", "fcmToken", "fcmTokens", "notifPermission",
       "lastDunningPushAt", "isAdminDevice", "notifPromptCount", "notifDecidedAt",
       "tipoAcesso", "accessType", "testarAte", "testarAteEm", "testeExpiracao",
@@ -1755,7 +1756,14 @@ adminOpsRouter.get("/notif-stats", async (req: Request, res: Response) => {
       "expirationDate", "plano", "asaasPaymentId", "asaasPaymentDate",
       "subscriptionId", "firstSubscribedAt", "primeiraAssinaturaEm",
       "subscriptionHistory", "dataPagamento", "paymentDate", "criadoPorAdmin",
-    ).get();
+    ];
+    const [primaryStatsSnap, legacyStatsSnap] = await Promise.all([
+      db.collection("usuarios").select(...statsFields).get(),
+      db.collection("users").select(...statsFields).get(),
+    ]);
+    const statsDocs = await mergeAuthoritativeUserDocs(
+      db, primaryStatsSnap.docs, legacyStatsSnap.docs, { primaryScanComplete: true },
+    );
     const now = Date.now();
 
     let granted = 0;          // notifPermission === 'granted' (decisão aceita)
@@ -1773,7 +1781,7 @@ adminOpsRouter.get("/notif-stats", async (req: Request, res: Response) => {
       notifPromptCount: number; notifDecidedAt: number | null;
     }> = [];
 
-    snapshot.forEach((docSnap: any) => {
+    statsDocs.forEach((docSnap: any) => {
       const data = docSnap.data() || {};
       const tokens = new Set<string>();
       if (typeof data.fcmToken === "string" && data.fcmToken.trim()) tokens.add(data.fcmToken.trim());
@@ -1812,7 +1820,7 @@ adminOpsRouter.get("/notif-stats", async (req: Request, res: Response) => {
     const payload = {
       success: true,
       stats: {
-        total: snapshot.size,
+        total: statsDocs.length,
         granted,
         grantedWithToken,
         dismissed,
@@ -1869,11 +1877,11 @@ adminOpsRouter.post("/push", async (req: Request, res: Response) => {
 
     // Mapeia token -> documentos dos donos (para limpeza de tokens inválidos após o envio)
     const tokenOwners = new Map<string, any[]>();
-    const seenDocs = new Map<string, string[]>(); // docId -> tokens do doc
+    const seenDocs = new Map<string, { ref: any; tokens: string[] }>(); // ref.path -> dono
 
     let skippedNoPermission = 0;
-    const collectTokensFromSnapshot = (snapshot: any) => {
-      snapshot.forEach((docSnap: any) => {
+    const collectTokensFromDocs = (docs: any[]) => {
+      docs.forEach((docSnap: any) => {
         const data = docSnap.data();
         // Push manual respeita quem negou/dispensou — token velho no doc
         // (nativo salva até sem permissão) não é consentimento.
@@ -1891,7 +1899,7 @@ adminOpsRouter.post("/push", async (req: Request, res: Response) => {
         }
         if (tokens.length === 0) return;
         const unique = [...new Set(tokens)];
-        seenDocs.set(docSnap.id, unique);
+        seenDocs.set(docSnap.ref.path, { ref: docSnap.ref, tokens: unique });
         for (const token of unique) {
           const owners = tokenOwners.get(token) || [];
           owners.push(docSnap.ref);
@@ -1916,21 +1924,32 @@ adminOpsRouter.post("/push", async (req: Request, res: Response) => {
       // o push global já varre a coleção inteira do mesmo jeito).
       const targetSet = new Set(normalizedTargets);
       const foundEmails = new Set<string>();
-      const snapshot = await db.collection("usuarios")
-        .select("email", "fcmToken", "fcmTokens", "notifPermission").get();
+      const [primarySnap, legacySnap] = await Promise.all([
+        db.collection("usuarios").select("email", "fcmToken", "fcmTokens", "notifPermission").get(),
+        db.collection("users").select("email", "fcmToken", "fcmTokens", "notifPermission").get(),
+      ]);
+      const audienceDocs = await mergeAuthoritativeUserDocs(
+        db, primarySnap.docs, legacySnap.docs, { primaryScanComplete: true },
+      );
       const matchedDocs: any[] = [];
-      snapshot.forEach((d: any) => {
+      audienceDocs.forEach((d: any) => {
         const em = String(d.data()?.email || "").trim().toLowerCase();
         if (em && targetSet.has(em)) {
           foundEmails.add(em);
           matchedDocs.push(d);
         }
       });
-      collectTokensFromSnapshot({ forEach: (fn: any) => matchedDocs.forEach(fn) });
+      collectTokensFromDocs(matchedDocs);
       notFoundUsers = normalizedTargets.filter((e) => !foundEmails.has(e)).length;
     } else {
-      const snapshot = await db.collection("usuarios").select("fcmToken", "fcmTokens", "notifPermission").get();
-      collectTokensFromSnapshot(snapshot);
+      const [primarySnap, legacySnap] = await Promise.all([
+        db.collection("usuarios").select("fcmToken", "fcmTokens", "notifPermission").get(),
+        db.collection("users").select("fcmToken", "fcmTokens", "notifPermission").get(),
+      ]);
+      const audienceDocs = await mergeAuthoritativeUserDocs(
+        db, primarySnap.docs, legacySnap.docs, { primaryScanComplete: true },
+      );
+      collectTokensFromDocs(audienceDocs);
     }
 
     const allTokens = [...tokenOwners.keys()];
@@ -1975,7 +1994,7 @@ adminOpsRouter.post("/push", async (req: Request, res: Response) => {
     // Limpeza: remove tokens inválidos/expirados dos documentos dos donos
     let cleanedInvalid = 0;
     if (invalidTokens.size > 0) {
-      for (const [docId, tokens] of seenDocs.entries()) {
+      for (const { ref, tokens } of seenDocs.values()) {
         const remaining = tokens.filter((t) => !invalidTokens.has(t));
         if (remaining.length === tokens.length) continue;
         try {
@@ -1991,10 +2010,10 @@ adminOpsRouter.post("/push", async (req: Request, res: Response) => {
           } else {
             update.fcmToken = remaining[remaining.length - 1];
           }
-          await db.collection("usuarios").doc(docId).update(update);
+          await ref.update(update);
           cleanedInvalid++;
         } catch (err: any) {
-          console.warn("[adminOps] Falha ao limpar token FCM inválido do usuário", docId, err?.message || err);
+          console.warn("[adminOps] Falha ao limpar token FCM inválido do usuário", ref.id, err?.message || err);
         }
       }
     }

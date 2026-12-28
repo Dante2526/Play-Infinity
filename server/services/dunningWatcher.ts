@@ -2,6 +2,7 @@ import { getAdminDb, getAdminMessaging, getAdminFieldValue } from "../firebaseAd
 import { buildPushPayload, isDeadFcmTokenError, isMarketingQuietHours, isPrimaryPushInstance } from "./pushPayload";
 import { hasPaidHistory } from "./hqTrial";
 import { parseTrialTimestamp } from "../../src/utils/subscriptionStatus";
+import { mergeAuthoritativeUserDocs } from "./userDocs";
 
 /**
  * Watcher de INADIMPLENTES (retenção) — push de "saudação" convidando o
@@ -31,6 +32,7 @@ const MAX_USERS_PER_CYCLE = 200;
 
 export interface DunningCandidate {
   docId: string;
+  ref: any;
   tokens: string[];
   firstName: string | null;
   lastDunningPushAt: number;
@@ -138,10 +140,14 @@ export async function checkDunningUsers(): Promise<void> {
     const now = Date.now();
     // Só quem aceitou push é público: filtro indexado em vez de varrer
     // a coleção inteira 2x/dia (quota de leitura, auditoria 2026-12-27).
-    const snapshot = await db.collection("usuarios").where("notifPermission", "==", "granted").get();
+    const [primarySnap, legacySnap] = await Promise.all([
+      db.collection("usuarios").where("notifPermission", "==", "granted").get(),
+      db.collection("users").where("notifPermission", "==", "granted").get(),
+    ]);
+    const audienceDocs = await mergeAuthoritativeUserDocs(db, primarySnap.docs, legacySnap.docs);
 
     const candidates: DunningCandidate[] = [];
-    for (const docSnap of snapshot.docs) {
+    for (const docSnap of audienceDocs) {
       const data = docSnap.data();
       if (data.notifPermission !== "granted") continue; // só quem aceitou push
       if (!isDelinquentUser(data, now)) continue;       // só ex-assinantes vencidos
@@ -153,6 +159,7 @@ export async function checkDunningUsers(): Promise<void> {
 
       candidates.push({
         docId: docSnap.id,
+        ref: docSnap.ref,
         tokens,
         firstName: extractFirstName(data),
         lastDunningPushAt,
@@ -202,7 +209,7 @@ export async function checkDunningUsers(): Promise<void> {
           update.lastDunningPushAt = now;
         }
         if (Object.keys(update).length > 0) {
-          await db.collection("usuarios").doc(candidate.docId).update(update).catch(() => undefined);
+          await candidate.ref.update(update).catch(() => undefined);
         }
       } catch (err) {
         console.warn(`[Dunning] Falha no push para ${candidate.docId}:`, (err as Error).message);

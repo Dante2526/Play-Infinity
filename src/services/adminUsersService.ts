@@ -1,4 +1,4 @@
-import { collection, doc, getDocs, updateDoc } from "firebase/firestore";
+import { collection, doc, getDoc, getDocs, updateDoc } from "firebase/firestore";
 import { db } from "./firebase";
 import {
   buildClientSubscriptionHistory,
@@ -11,6 +11,20 @@ import {
 import { resolveUserDevices } from "./deviceSessionService";
 import type { ClientUser } from "../types/admin";
 import { fetchAdminPasswords } from "./passwordVaultClient";
+
+/**
+ * Atualiza o(s) doc(s) EXISTENTE(s) do cliente (usuarios e/ou legado
+ * users). O padrão antigo updateDoc(usuarios) -> try users nunca
+ * chegava no legado: updateDoc em doc inexistente lança e a edição
+ * de conta só-users morria no primeiro passo.
+ */
+export async function updateAdminUserDocs(id: string, updates: Record<string, any>): Promise<void> {
+  const refs = [doc(db, "usuarios", id), doc(db, "users", id)];
+  const snaps = await Promise.all(refs.map((ref) => getDoc(ref)));
+  const existing = refs.filter((_, i) => snaps[i].exists());
+  if (existing.length === 0) throw new Error("Cliente não encontrado no banco de dados.");
+  await Promise.all(existing.map((ref) => updateDoc(ref, updates)));
+}
 
 export interface AdminUsersStats {
   total: number;
@@ -37,18 +51,19 @@ export async function loadAdminUsers(
 ): Promise<{ list: ClientUser[]; stats: AdminUsersStats }> {
   // Senhas vêm do cofre do servidor (descriptografadas só p/ admin);
   // a chamada também dispara a migração do legado em texto puro.
-  const [usersSnapInitial, vault] = await Promise.all([
+  const [primarySnap, legacySnap, vault] = await Promise.all([
     getDocs(collection(db, "usuarios")),
+    getDocs(collection(db, "users")),
     fetchAdminPasswords(),
   ]);
-  let usersSnap = usersSnapInitial;
-  // Se usuarios estiver vazio, busca de users para migração pendente
-  if (usersSnap.empty) {
-    const legacySnap = await getDocs(collection(db, "users"));
-    if (!legacySnap.empty) {
-      usersSnap = legacySnap;
-    }
-  }
+  // usuarios autoritativo; legado só entra sem doc principal do
+  // mesmo uid (antes legado sumia da lista se usuarios não estivesse
+  // vazio, e migração gravava em usuarios inexistente).
+  const primaryIds = new Set(primarySnap.docs.map((d) => d.id));
+  const userDocs = [
+    ...primarySnap.docs,
+    ...legacySnap.docs.filter((d) => !primaryIds.has(d.id)),
+  ];
 
   let total = 0;
   let active = 0;
@@ -60,7 +75,7 @@ export async function loadAdminUsers(
   const fiveMinutesAgo = new Date();
   fiveMinutesAgo.setMinutes(fiveMinutesAgo.getMinutes() - 5);
 
-  usersSnap.forEach((docSnap) => {
+  userDocs.forEach((docSnap) => {
     total++;
     const data = docSnap.data();
     
@@ -110,7 +125,7 @@ export async function loadAdminUsers(
         }
         if (!migratedExpiredIds.has(docSnap.id)) {
           migratedExpiredIds.add(docSnap.id);
-          updateDoc(doc(db, "usuarios", docSnap.id), {
+          updateDoc(docSnap.ref, {
             assinatura: "EXPIRADA",
             subscription: "INACTIVE",
             subscriptionHistory: currentRawHistory,
@@ -155,7 +170,7 @@ export async function loadAdminUsers(
       if (!migratedFeeIds.has(docSnap.id)) {
         migratedFeeIds.add(docSnap.id);
         try {
-          updateDoc(doc(db, "usuarios", docSnap.id), {
+          updateDoc(docSnap.ref, {
             valorMensalidade: assignedNum,
             valor: assignedTxt
           }).catch(() => {

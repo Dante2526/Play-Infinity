@@ -26,6 +26,7 @@ import {
   updateDoc,
 } from "firebase/firestore";
 import { auth, db } from "./firebase";
+import { fetchUserDocShared } from "./userDocCloudFetch";
 import {
   WATCH_PARTY_CHAT_HISTORY_LIMIT,
   WATCH_PARTY_COLLECTION,
@@ -98,8 +99,8 @@ export async function currentPartyUser(): Promise<{ uid: string; name: string }>
   let name = sanitizeDisplayName(user.displayName, "");
   if (!name) {
     try {
-      const snap = await getDoc(doc(db, "usuarios", user.uid));
-      const data = snap.exists() ? (snap.data() as Record<string, unknown>) : null;
+      const shared = await fetchUserDocShared(user.uid);
+      const data = shared.exists ? (shared.data as Record<string, unknown>) : null;
       name = sanitizeDisplayName(data?.nome ?? data?.name, "");
     } catch {
       // Sem nome legível: genérico. Nunca bloqueia a sala por isso.

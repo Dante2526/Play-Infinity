@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import { Check, DollarSign, Key, Loader2, Percent, Plus, Timer, X } from "lucide-react";
-import { doc, updateDoc, arrayUnion, getDoc } from "firebase/firestore";
+import { doc, arrayUnion, getDoc } from "firebase/firestore";
+import { updateAdminUserDocs } from "../../services/adminUsersService";
 import { getAuth, signInWithEmailAndPassword, updateEmail, updatePassword } from "firebase/auth";
 import { initializeApp, deleteApp } from "firebase/app";
 import { db, firebaseConfig } from "../../services/firebase";
@@ -189,10 +190,7 @@ export function useAdminEditUser({ onUsersChanged, onActionSuccessToast, onActio
         }
       }
 
-      await updateDoc(doc(db, "usuarios", client.id), updates);
-      try {
-        await updateDoc(doc(db, "users", client.id), updates);
-      } catch {}
+      await updateAdminUserDocs(client.id, updates);
 
       setManualHistNote("");
       onActionSuccessToast(`Registro histórico adicionado para "${client.name || client.email}"!`, 4000);
@@ -212,20 +210,16 @@ export function useAdminEditUser({ onUsersChanged, onActionSuccessToast, onActio
         ? client.subscriptionHistory
         : [];
       try {
-        const snap = await getDoc(doc(db, "usuarios", client.id));
+        let snap = await getDoc(doc(db, "usuarios", client.id));
+        if (!snap.exists()) snap = await getDoc(doc(db, "users", client.id));
         if (snap.exists() && Array.isArray(snap.data()?.subscriptionHistory)) {
           prevHistory = snap.data().subscriptionHistory;
         }
       } catch { /* usa o da lista */ }
       const updatedHistory = prevHistory.filter((h) => h && h.id !== entryId);
-      await updateDoc(doc(db, "usuarios", client.id), {
+      await updateAdminUserDocs(client.id, {
         subscriptionHistory: updatedHistory,
       });
-      try {
-        await updateDoc(doc(db, "users", client.id), {
-          subscriptionHistory: updatedHistory,
-        });
-      } catch {}
       onActionSuccessToast("Registro removido do histórico.", 3500);
       await onUsersChanged();
     } catch (err: any) {
@@ -363,10 +357,7 @@ export function useAdminEditUser({ onUsersChanged, onActionSuccessToast, onActio
         }
       }
 
-      await updateDoc(doc(db, "usuarios", editingUser.id), updates);
-      try {
-        await updateDoc(doc(db, "users", editingUser.id), updates);
-      } catch(e){console.warn("Silenced error:", e);}
+      await updateAdminUserDocs(editingUser.id, updates);
 
       // 2. Sincroniza e-mail/senha no Firebase Auth via app temporário.
       // Sem a senha atual conhecida não dá p/ trocar no Auth: avisar em

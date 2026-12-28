@@ -3,6 +3,7 @@ import path from "path";
 import { getAdminMessaging, getAdminDb, getAdminFieldValue } from "../firebaseAdmin";
 import { buildPushPayload, isDeadFcmTokenError, isPrimaryPushInstance } from "./pushPayload";
 import { selectNewEpisodeRecipients } from "./newEpisodeAudience";
+import { mergeAuthoritativeUserDocs } from "./userDocs";
 import { readCatalogOverlay, atomicWriteJsonSync, type OverlayEpisode } from "./catalogueSync";
 
 const DATA_DIR = path.join(process.cwd(), "data");
@@ -320,16 +321,21 @@ async function sendNotificationsForUpdatedSeries(
       // plana de todos os perfis, gravada pelo cliente) +
       // seriesAssistindo. favoritosPorPerfil aninhado não é
       // consultável por array-contains — o campo plano cobre.
-      const [favSnapshot, allProfilesSnapshot, watchingSnapshot] = await Promise.all([
-        db.collection("usuarios").where("favoritos", "array-contains", tmdbId).get(),
-        db.collection("usuarios").where("favoritosTodosPerfis", "array-contains", tmdbId).get(),
-        db.collection("usuarios").where("seriesAssistindo", "array-contains", tmdbId).get(),
-      ]);
+      // usuarios + legado users (principal autoritativo): conta
+      // legada favoritando/assistindo também recebe o push.
+      const audienceFields = ["favoritos", "favoritosTodosPerfis", "seriesAssistindo"];
+      const snapshots = await Promise.all(
+        audienceFields.flatMap((field) => [
+          db.collection("usuarios").where(field, "array-contains", tmdbId).get(),
+          db.collection("users").where(field, "array-contains", tmdbId).get(),
+        ]),
+      );
+      const primaryDocs = snapshots.filter((_, i) => i % 2 === 0).flatMap((s: any) => s.docs);
+      const legacyDocs = snapshots.filter((_, i) => i % 2 === 1).flatMap((s: any) => s.docs);
+      const audienceDocs = await mergeAuthoritativeUserDocs(db, primaryDocs, legacyDocs);
 
-      const candidateDocs: Array<{ id: string; data: any; ref?: any }> = [];
-      favSnapshot.forEach((docSnap: any) => candidateDocs.push({ id: docSnap.id, data: docSnap.data(), ref: docSnap.ref }));
-      allProfilesSnapshot.forEach((docSnap: any) => candidateDocs.push({ id: docSnap.id, data: docSnap.data(), ref: docSnap.ref }));
-      watchingSnapshot.forEach((docSnap: any) => candidateDocs.push({ id: docSnap.id, data: docSnap.data(), ref: docSnap.ref }));
+      const candidateDocs: Array<{ id: string; data: any; ref?: any }> =
+        audienceDocs.map((docSnap: any) => ({ id: docSnap.id, data: docSnap.data(), ref: docSnap.ref }));
       if (candidateDocs.length === 0) continue;
 
       // 3. Seleção final confere cada doc (assiste/favorita de fato +
@@ -380,8 +386,9 @@ async function sendNotificationsForUpdatedSeries(
       if (deadTokens.size > 0) {
         const seenDocIds = new Set<string>();
         for (const docSnap of candidateDocs) {
-          if (!docSnap.ref || seenDocIds.has(docSnap.id)) continue;
-          seenDocIds.add(docSnap.id);
+          const refKey = docSnap.ref?.path || docSnap.id;
+          if (!docSnap.ref || seenDocIds.has(refKey)) continue;
+          seenDocIds.add(refKey);
           const owned = [
             ...(typeof docSnap.data?.fcmToken === "string" ? [docSnap.data.fcmToken] : []),
             ...(Array.isArray(docSnap.data?.fcmTokens) ? docSnap.data.fcmTokens : []),

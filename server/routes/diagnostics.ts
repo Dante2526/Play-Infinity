@@ -662,16 +662,9 @@ const speedtestLimiter = rateLimit({
     }
   });
 
-  router.post("/api/speedtest-up", (req, res) => {
-    // Apenas recebe e descarta os dados
-    req.on("data", () => { /* descarta */ });
-    req.on("end", () => {
-      res.status(200).send("OK");
-    });
-    req.on("error", () => {
-      if (!res.headersSent) res.status(500).send("Error");
-    });
-  });
+  // Sem /api/speedtest-up: nenhuma tela usa e a rota drenava corpo
+  // cru (octet-stream escapa do express.json de 10kb) sem teto de
+  // bytes nem timeout — superfície pública só p/ abuso de banda.
 
 
 export default router;

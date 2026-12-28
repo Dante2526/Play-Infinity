@@ -341,8 +341,9 @@ test('telemetria: só contadores agregados da whitelist, sem dado pessoal', () =
 // ---------------------------------------------------------------- fiação
 test('fiação: watcher consulta favoritos+seriesAssistindo, sem broadcast', () => {
   const src = fs.readFileSync(path.join(ROOT, 'server/services/catalogWatcher.ts'), 'utf8');
-  assert.match(src, /where\("favoritos", "array-contains", tmdbId\)/);
-  assert.match(src, /where\("seriesAssistindo", "array-contains", tmdbId\)/);
+  assert.match(src, /audienceFields = \["favoritos", "favoritosTodosPerfis", "seriesAssistindo"\]/);
+  assert.match(src, /where\(field, "array-contains", tmdbId\)/);
+  assert.match(src, /db\.collection\("users"\)\.where\(field, "array-contains", tmdbId\)/);
   assert.match(src, /selectNewEpisodeRecipients/);
   assert.doesNotMatch(src, /collection\("usuarios"\)\s*\.get\(\)/);
   assert.doesNotMatch(src, /sendToTopic|topic:/);

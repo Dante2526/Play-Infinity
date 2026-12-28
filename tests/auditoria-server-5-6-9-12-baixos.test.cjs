@@ -282,7 +282,7 @@ test('baixo: playbackHealth id tt é unknown em byse/saimo, nunca NaN/unavailabl
 test('baixo: newReleasesWatcher inclui legado users sem furar opt-out', () => {
   const src = read('server/services/newReleasesWatcher.ts');
   assert.ok(src.includes('db.collection("users").where("notifPermission", "==", "granted")'));
-  assert.ok(src.includes('if (primaryDoc.exists) continue;'));
+  assert.ok(src.includes('mergeAuthoritativeUserDocs(db, primarySnap.docs, legacySnap.docs)')); // principal autoritativo (opt-out vence) no helper compartilhado
 });
 
 test('baixo: streamberry-hls tem um único res.once close de requisição', () => {

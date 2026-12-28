@@ -166,7 +166,8 @@ test('audiência: favorito em qualquer perfil recebe; filme homônimo não', () 
   // Legado sem tipo: comportamento histórico.
   assert.equal(audience.userWatchesSeries({ favoritos: [42] }, 42), true);
   const watch = read('server/services/catalogWatcher.ts');
-  assert.match(watch, /where\("favoritosTodosPerfis", "array-contains", tmdbId\)/);
+  assert.match(watch, /audienceFields = \["favoritos", "favoritosTodosPerfis", "seriesAssistindo"\]/);
+  assert.match(watch, /where\(field, "array-contains", tmdbId\)/);
   const fav = read('src/services/favorites.ts');
   assert.match(fav, /favoritosTodosPerfis: allProfiles/);
   assert.match(fav, /favoritosTiposPorPerfil/);

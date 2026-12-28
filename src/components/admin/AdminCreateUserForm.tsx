@@ -1,6 +1,6 @@
 import React, { useState } from "react";
 import { Users } from "lucide-react";
-import { collection, getDocs, query, where, doc, setDoc } from "firebase/firestore";
+import { doc, getDoc, setDoc } from "firebase/firestore";
 import { createUserWithEmailAndPassword, updateProfile, getAuth, signInWithEmailAndPassword } from "firebase/auth";
 import { initializeApp, deleteApp } from "firebase/app";
 import { db, firebaseConfig } from "../../services/firebase";
@@ -101,20 +101,22 @@ export function AdminCreateUserForm({ onCreated }: AdminCreateUserFormProps) {
         }
       } catch (authErr: any) {
         if (authErr.code === "auth/email-already-in-use") {
-          // Verifica se o usuário já possui cadastro ativo no banco de dados
-          const existingSnap = await getDocs(query(collection(db, "usuarios"), where("email", "==", cleanEmail)));
-          if (!existingSnap.empty) {
-            throw authErr;
-          }
-          // Caso a conta Auth exista mas estivesse órfã (sem registro em usuarios), tenta recuperar o UID
+          // Conta Auth já existe: só recupera se for órfã de verdade
+          // (sem doc em usuarios NEM no legado users — checar só
+          // usuarios criava doc principal por cima da conta legada).
+          // Senha diferente = e-mail de outro cliente, não recupera.
           try {
             const loginCred = await signInWithEmailAndPassword(tempAuth, cleanEmail, newPassword);
+            const [primarySnap, legacySnap] = await Promise.all([
+              getDoc(doc(db, "usuarios", loginCred.user.uid)),
+              getDoc(doc(db, "users", loginCred.user.uid)),
+            ]);
+            if (primarySnap.exists() || legacySnap.exists()) throw authErr;
             userUid = loginCred.user.uid;
             try {
               await updateProfile(loginCred.user, { displayName: newName.trim() });
             } catch(e){console.warn("Silenced error:", e);}
           } catch (loginErr: any) {
-            // Se a senha for diferente da existente no Auth, informa que o e-mail já existe
             throw authErr;
           }
         } else {

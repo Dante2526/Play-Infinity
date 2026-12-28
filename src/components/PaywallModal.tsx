@@ -407,14 +407,25 @@ export function PaywallModal({ isOpen, onClose, plan = 'standard', allowResubscr
         }
       }
 
-      if (!isPaid && !allowResubscribe) {
+      if (!isPaid) {
+        // Legado users/{uid} também na REASSINATURA: reconcile já
+        // estendeu o vencimento lá e pular o fallback deixava o
+        // botão sem confirmar pagamento já creditado.
         const docRef2 = doc(db, "users", auth.currentUser.uid);
         const docSnap2 = await getDoc(docRef2);
         if (docSnap2.exists()) {
            const data = docSnap2.data();
-           const status = deriveStatus(data);
-           if (isPlusPlan ? ((status.isPlus && status.isPremium) || status.isVitalicio) : status.isPremium) {
-             isPaid = true;
+           if (allowResubscribe) {
+             const expMs = new Date(data.dataExpiracao || data.expirationDate || 0).getTime();
+             if (initialExpiryRef.current !== null && Number.isFinite(expMs)
+               && expMs > initialExpiryRef.current + 12 * 3600 * 1000) {
+               isPaid = true;
+             }
+           } else {
+             const status = deriveStatus(data);
+             if (isPlusPlan ? ((status.isPlus && status.isPremium) || status.isVitalicio) : status.isPremium) {
+               isPaid = true;
+             }
            }
         }
       }
