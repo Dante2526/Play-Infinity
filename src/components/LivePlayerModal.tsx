@@ -33,6 +33,7 @@ import { useLiveFullscreen } from '../hooks/useLiveFullscreen';
 import { registerBackInterceptor, shouldHandlePipEvent, shouldSuspendLiveEmbed } from '../utils/playerShellState';
 import { getPipOwner } from '../utils/pipPlugin';
 import { resolveLiveMediaKey } from '../utils/smartTvKeys';
+import { animatePlayerEntrance, animatePlayerExit, PLAYER_EXIT_DURATION_MS, prefersReducedMotion } from '../utils/playerExpandAnimation';
 
 interface LivePlayerModalProps {
   channel: LiveChannel;
@@ -244,6 +245,61 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
     };
   }, []);
 
+  const liveEntranceAnimRef = useRef<Animation | null>(null);
+  const liveExitAnimRef = useRef<Animation | null>(null);
+  const liveCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [closingChannelDrawer, setClosingChannelDrawer] = useState(false);
+  const channelDrawerCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const requestCloseChannelDrawer = useCallback(() => {
+    if (channelDrawerCloseTimerRef.current) clearTimeout(channelDrawerCloseTimerRef.current);
+    if (prefersReducedMotion()) {
+      setClosingChannelDrawer(false);
+      setShowChannelList(false);
+      return;
+    }
+    setClosingChannelDrawer(true);
+    channelDrawerCloseTimerRef.current = setTimeout(() => {
+      channelDrawerCloseTimerRef.current = null;
+      setClosingChannelDrawer(false);
+      setShowChannelList(false);
+    }, 180);
+  }, []);
+
+  const requestAnimatedLiveClose = useCallback(() => {
+    if (liveCloseTimerRef.current) return;
+    // Silencia áudio/embed na hora (0ms) enquanto o container faz fade/scale de saída.
+    if (videoRef.current) {
+      try { videoRef.current.pause(); } catch {}
+    }
+    embedSuspendedRef.current = true;
+    setEmbedSuspended(true);
+    const el = containerRef.current;
+    if (el && !prefersReducedMotion()) {
+      liveEntranceAnimRef.current?.cancel();
+      liveExitAnimRef.current = animatePlayerExit(el);
+      liveCloseTimerRef.current = setTimeout(() => {
+        liveCloseTimerRef.current = null;
+        liveExitAnimRef.current = null;
+        onClose();
+      }, PLAYER_EXIT_DURATION_MS);
+      return;
+    }
+    onClose();
+  }, [onClose]);
+
+  useEffect(() => {
+    if (containerRef.current && !prefersReducedMotion()) {
+      liveEntranceAnimRef.current = animatePlayerEntrance(containerRef.current);
+    }
+    return () => {
+      liveEntranceAnimRef.current?.cancel();
+      liveExitAnimRef.current?.cancel();
+      if (liveCloseTimerRef.current) clearTimeout(liveCloseTimerRef.current);
+      if (channelDrawerCloseTimerRef.current) clearTimeout(channelDrawerCloseTimerRef.current);
+    };
+  }, []);
+
   const {
     isNativePiP,
     isMiniPlayer,
@@ -264,7 +320,7 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
     setIsFullscreen,
     isFullscreen,
     setShowChannelList,
-    onClose,
+    onClose: requestAnimatedLiveClose,
     channelTitle: channel.name,
     onUserPausedChange: (paused) => { userPausedRef.current = paused; },
     channelNavRef,
@@ -2058,7 +2114,7 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
       if (overlayOpen && !resolveLiveMediaKey(e)) {
         if (e.key === 'Escape') {
           e.preventDefault();
-          setShowChannelList(false);
+          if (showChannelList) requestCloseChannelDrawer();
           setShowServerMenu(false);
           setShowQualityMenu(false);
           setShowCastModal(false);
@@ -2468,7 +2524,18 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
           onOpenChange: setShowQualityMenu,
         }}
         onClose={handleClose}
-        onToggleChannelList={() => setShowChannelList(!showChannelList)}
+        onToggleChannelList={() => {
+          if (showChannelList && !closingChannelDrawer) {
+            requestCloseChannelDrawer();
+          } else {
+            if (channelDrawerCloseTimerRef.current) {
+              clearTimeout(channelDrawerCloseTimerRef.current);
+              channelDrawerCloseTimerRef.current = null;
+            }
+            setClosingChannelDrawer(false);
+            setShowChannelList(true);
+          }
+        }}
         onPrevChannel={handlePrevChannel}
         onTogglePlay={togglePlay}
         onNextChannel={handleNextChannel}
@@ -2483,12 +2550,13 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
           <LiveChannelDrawer
             channel={channel}
             allChannels={allChannels}
-            onClose={() => setShowChannelList(false)}
+            isClosing={closingChannelDrawer}
+            onClose={requestCloseChannelDrawer}
             onSelectChannel={(c) => {
               // Item 40: clicar no canal atual não reinicia — só
               // fecha a gaveta, stream/pausa/servidor intactos.
               if (c.id === channel.id) {
-                setShowChannelList(false);
+                requestCloseChannelDrawer();
                 return;
               }
               // Rejeitado (kids/paywall): gaveta fica aberta e nada
