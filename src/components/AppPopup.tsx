@@ -4,6 +4,7 @@ import { BookOpen, Check, Copy, Gift, Megaphone, Mic, Share2, Sparkles, Wrench, 
 import { doc, getDoc, updateDoc } from "firebase/firestore";
 import { auth, db } from "../services/firebase";
 import { buildReferralLink, generateReferralCode } from "../services/referralService";
+import { resolveUserDocRef } from "../services/userDocCloudFetch";
 import {
   APP_POPUPS_DOC,
   mergeAppPopupsConfig,
@@ -47,9 +48,10 @@ export function AppPopup({ uid, enabled, onOpenComics }: { uid: string | null; e
           }))
           .catch(() => {});
 
+        const userRef = await resolveUserDocRef(uid).catch(() => null);
         const [configSnap, userSnap] = await Promise.all([
           getDoc(doc(db, "system_settings", APP_POPUPS_DOC)).catch(() => null),
-          getDoc(doc(db, "usuarios", uid)).catch(() => null),
+          userRef ? getDoc(userRef).catch(() => null) : Promise.resolve(null),
         ]);
         if (cancelled) return;
         const popups = mergeAppPopupsConfig(configSnap?.exists() ? configSnap.data() : null);
@@ -64,7 +66,7 @@ export function AppPopup({ uid, enabled, onOpenComics }: { uid: string | null; e
             || generateReferralCode(userData?.nome || userData?.name, userData?.email, uid);
           setReferralCode(code);
           if (!userData?.referralCode) {
-            updateDoc(doc(db, "usuarios", uid), { referralCode: code }).catch(() => {});
+            if (userRef) updateDoc(userRef, { referralCode: code }).catch(() => {});
           }
           setDiscountSummary(userData?.referralDiscountSummary || null);
         }

@@ -258,16 +258,28 @@ export async function grantReferralCreditOnFirstPayment(
   }
 }
 
-async function fetchSubscription(subscriptionId: string): Promise<any | null> {
-  if (!process.env.ASAAS_API_KEY) return null;
+type FetchSubscriptionResult =
+  | { status: "ok"; subscription: any }
+  | { status: "not_found" }
+  | { status: "error" };
+
+/**
+ * 404 definitivo ≠ falha transitória: timeout/5xx/429/rede/chave
+ * ausente NÃO podem virar "assinatura cancelada" — isso apagava
+ * referralDiscountRestorePending (desconto R$ 2 permanente) e
+ * revertia crédito applied p/ pending (uso duplo).
+ */
+async function fetchSubscription(subscriptionId: string): Promise<FetchSubscriptionResult> {
+  if (!process.env.ASAAS_API_KEY) return { status: "error" };
   try {
     const res = await fetch(`${getAsaasBaseUrl()}/subscriptions/${encodeURIComponent(subscriptionId)}`, {
       signal: AbortSignal.timeout(15000), headers: getAsaasHeaders(),
     });
-    if (!res.ok) return null;
-    return await res.json();
+    if (res.status === 404) return { status: "not_found" };
+    if (!res.ok) return { status: "error" };
+    return { status: "ok", subscription: await res.json() };
   } catch {
-    return null;
+    return { status: "error" };
   }
 }
 
@@ -324,9 +336,13 @@ export async function syncReferralDiscountBilling(db: any, userId: string): Prom
   }
 
   const subscriptionId = typeof user.subscriptionId === "string" ? user.subscriptionId : "";
-  const subscription = subscriptionId && !user.subscriptionCancelledAt
+  const fetched = subscriptionId && !user.subscriptionCancelledAt
     ? await fetchSubscription(subscriptionId)
     : null;
+  // Falha transitória: não toca em applied nem em restorePending;
+  // próximo sync/webhook/reconciliação retenta.
+  if (fetched?.status === "error") return;
+  const subscription = fetched?.status === "ok" ? fetched.subscription : null;
   const subscriptionUsable = !!subscription
     && [userId, `${userId}|PLUS`].includes(subscription.externalReference)
     && subscription.status === "ACTIVE" && !subscription.deleted;

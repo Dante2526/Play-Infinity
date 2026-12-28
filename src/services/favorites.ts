@@ -2,7 +2,7 @@ import { providerCatalogs, featured, featuredCarousel, top10, releases, newest, 
 import { CatalogItem, getAvailabilitySnapshotVersion, isMediaAvailable } from "../utils/mediaUtils";
 import { getDetails, formatImageUrl, formatResponsiveBackdropUrl, TMDBDetails, FALLBACK_POSTER_IMAGE, FALLBACK_BACKDROP_IMAGE } from "./tmdb";
 import { db, auth } from "./firebase";
-import { fetchUserDocShared } from "./userDocCloudFetch";
+import { fetchUserDocShared, resolveUserDocRef } from "./userDocCloudFetch";
 import { doc, getDoc, setDoc } from "firebase/firestore";
 import { firestoreQuotaBackoffRemainingMs, noteFirestoreError, noteFirestoreSuccess } from "./firestoreQuotaBackoff";
 import { DEFAULT_PROFILE_ID, extractTmdbCertification, readActiveProfileId, sanitizeProfileId, scopedStorageKey } from "./profileScope";
@@ -385,7 +385,9 @@ function syncFavoritesToCloud(ids: number[], profileId: string = readActiveProfi
       const timestamps = mergeFavoriteTimestampMaps(getFavoriteTimestamps(pid), null);
       const types = buildFavoriteTypeMap(currentIds, pid);
       const allProfiles = collectAllProfileFavoriteIds(pid, currentIds);
-      const userRef = doc(db, "usuarios", user.uid);
+      // Doc real (legado users/ incluso); nenhum doc = não cria sombra.
+      const userRef = await resolveUserDocRef(user.uid);
+      if (!userRef || auth.currentUser?.uid !== capturedUid) return;
       if (pid === DEFAULT_PROFILE_ID) {
         await setDoc(userRef, {
           favoritos: currentIds,

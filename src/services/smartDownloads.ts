@@ -23,6 +23,7 @@
 import { Capacitor } from "@capacitor/core";
 import { doc, getDoc, setDoc } from "firebase/firestore";
 import { auth, db } from "./firebase";
+import { resolveUserDocRef } from "./userDocCloudFetch";
 import { safeLocalStorage } from "../utils/safeStorage";
 import {
   checkEpisodeDownloadAvailability,
@@ -97,6 +98,11 @@ export function getOfflinePrefs(): OfflinePrefs {
 
 let prefsSyncTimer: ReturnType<typeof setTimeout> | null = null;
 
+/** Troca de conta/logout: timer de prefs pendente não vaza p/ próxima. */
+export function clearLocalSmartDownloadsState(): void {
+  if (prefsSyncTimer) { clearTimeout(prefsSyncTimer); prefsSyncTimer = null; }
+}
+
 export function setOfflinePrefs(partial: Partial<OfflinePrefs>): OfflinePrefs {
   const next = normalizeOfflinePrefs({ ...getOfflinePrefs(), ...partial });
   try {
@@ -106,11 +112,16 @@ export function setOfflinePrefs(partial: Partial<OfflinePrefs>): OfflinePrefs {
   // Espelha na nuvem: o servidor precisa da preferência de episódio
   // novo (8); o restante vai junto p/ outro aparelho do mesmo dono.
   if (prefsSyncTimer) clearTimeout(prefsSyncTimer);
-  prefsSyncTimer = setTimeout(() => {
+  // Conta capturada: troca rápida não grava prefs da anterior na nova.
+  const capturedUid = auth?.currentUser?.uid;
+  prefsSyncTimer = setTimeout(async () => {
+    prefsSyncTimer = null;
     const user = auth?.currentUser;
-    if (!user) return;
+    if (!user || user.uid !== capturedUid) return;
+    const userRef = await resolveUserDocRef(user.uid).catch(() => null);
+    if (!userRef || auth?.currentUser?.uid !== capturedUid) return;
     setDoc(
-      doc(db, "usuarios", user.uid),
+      userRef,
       { notifNovoEpisodio: next.newEpisodePush, offlinePrefs: next },
       { merge: true },
     ).catch(() => {});
@@ -124,7 +135,9 @@ export function setOfflinePrefs(partial: Partial<OfflinePrefs>): OfflinePrefs {
 async function fetchOfflinePrefsFromCloud(uid: string): Promise<void> {
   if (safeLocalStorage.getItem(PREFS_KEY)) return;
   try {
-    const snap = await getDoc(doc(db, "usuarios", uid));
+    const userRef = await resolveUserDocRef(uid);
+    if (!userRef) return;
+    const snap = await getDoc(userRef);
     if (!snap.exists()) return;
     const data = snap.data() as Record<string, unknown>;
     const cloudPrefs = normalizeOfflinePrefs({
@@ -526,7 +539,9 @@ async function syncSeriesAssistindo(state: SmartState): Promise<void> {
   const hash = ids.join(",");
   if (state.syncedSeriesHash === hash && state.syncedSeriesUid === user.uid) return;
   try {
-    await setDoc(doc(db, "usuarios", user.uid), { seriesAssistindo: ids }, { merge: true });
+    const userRef = await resolveUserDocRef(user.uid);
+    if (!userRef || auth?.currentUser?.uid !== user.uid) return;
+    await setDoc(userRef, { seriesAssistindo: ids }, { merge: true });
     state.syncedSeriesHash = hash;
     state.syncedSeriesUid = user.uid;
   } catch {}

@@ -1418,23 +1418,26 @@ async function pushHistoryToCloud(
           mergeDeletedStores(localDeleted, remoteDeleted),
           { currentUid: capturedUid, profileId: pid },
         );
-        if (snap.exists() && incrementalAvailable() && typeof (tx as any).update === 'function' &&
-            !needsFullMigration(remoteHistory, remoteDeleted)) {
-          writeIncremental((args) => (tx as any).update(userRef, ...args), remoteHistory, remoteDeleted, result, hasLegacyField);
+        // Conta legada (só users/): grava SÓ no doc legado — setDoc em
+        // usuarios/ criava doc sombra que escondia assinatura/perfis.
+        // Nenhum doc: não escreve (não ressuscita conta removida).
+        if (!snap.exists() && !legacyExists) return result;
+        const targetRef = snap.exists() ? userRef : doc(db, "users", capturedUid);
+        const targetHistory = snap.exists() ? remoteHistory : legacyHistory;
+        const targetDeleted = snap.exists() ? remoteDeleted : legacyDeleted;
+        const targetLegacyField = snap.exists() ? hasLegacyField : legacyDocHasLegacyField;
+        if (incrementalAvailable() && typeof (tx as any).update === 'function' &&
+            !needsFullMigration(targetHistory, targetDeleted)) {
+          writeIncremental((args) => (tx as any).update(targetRef, ...args), targetHistory, targetDeleted, result, targetLegacyField);
         } else {
-          // Doc novo, SDK sem update incremental ou campo legado
-          // não-mapa: criação/migração grava o mapa enxuto inteiro
-          // uma única vez (+ apaga o campo legado).
-          // mergeFields (não merge:true): mapa substituído inteiro,
-          // chave removida/tombstonada não ressuscita do remoto.
-          tx.set(userRef, fullFields(result, hasLegacyField), {
+          tx.set(targetRef, fullFields(result, targetLegacyField), {
             mergeFields: isDefault
               ? ["historicoReproducao", "historicoRemovido", "historicoAtualizadoEm",
-                 ...(hasLegacyField && incrementalAvailable() ? ["playbackHistory"] : [])]
+                 ...(targetLegacyField && incrementalAvailable() ? ["playbackHistory"] : [])]
               : [`historicoReproducaoPorPerfil.${pid}`, `historicoRemovidoPorPerfil.${pid}`, "historicoAtualizadoEm"],
           });
         }
-        if (legacyExists && isDefault) {
+        if (snap.exists() && legacyExists && isDefault) {
           const legacyRef = doc(db, "users", capturedUid);
           if (incrementalAvailable() && typeof (tx as any).update === 'function' &&
               !needsFullMigration(legacyHistory, legacyDeleted)) {
@@ -1481,8 +1484,14 @@ async function pushHistoryToCloud(
   let remoteDeleted: Record<string, number> = {};
   let docExists = false;
   let hasLegacyField = false;
+  let targetCollection: "usuarios" | "users" | null = null;
   try {
-    const snap = await getDoc(doc(db, "usuarios", capturedUid));
+    let snap = await getDoc(doc(db, "usuarios", capturedUid));
+    if (snap.exists()) targetCollection = "usuarios";
+    else {
+      snap = await getDoc(doc(db, "users", capturedUid));
+      if (snap.exists()) targetCollection = "users";
+    }
     if (snap.exists()) {
       docExists = true;
       const remote = remoteFromData(snap.data() || {});
@@ -1497,23 +1506,23 @@ async function pushHistoryToCloud(
     mergeDeletedStores(localDeleted, remoteDeleted),
     { currentUid: capturedUid, profileId: pid },
   );
+  if (!targetCollection) return merged; // nenhum doc: não cria sombra
+  const targetRef = doc(db, targetCollection, capturedUid);
   if (docExists && incrementalAvailable() && !needsFullMigration(remoteHistory, remoteDeleted)) {
     const args: any[] = [];
     writeIncremental((a) => args.push(...a), remoteHistory, remoteDeleted, merged, hasLegacyField);
-    await (updateDoc as any)(doc(db, "usuarios", capturedUid), ...args);
+    await (updateDoc as any)(targetRef, ...args);
   } else if (isDefault) {
-    // mergeFields: substitui os mapas inteiros (chave removida não
-    // ressuscita); merge:true mesclaria e manteria a chave morta.
-    await setDoc(doc(db, "usuarios", capturedUid), fullFields(merged, hasLegacyField), {
+    await setDoc(targetRef, fullFields(merged, hasLegacyField), {
       mergeFields: ["historicoReproducao", "historicoRemovido", "historicoAtualizadoEm",
         ...(hasLegacyField && incrementalAvailable() ? ["playbackHistory"] : [])],
     });
   } else {
-    await setDoc(doc(db, "usuarios", capturedUid), fullFields(merged), {
+    await setDoc(targetRef, fullFields(merged), {
       mergeFields: [`historicoReproducaoPorPerfil.${pid}`, `historicoRemovidoPorPerfil.${pid}`, "historicoAtualizadoEm"],
     });
   }
-  if (legacyMirror && isDefault) {
+  if (legacyMirror && isDefault && targetCollection === "usuarios") {
     updateDoc(doc(db, "users", capturedUid), {
       historicoReproducao: historyCloudPayload(merged.store),
       historicoRemovido: merged.deleted,

@@ -160,15 +160,15 @@ export function getStoredReferralCode(): string | null {
 
   try {
     const local = localStorage.getItem(STORAGE_KEY);
-    if (local && local.trim()) return local.trim().toLowerCase();
+    if (local && local.trim()) return local.trim();
 
     const session = sessionStorage.getItem(STORAGE_KEY);
-    if (session && session.trim()) return session.trim().toLowerCase();
+    if (session && session.trim()) return session.trim();
 
     // Tenta ler do Cookie
     const match = document.cookie.match(new RegExp(`(?:^|; )${COOKIE_NAME}=([^;]*)`));
     if (match && match[1]) {
-      return decodeURIComponent(match[1]).trim().toLowerCase();
+      return decodeURIComponent(match[1]).trim();
     }
   } catch (err) {
     console.warn("[Referral] Erro ao ler código salvo:", err);

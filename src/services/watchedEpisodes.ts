@@ -549,13 +549,16 @@ async function pushWatchedToCloud(
           }
         }
         const result = mergeWatchedStores(local, remote.store, capturedUid);
-        if (snap.exists() && incrementalAvailable() && typeof (tx as any).update === 'function' &&
+        // Legada (só users/): só doc legado; nenhum doc: não escreve.
+        if (!snap.exists() && !legacyRemote) return result;
+        const targetRef = snap.exists() ? userRef : doc(db, "users", capturedUid);
+        if (incrementalAvailable() && typeof (tx as any).update === 'function' &&
             !needsFullMigration(remote)) {
-          writeIncremental((args) => (tx as any).update(userRef, ...args), remote, result);
+          writeIncremental((args) => (tx as any).update(targetRef, ...args), remote, result);
         } else {
-          tx.set(userRef, cloudFields(result, remote.hasLegacyField), { merge: true });
+          tx.set(targetRef, cloudFields(result, remote.hasLegacyField), { merge: true });
         }
-        if (legacyRemote && isDefault) {
+        if (snap.exists() && legacyRemote && isDefault) {
           const legacyRef = doc(db, "users", capturedUid);
           if (incrementalAvailable() && typeof (tx as any).update === 'function' &&
               !needsFullMigration(legacyRemote)) {
@@ -599,22 +602,30 @@ async function pushWatchedToCloud(
     store: { values: {}, meta: {} }, rawValues: {}, rawMeta: {}, hasLegacyField: false,
   };
   let docExists = false;
+  let targetCollection: "usuarios" | "users" | null = null;
   try {
-    const snap = await getDoc(doc(db, "usuarios", capturedUid));
+    let snap = await getDoc(doc(db, "usuarios", capturedUid));
+    if (snap.exists()) targetCollection = "usuarios";
+    else {
+      snap = await getDoc(doc(db, "users", capturedUid));
+      if (snap.exists()) targetCollection = "users";
+    }
     if (snap.exists()) {
       docExists = true;
       remote = remoteFromData(snap.data() || {});
     }
   } catch {}
   const merged = mergeWatchedStores(local, remote.store, capturedUid);
+  if (!targetCollection) return merged;
+  const targetRef = doc(db, targetCollection, capturedUid);
   if (docExists && incrementalAvailable() && !needsFullMigration(remote)) {
     const args: any[] = [];
     writeIncremental((a) => args.push(...a), remote, merged);
-    await (updateDoc as any)(doc(db, "usuarios", capturedUid), ...args);
+    await (updateDoc as any)(targetRef, ...args);
   } else {
-    await setDoc(doc(db, "usuarios", capturedUid), cloudFields(merged, remote.hasLegacyField), { merge: true });
+    await setDoc(targetRef, cloudFields(merged, remote.hasLegacyField), { merge: true });
   }
-  if (legacyMirror && isDefault) {
+  if (legacyMirror && isDefault && targetCollection === "usuarios") {
     updateDoc(doc(db, "users", capturedUid), {
       episodiosAssistidos: merged.values,
       episodiosAssistidosMeta: sanitizeMetaForFirestore(merged.meta),

@@ -10,11 +10,13 @@ function extractReferralCode(rawUrl) {
     const url = new URL(urlStr);
     const code = url.searchParams.get('ref') || url.searchParams.get('ind') || url.searchParams.get('r');
     if (!code) return null;
-    return code.trim().toLowerCase();
+    // Sem toLowerCase: fallback por UID/e-mail legado é case-sensitive;
+    // servidor normaliza só referralCode/e-mail.
+    return code.trim() || null;
   } catch (e) {
     // Fallback regex se a URL não for parseável pelo construtor URL
     const match = rawUrl.match(/[?&](?:ref|ind|r)=([a-zA-Z0-9_-]+)/i);
-    return match ? match[1].trim().toLowerCase() : null;
+    return match ? match[1].trim() : null;
   }
 }
 

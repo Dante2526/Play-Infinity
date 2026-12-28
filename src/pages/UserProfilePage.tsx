@@ -148,6 +148,7 @@ import { auth, db } from "../services/firebase";
 import { registerOwnPassword } from "../services/passwordVaultClient";
 import { unregisterDeviceSession } from "../services/deviceSessionService";
 import { doc, getDoc, updateDoc } from "firebase/firestore";
+import { resolveUserDocRef } from "../services/userDocCloudFetch";
 import { signOut, updatePassword, reauthenticateWithCredential, EmailAuthProvider, updateProfile } from "firebase/auth";
 
 const GEEK_AVATARS = [
@@ -473,7 +474,7 @@ export function UserProfilePage({
           setUserReferralCode(myRef);
           setReferralDiscountSummary(data.referralDiscountSummary || null);
           if (!data.referralCode) {
-            try { updateDoc(doc(db, "usuarios", user.uid), { referralCode: myRef }).catch(() => {}); } catch(e){}
+            try { const ref = await resolveUserDocRef(user.uid); if (ref) updateDoc(ref, { referralCode: myRef }).catch(() => {}); } catch(e){}
           }
 
           // Total de amigos na rede vem do servidor (query do cliente

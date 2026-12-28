@@ -4,7 +4,7 @@ import { isNotificationEligible, type EpisodeAudio } from "../utils/episodeSourc
 import { DEFAULT_PROFILE_ID, isAllowedForKids, readActiveProfileId, sanitizeProfileId, scopedStorageKey } from "./profileScope";
 import { isKidsSafe, type CatalogItem } from "../utils/mediaUtils";
 import { db, auth } from "./firebase";
-import { fetchUserDocShared } from "./userDocCloudFetch";
+import { fetchUserDocShared, resolveUserDocRef } from "./userDocCloudFetch";
 import { doc, getDoc, setDoc } from "firebase/firestore";
 import { firestoreQuotaBackoffRemainingMs, noteFirestoreError, noteFirestoreSuccess } from "./firestoreQuotaBackoff";
 
@@ -171,7 +171,8 @@ function syncReadNotificationsToCloud(ids: string[], profileId: string = readAct
 
     try {
       const current = getReadNotificationIds(pid);
-      const userRef = doc(db, "usuarios", user.uid);
+      const userRef = await resolveUserDocRef(user.uid);
+      if (!userRef || auth.currentUser?.uid !== capturedUid) return;
       if (pid === DEFAULT_PROFILE_ID) {
         await setDoc(userRef, { readNotifications: current }, { merge: true });
       } else {

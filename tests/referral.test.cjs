@@ -11,7 +11,7 @@ const {
 
 test('extractReferralCode captures ref, ind or r parameters case-insensitively', () => {
   assert.equal(extractReferralCode('https://play-infinity.stream/?ref=carlos123'), 'carlos123');
-  assert.equal(extractReferralCode('https://play-infinity.stream/?ind=AMIGO_RAIZ'), 'amigo_raiz');
+  assert.equal(extractReferralCode('https://play-infinity.stream/?ind=AMIGO_RAIZ'), 'AMIGO_RAIZ'); // caixa preservada (UID case-sensitive)
   assert.equal(extractReferralCode('https://play-infinity.stream/?r=joao456&utm_source=wa'), 'joao456');
   assert.equal(extractReferralCode('https://play-infinity.stream/'), null);
   assert.equal(extractReferralCode(''), null);

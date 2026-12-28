@@ -281,6 +281,8 @@ beforeEach(async () => {
   failSetKeys.clear();
   global.__mockAuth.currentUser = null;
   global.__mockFs.docs.clear();
+  // Conta real tem doc (cadastro cria em usuarios/); sync não cria sombra.
+  global.__mockFs.docs.set('usuarios/u1', {});
   global.__mockFs.writes = [];
   global.__mockFs.failTx = 0;
   global.__mockFs.failTxCode = null;
@@ -627,8 +629,10 @@ test('nuvem incremental: commit só com chaves alteradas, sem mapa inteiro', asy
 
 test('nuvem incremental: remoção vira deleteField da chave, resto intacto', async () => {
   global.__mockAuth.currentUser = { uid: 'u1' };
+  // Conta real tem doc (cadastro cria); sync não cria doc sombra.
+  global.__mockFs.docs.set('usuarios/u1', { historicoReproducao: {}, historicoRemovido: {} });
   seriesSave({ currentTime: 600 });
-  await api.flushPlaybackHistoryCloud(); // cria doc
+  await api.flushPlaybackHistoryCloud();
   global.__mockFs.writes = [];
   api.removePlaybackItem(100, 'series');
   await api.flushPlaybackHistoryCloud();

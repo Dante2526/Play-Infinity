@@ -3,6 +3,7 @@ import { Capacitor } from "@capacitor/core";
 import { FirebaseMessaging } from "@capacitor-firebase/messaging";
 import { doc, updateDoc, getDoc, arrayUnion, arrayRemove } from "firebase/firestore";
 import { auth, db, app } from "./firebase";
+import { resolveUserDocRef } from "./userDocCloudFetch";
 
 const FCM_LOCAL_TOKEN_KEY = "playinfinity_fcm_token";
 const FCM_ADMIN_LOCAL_TOKEN_KEY = "playinfinity_admin_fcm_token";
@@ -74,7 +75,8 @@ export async function saveNotifPermission(
   status: "granted" | "dismissed" | "denied"
 ): Promise<void> {
   try {
-    const ref = doc(db, "usuarios", userId);
+    const ref = await resolveUserDocRef(userId);
+    if (!ref) return;
     // Se for 'dismissed', incrementa notifPromptCount (conta quantas vezes
     // o modal foi exibido — usado pelo backoff 7→14→30 dias).
     if (status === "dismissed") {
@@ -193,7 +195,9 @@ export async function openNativeNotificationSettings(): Promise<boolean> {
  */
 async function saveFcmTokenToCloud(userId: string, token: string): Promise<void> {
   try {
-    await updateDoc(doc(db, "usuarios", userId), {
+    const ref = await resolveUserDocRef(userId);
+    if (!ref) return;
+    await updateDoc(ref, {
       fcmTokens: arrayUnion(token),
       fcmToken: token,
       fcmTokenUpdatedAt: Date.now()
@@ -275,7 +279,9 @@ export async function removeFcmTokenFromCloud(): Promise<void> {
     if (!user) return;
     const token = localStorage.getItem(FCM_LOCAL_TOKEN_KEY);
     if (!token) return;
-    await updateDoc(doc(db, "usuarios", user.uid), {
+    const ref = await resolveUserDocRef(user.uid);
+    if (!ref) return;
+    await updateDoc(ref, {
       fcmTokens: arrayRemove(token),
       fcmToken: null // campo legado: o array fcmTokens passa a ser a fonte da verdade
     });

@@ -27,6 +27,7 @@
  */
 import { doc, getDoc, runTransaction, FieldPath } from "firebase/firestore";
 import { auth, db } from "./firebase";
+import { resolveUserDocRef } from "./userDocCloudFetch";
 import {
   firestoreQuotaBackoffRemainingMs,
   noteFirestoreError,
@@ -190,7 +191,10 @@ async function pushHqProgressToCloud(uid: string, profileId: string): Promise<vo
   try {
     const localStore = readHqProgress(localStorage, uid, profileId);
     const localTombstones = readHqProgressTombstones(localStorage, uid, profileId);
-    const userRef = doc(db, "usuarios", uid);
+    // Doc real (legado users/ incluso); nenhum doc = não cria sombra
+    // em usuarios/ (esconderia assinatura/perfis da conta legada).
+    const userRef = await resolveUserDocRef(uid);
+    if (!userRef) return;
     const merged = await runTransaction(db, async (tx) => {
       const snap = await tx.get(userRef);
       const data = snap.exists() ? snap.data() : {};
@@ -207,7 +211,8 @@ async function pushHqProgressToCloud(uid: string, profileId: string): Promise<vo
         [HQ_PROGRESS_REMOVED_CLOUD_FIELD]: { [profileId]: result.tombstones },
       };
       if (!snap.exists()) {
-        tx.set(userRef, payload, { merge: true });
+        // Doc sumiu entre resolver e transacionar: não recria sombra.
+        return mergeHqProgress(localStore, undefined, localTombstones, undefined);
       } else {
         // Substitui o mapa do perfil inteiro (merge profundo nunca
         // apagaria série removida; o tombstone + replace apagam).
@@ -340,8 +345,8 @@ export async function fetchHqProgressFromCloud(
       if (auth.currentUser?.uid !== uid) return local();
       fetchCacheAt.set(key, Date.now());
       if (!snap.exists()) {
-        // Sem doc: progresso local antigo sobe quando o doc nascer
-        // no push (transação cria só os campos HQ).
+        // Sem doc: progresso local fica local (push não cria doc
+        // sombra); sobe quando a conta tiver doc de verdade.
         const store = local();
         const tombstones = readHqProgressTombstones(localStorage, uid, pid);
         if (Object.keys(store).length > 0 || Object.keys(tombstones).length > 0) {

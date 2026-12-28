@@ -1,5 +1,5 @@
 import { db, auth } from "./firebase";
-import { fetchUserDocShared } from "./userDocCloudFetch";
+import { fetchUserDocShared, resolveUserDocRef } from "./userDocCloudFetch";
 import { isAdminEmail, readCachedSubscription } from "../utils/subscriptionStatus";
 import { doc, getDoc, setDoc } from "firebase/firestore";
 import { firestoreQuotaBackoffRemainingMs, noteFirestoreError, noteFirestoreSuccess } from "./firestoreQuotaBackoff";
@@ -305,6 +305,8 @@ function persistProfilesStore(store: ProfilesStore, opts: { switched?: boolean; 
 
 /** Zera caches em memória (troca de conta; storage limpo pelo safeStorage). */
 export function clearLocalProfilesState(): void {
+  // Timer pendente da conta anterior não grava na próxima.
+  if (syncTimer) { clearTimeout(syncTimer); syncTimer = null; }
   cachedRaw = undefined;
   cachedStore = sanitizeProfilesStore(null);
   resetActiveProfileCache();
@@ -466,14 +468,19 @@ let syncTimer: ReturnType<typeof setTimeout> | null = null;
 
 function syncProfilesToCloud(store: ProfilesStore): void {
   if (syncTimer) clearTimeout(syncTimer);
+  // Conta capturada no agendamento: troca rápida de conta nos 800ms
+  // não grava perfis da anterior no doc da nova.
+  const capturedUid = auth?.currentUser?.uid;
   syncTimer = setTimeout(async () => {
     syncTimer = null;
     const user = auth?.currentUser;
-    if (!user) return;
+    if (!user || user.uid !== capturedUid) return;
     if (firestoreQuotaBackoffRemainingMs() > 0) return;
     try {
       const { activeId: _activeId, ...cloudStore } = store;
-      await setDoc(doc(db, "usuarios", user.uid), { perfis: cloudStore }, { merge: true });
+      const userRef = await resolveUserDocRef(user.uid);
+      if (!userRef || auth?.currentUser?.uid !== capturedUid) return;
+      await setDoc(userRef, { perfis: cloudStore }, { merge: true });
       noteFirestoreSuccess();
     } catch (e) {
       noteFirestoreError(e);

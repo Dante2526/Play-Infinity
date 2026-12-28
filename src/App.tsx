@@ -198,7 +198,7 @@ const FloatingDownloadWidget = lazyWithRetry(() => import('./components/Floating
 const WhatsNewModal = lazyWithRetry(() => import('./components/WhatsNewModal').then(m => ({ default: m.WhatsNewModal })));
 import { AppUpdateBanner } from './components/AppUpdateBanner';
 const TravelExpiryBanner = lazyWithRetry(() => import('./components/TravelExpiryBanner').then(m => ({ default: m.TravelExpiryBanner })), { silent: true });
-import { startSmartDownloads } from './services/smartDownloads';
+import { startSmartDownloads, clearLocalSmartDownloadsState } from './services/smartDownloads';
 
 const AdminPage = lazyWithRetry(() => import("./pages/AdminPage").then(m => ({ default: m.AdminPage })));
 
@@ -1239,6 +1239,7 @@ export default function App() {
         clearLocalFavoritesState();
         clearLocalHqProgressSyncState();
         clearLocalProfilesState();
+        clearLocalSmartDownloadsState();
         setActiveProfile(getActiveProfile());
         setUserDisplayName("");
       }
@@ -1293,6 +1294,7 @@ export default function App() {
         clearLocalFavoritesState();
         clearLocalHqProgressSyncState();
         clearLocalProfilesState();
+        clearLocalSmartDownloadsState();
         setActiveProfile(getActiveProfile());
       }
     });
@@ -1446,6 +1448,7 @@ export default function App() {
         clearLocalFavoritesState();
         clearLocalHqProgressSyncState();
         clearLocalProfilesState();
+        clearLocalSmartDownloadsState();
         
         // Derruba Live+VOD+cast e volta p/ login ANTES do signOut:
         // se ele falhar, nada segue tocando p/ conta revogada.
