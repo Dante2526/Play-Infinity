@@ -27,7 +27,8 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import { readJsonWithCap } from "../utils/httpSecurity";
+import { isPrivateOrLocalHost } from "../utils/helpers";
+import { fetchWithValidatedRedirects, readJsonWithCap } from "../utils/httpSecurity";
 
 export type SkipSegmentType = "intro" | "recap" | "credits" | "preview";
 
@@ -275,19 +276,54 @@ export interface SkipMarkerResult {
   transient: boolean;
 }
 
+/** Nome da auditoria v1.5.160 p/ o mesmo resultado {segments,transient}. */
+export type SkipMarkerFetchResult = SkipMarkerResult;
+
+function defaultPersistentAnimeListsCachePath(cwd: string = process.cwd()): string {
+  // Em produção na VPS Oracle (cwd = /home/ubuntu/play-infinity/releases/<sha>),
+  // persiste o índice (~350 KB) em shared-data fora da release para não rebaixar
+  // nem re-parsear 22 MB de anime-list-full.json a cada deploy.
+  const deployRoot = path.resolve(cwd, "..", "..");
+  try {
+    if (path.basename(path.resolve(cwd, "..")) === "releases" && fs.existsSync(deployRoot)) {
+      return path.join(deployRoot, "shared-data", "anime-lists-index.json");
+    }
+  } catch {
+    // Fallback local abaixo.
+  }
+  return path.join(cwd, "data", "anime-lists-index.json");
+}
+
 /** Corpo de erro/404 não lido prende o socket keep-alive: cancela. */
 async function cancelBody(res: Response): Promise<void> {
   try { await res.body?.cancel(); } catch { /* já fechado */ }
 }
 
 export function createSkipMarkerSources(deps: SkipMarkerSourcesDeps = {}) {
-  const fetchFn: FetchFn = deps.fetchFn ?? fetch;
+  const customFetch = deps.fetchFn;
+  // Anti-SSRF da auditoria v1.5.160: redirect validado salto a salto,
+  // host privado/local barrado, só https. Fetch injetado (teste) segue
+  // recebendo signal+headers como antes.
+  const safeFetch = async (url: string, init: { timeoutMs: number; headers: Record<string, string> }): Promise<Response> => {
+    if (customFetch) {
+      return customFetch(url, {
+        signal: AbortSignal.timeout(init.timeoutMs),
+        headers: init.headers,
+      });
+    }
+    return fetchWithValidatedRedirects(url, {
+      headers: init.headers,
+      timeoutMs: init.timeoutMs,
+      maxRedirects: 3,
+      checkPrivateHost: isPrivateOrLocalHost,
+      validateUrl: (u) => u.protocol === "https:",
+    });
+  };
   const now = deps.now ?? Date.now;
   const env = deps.env ?? process.env;
   const cacheFile =
     deps.animeListsCacheFile === undefined
-      ? env.SKIP_MARKER_ANIME_LISTS_CACHE?.trim() ||
-        path.join(process.cwd(), "data", "anime-lists-index.json")
+      ? env.SKIP_MARKER_ANIME_LISTS_CACHE?.trim() || defaultPersistentAnimeListsCachePath()
       : deps.animeListsCacheFile;
 
   let animeIndex: Map<string, AnimeListEntry> | null = null;
@@ -359,8 +395,8 @@ export function createSkipMarkerSources(deps: SkipMarkerSourcesDeps = {}) {
       animeIndexInflight = (async () => {
         try {
           const url = env.SKIP_MARKER_ANIME_LISTS_URL?.trim() || ANIME_LISTS_DEFAULT_URL;
-          const res = await fetchFn(url, {
-            signal: AbortSignal.timeout(ANIME_LISTS_TIMEOUT_MS),
+          const res = await safeFetch(url, {
+            timeoutMs: ANIME_LISTS_TIMEOUT_MS,
             headers: { accept: "application/json" },
           });
           if (!res.ok) await cancelBody(res);
@@ -444,9 +480,9 @@ export function createSkipMarkerSources(deps: SkipMarkerSourcesDeps = {}) {
           params.append("types[]", type);
         }
         params.set("episodeLength", String(durationKey));
-        const res = await fetchFn(
+        const res = await safeFetch(
           `https://api.aniskip.com/v2/skip-times/${entry.malId}/${malEpisode}?${params.toString()}`,
-          { signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS), headers: { accept: "application/json" } },
+          { timeoutMs: UPSTREAM_TIMEOUT_MS, headers: { accept: "application/json" } },
         );
         // 404 = ninguém marcou este episódio: ausência definitiva.
         if (res.status === 404) { await cancelBody(res); return { segments: [], definitive: true }; }
@@ -476,8 +512,8 @@ export function createSkipMarkerSources(deps: SkipMarkerSourcesDeps = {}) {
           episode: String(query.episode),
           perPage: "30",
         });
-        const res = await fetchFn(`${base}/api/external/skips?${params.toString()}`, {
-          signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+        const res = await safeFetch(`${base}/api/external/skips?${params.toString()}`, {
+          timeoutMs: UPSTREAM_TIMEOUT_MS,
           headers: { accept: "application/json", authorization: `Bearer ${apiKey}` },
         });
         if (res.status === 404) { await cancelBody(res); return { segments: [], definitive: true }; }
@@ -507,9 +543,9 @@ export function createSkipMarkerSources(deps: SkipMarkerSourcesDeps = {}) {
         // leitura; sem chave a leitura aberta já funciona.
         const apiKey = env.INTROHATER_API_KEY?.trim();
         if (apiKey) headers["x-api-key"] = apiKey;
-        const res = await fetchFn(
+        const res = await safeFetch(
           `${base}/api/v1/segments/${imdbId}:${query.season}:${query.episode}`,
-          { signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS), headers },
+          { timeoutMs: UPSTREAM_TIMEOUT_MS, headers },
         );
         if (res.status === 404) { await cancelBody(res); return { segments: [], definitive: true }; }
         // 429 (limite por IP) e 5xx: transitório, negativo curto.
@@ -521,7 +557,16 @@ export function createSkipMarkerSources(deps: SkipMarkerSourcesDeps = {}) {
     );
   }
 
-  return { fetchAniSkipSegments, fetchPublicMetaDbSegments, fetchIntroHaterSegments, loadAnimeIndex };
+  return {
+    fetchAniSkipSegments,
+    fetchPublicMetaDbSegments,
+    fetchIntroHaterSegments,
+    // Aliases *Result da auditoria v1.5.160: mesmo {segments,transient}.
+    fetchAniSkipResult: fetchAniSkipSegments,
+    fetchPublicMetaDbResult: fetchPublicMetaDbSegments,
+    fetchIntroHaterResult: fetchIntroHaterSegments,
+    loadAnimeIndex,
+  };
 }
 
 export type SkipMarkerSources = ReturnType<typeof createSkipMarkerSources>;
