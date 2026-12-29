@@ -1087,9 +1087,11 @@ async function fetchDownloadRange(input: {
   url: string;
   signal: AbortSignal;
   range?: string;
+  timeoutMs?: number;
 }): Promise<Response> {
   const linked = linkedAbortController(input.signal);
-  const timer = setTimeout(() => linked.controller.abort(), DOWNLOAD_HEADERS_TIMEOUT_MS);
+  let timedOut = false;
+  const timer = setTimeout(() => { timedOut = true; linked.controller.abort(); }, input.timeoutMs ?? DOWNLOAD_HEADERS_TIMEOUT_MS);
   try {
     return await input.fetchFn(input.url, {
       signal: linked.controller.signal,
@@ -1101,7 +1103,7 @@ async function fetchDownloadRange(input: {
   } catch (err) {
     // Só rejeição de fetch/read é "conexão interrompida" retomável;
     // TypeError de programação em outro estágio não entra aqui.
-    if ((err as any)?.name === "AbortError") throw err;
+    if ((err as any)?.name === "AbortError" && !timedOut) throw err;
     throw Object.assign(new Error("download network"), {
       name: "DownloadNetworkError",
       cause: err,
@@ -1204,6 +1206,7 @@ export async function fetchDownloadBody(input: {
         url: input.url,
         signal: input.signal,
         range: "bytes=0-0",
+        timeoutMs: 25000,
       });
       break;
     } catch (err) {

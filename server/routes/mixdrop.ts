@@ -2493,6 +2493,7 @@ const router = Router();
     // Cliente espera headers por 60s; socket acompanha com folga e
     // volta ao padrão no fim (keep-alive reusado).
     req.socket?.setTimeout(120_000);
+    const downloadStartedAt = Date.now();
     // Sem restore manual: o Node aplica keepAliveTimeout no fim e
     // restaura server.timeout na próxima requisição do socket
     // (restore em finish/close sobrescrevia keepAlive e podia
@@ -2540,10 +2541,11 @@ const router = Router();
       // contenção de admissão no meio do download. Fallback de
       // cópia morta é decisão do início (start=0).
       const rangeStart = Number(String(req.headers.range || "").match(/^bytes=(\d+)-/)?.[1] || 0);
-      if (downloadIdentity && rangeStart === 0) {
+      const isProbeRange = /^bytes=0-0$/.test(String(req.headers.range || ""));
+      if (downloadIdentity && rangeStart === 0 && !isProbeRange) {
         const verdict = await Promise.race([
           mixdropPool.selectDetailed([{ fileId, source: "direct" as const, audio: "" }]),
-          new Promise<null>(resolve => setTimeout(() => resolve(null), 8000)),
+          new Promise<null>(resolve => setTimeout(() => resolve(null), 4000)),
         ]).catch(() => null);
         if (verdict?.selected) {
           videoUrl = verdict.selected.directUrl;
@@ -2562,9 +2564,10 @@ const router = Router();
       } else if (cached && cached.expiresAt > Date.now() + 60000) {
         videoUrl = cached.videoUrl;
       } else {
-        const fresh = (host === "mxdrop.top"
-          ? await resolveMixdropToken(fileId)
-          : await resolveFreshMixdropToken(fileId, host)).token;
+        const fresh = (await Promise.race([
+          host === "mxdrop.top" ? resolveMixdropToken(fileId) : resolveFreshMixdropToken(fileId, host),
+          new Promise<{ token: null }>(resolve => setTimeout(() => resolve({ token: null }), 6000)),
+        ])).token; // resolver segue aquecendo cache; cliente recebe 502 honesto
         if (!fresh) {
           return res.status(502).send("Não foi possível desembalar os dados do player do MixDrop. Arquivo possivelmente deletado.");
         }
@@ -2607,7 +2610,7 @@ const router = Router();
       const fetchUpstream = async (): Promise<{ upstream: Response; controller: AbortController }> => {
         const controller = new AbortController();
         activeController = controller;
-        const headersTimer = setTimeout(() => controller.abort(), 15000); // orçamento pré-headers <60s (nginx/cliente)
+        const headersTimer = setTimeout(() => controller.abort(), 10000); // orçamento pré-headers total ~25s
         try {
           const upstream = await fetch(videoUrl, { signal: controller.signal, headers: upstreamHeaders });
           return { upstream, controller };
@@ -2621,11 +2624,15 @@ const router = Router();
         // renova 1x com token fresco antes de devolver 502 — antes só
         // 401/403/404/410 renovava e um 502 da CDN ia direto pro
         // cliente, que repetia a mesma cópia em loop de retry.
+        let renewed = false;
         const renewOnce = async (): Promise<boolean> => {
+          if (renewed || Date.now() - downloadStartedAt > 15000) return false;
+          renewed = true;
           if (mixdropMemoryCache.get(fileId)?.videoUrl === videoUrl) mixdropMemoryCache.delete(fileId);
-          const fresh = (host === "mxdrop.top"
-            ? await resolveMixdropToken(fileId, true)
-            : await resolveFreshMixdropToken(fileId, host)).token;
+          const fresh = (await Promise.race([
+            host === "mxdrop.top" ? resolveMixdropToken(fileId, true) : resolveFreshMixdropToken(fileId, host),
+            new Promise<{ token: null }>(resolve => setTimeout(() => resolve({ token: null }), 6000)),
+          ])).token;
           if (!fresh) return false;
           videoUrl = fresh.videoUrl;
           return true;
@@ -2708,7 +2715,7 @@ const router = Router();
                   // podia pendurar atrás do read travado).
                   fetchController.abort();
                   reject(new Error("peek timeout"));
-                }, 8000);
+                }, 5000);
               }),
             ]);
             if (first.done || !first.value?.byteLength) {
@@ -2760,7 +2767,7 @@ const router = Router();
         }
         res.status(framing.status);
         res.setHeader("Content-Type", "video/mp4");
-        res.setHeader("Content-Disposition", `attachment; filename="${safeFilename}"`);
+        if (!req.headers.range) res.setHeader("Content-Disposition", `attachment; filename="${safeFilename}"`);
         res.setHeader("Accept-Ranges", "bytes");
         if (framing.contentLength !== null) {
           res.setHeader("Content-Length", String(framing.contentLength));

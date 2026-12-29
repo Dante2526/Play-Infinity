@@ -15,14 +15,14 @@ test('orçamento pré-headers do download soma < 60s nas rotas', () => {
   const tape = read('server/routes/streamtapeRoutes.ts');
   const proxy = read('server/services/streamtapeMediaProxy.ts');
   // MixDrop: headers 15s (não 60s), peek 8s, pool com corrida de 8s.
-  assert.match(mix, /headersTimer = setTimeout\(\(\) => controller\.abort\(\), 15000\)/);
+  assert.match(mix, /headersTimer = setTimeout\(\(\) => controller\.abort\(\), 10000\)/);
   assert.doesNotMatch(mix, /controller\.abort\(\), 60000/);
-  assert.match(mix, /reject\(new Error\("peek timeout"\)\);\n\s+\}, 8000\)/);
-  assert.match(mix, /setTimeout\(\(\) => resolve\(null\), 8000\)/);
+  assert.match(mix, /reject\(new Error\("peek timeout"\)\);\n\s+\}, 5000\)/);
+  assert.match(mix, /setTimeout\(\(\) => resolve\(null\), 4000\)/);
   // StreamTape: headers 15s, peek separado do idle (8s ≠ 45s), pool 8s.
-  assert.match(tape, /headerTimeoutMs: 15000/);
-  assert.match(tape, /peekTimeoutMs: 8000/);
-  assert.match(tape, /setTimeout\(\(\) => resolve\(null\), 8000\)/);
+  assert.match(tape, /headerTimeoutMs: 10000/);
+  assert.match(tape, /peekTimeoutMs: 5000/);
+  assert.match(tape, /setTimeout\(\(\) => resolve\(null\), 4000\)/);
   assert.match(proxy, /options\.peekTimeoutMs \?\? timeoutMs/);
   // Idle de corpo segue 45s (não confundir com peek).
   assert.match(tape, /timeoutMs: 45000/);

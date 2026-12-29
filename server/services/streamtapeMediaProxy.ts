@@ -149,7 +149,7 @@ export async function proxyStreamtapeMedia(req: Request, res: Response, options:
         }
       }
       res.status(framing?.ok ? framing.status : upstream.status);
-      if (framing?.ok && options.downloadFilename) {
+      if (framing?.ok && options.downloadFilename && !req.headers.range) {
         res.setHeader('Content-Disposition', `attachment; filename="${options.downloadFilename}"`);
       }
       res.setHeader('Cache-Control', 'no-store');

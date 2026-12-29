@@ -222,10 +222,10 @@ streamtapeRouter.get("/api/download", async (req: Request, res: Response, next) 
   let directUrl: string | null = null;
   // Segmento de continuação: sem re-probe no pool (ver MixDrop).
   const rangeStart = Number(String(req.headers.range || "").match(/^bytes=(\d+)-/)?.[1] || 0);
-  if (identity && rangeStart === 0) {
+  if (identity && rangeStart === 0 && !/^bytes=0-0$/.test(String(req.headers.range || ""))) {
     const verdict = await Promise.race([
       sourcePool.selectDetailed([{ fileId, source: "direct" as const, audio: "" }]),
-      new Promise<null>(resolve => setTimeout(() => resolve(null), 8000)),
+      new Promise<null>(resolve => setTimeout(() => resolve(null), 4000)),
     ]).catch(() => null);
     if (verdict?.selected) {
       directUrl = verdict.selected.directUrl;
@@ -237,7 +237,10 @@ streamtapeRouter.get("/api/download", async (req: Request, res: Response, next) 
       }
     }
   }
-  if (!directUrl) directUrl = await resolveStreamTapeToken(effectiveFileId);
+  if (!directUrl) directUrl = await Promise.race([
+    resolveStreamTapeToken(effectiveFileId),
+    new Promise<null>(resolve => setTimeout(() => resolve(null), 6000)),
+  ]); // resolver segue aquecendo cache; cliente recebe 502 honesto
   if (!directUrl) {
     return res.status(502).send("Não foi possível resolver o vídeo do StreamTape.");
   }
@@ -255,9 +258,9 @@ streamtapeRouter.get("/api/download", async (req: Request, res: Response, next) 
     // peek ≤8s + renovação idem. Antes: 8+30+45+renovação passava
     // de 60s em título frio e o reset vinha sem status (S23
     // 2026-12-29, curl quente fazia 1,2s e não reproduzia).
-    headerTimeoutMs: 15000,
-    peekTimeoutMs: 8000,
-    refresh: (id) => resolveStreamTapeToken(id, true),
+    headerTimeoutMs: 10000,
+    peekTimeoutMs: 5000,
+    refresh: (id) => Promise.race([resolveStreamTapeToken(id, true), new Promise<null>(resolve => setTimeout(() => resolve(null), 6000))]),
     invalidate: invalidateStreamTapeToken,
   });
 });

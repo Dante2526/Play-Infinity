@@ -35,7 +35,7 @@ test('sonda do cliente tenta 3x e fetch é no-store', () => {
 test('StreamTape download: headers 30s, streaming segue 6s', () => {
   assert.match(read('server/services/streamtapeMediaProxy.ts'),
     /options\.headerTimeoutMs \?\? Math\.min\(timeoutMs, 6000\)/);
-  assert.match(read('server/routes/streamtapeRoutes.ts'), /headerTimeoutMs: 15000/);
+  assert.match(read('server/routes/streamtapeRoutes.ts'), /headerTimeoutMs: 10000/);
 });
 
 test('pipe fecha origem ao cortar no prometido', () => {

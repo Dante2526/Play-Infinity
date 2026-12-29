@@ -819,6 +819,8 @@ app.use(hqRouter);
     httpServerRef = server;
     configureServerLifecycle(server);
     server.setTimeout(30000);
+    server.keepAliveTimeout = 65000;
+    server.headersTimeout = 66000;
     if (process.env.APP_PROBE !== "1") {
       startCatalogWatcher();
       startAdminSentinel();
