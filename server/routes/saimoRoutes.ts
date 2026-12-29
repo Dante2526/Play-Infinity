@@ -1997,7 +1997,7 @@ export async function handleSaimoStream(req: Request, res: Response, opts?: { mp
           while (!upstreamDone &&
                  (expectedBytes === null || sentBytes < expectedBytes) &&
                  !client.signal.aborted && !clientAborted.signal.aborted) {
-            const chunk = await readWithTimeout(15000);
+            const chunk = await readWithTimeout(opts?.downloadFilename ? 45000 : 15000);
             if (chunk.done) { upstreamDone = true; break; }
             if (!chunk.value.byteLength) continue;
             let value = chunk.value;
@@ -2042,7 +2042,7 @@ export async function handleSaimoStream(req: Request, res: Response, opts?: { mp
       // Mesmo modelo do reader acima: idle só no upstream, contagem
       // contra o CL prometido e fonte marcada falha se truncar.
       pipeUpstreamToResponse(nodeStream, res, {
-        idleMs: 15000,
+        idleMs: opts?.downloadFilename ? 45000 : 15000,
         expectedBytes: framing.expectedBytes,
         onTimeout: () => timeoutCtrl.abort(),
         onIncomplete: () => markSourceFailed(streamUrl),

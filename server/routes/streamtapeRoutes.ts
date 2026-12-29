@@ -238,6 +238,9 @@ streamtapeRouter.get("/api/download", async (req: Request, res: Response, next) 
     url: directUrl,
     fileId: effectiveFileId,
     downloadFilename: safeFilename,
+    // Download: idle de corpo igual ao stall do cliente (45s);
+    // 15s do streaming destruía segmento com gap da CDN.
+    timeoutMs: 45000,
     refresh: (id) => resolveStreamTapeToken(id, true),
     invalidate: invalidateStreamTapeToken,
   });

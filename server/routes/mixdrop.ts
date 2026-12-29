@@ -2772,7 +2772,7 @@ const router = Router();
         // no byte 0) em vez do 206 prometido não entregue.
         if (typeof res.flushHeaders === "function") res.flushHeaders();
         pipeUpstreamToResponse(sourceReadable, res, {
-          idleMs: 30000,
+          idleMs: 45000,
           expectedBytes: framing.expectedBytes,
           onTimeout: () => upstreamController.abort(),
           endOnError: upstream.status !== 206,

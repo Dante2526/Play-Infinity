@@ -15,7 +15,8 @@ const dl = loadProduction(
   [
     'MAX_CONCURRENT_DOWNLOADS', 'DOWNLOAD_PARALLEL_CONNECTIONS',
     'DOWNLOAD_GLOBAL_CONNECTIONS', 'DOWNLOAD_SEGMENT_BYTES',
-    'DOWNLOAD_PARALLEL_MIN_BYTES', 'DOWNLOAD_STALL_TIMEOUT_MS',
+    'DOWNLOAD_PARALLEL_MIN_BYTES', 'DOWNLOAD_STALL_TIMEOUT_MS', 'DOWNLOAD_HEADERS_TIMEOUT_MS',
+    'DOWNLOAD_SEGMENT_MAX_STALLED_ATTEMPTS', 'DOWNLOAD_SEGMENT_MAX_ATTEMPTS',
     'isRetryableDownloadError', 'createDownloadLimiter',
     'readChunkWithStallTimeout', 'planDownloadSegments',
     'decideDownloadConnections', 'parseDownloadContentRange',

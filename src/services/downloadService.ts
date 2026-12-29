@@ -99,7 +99,19 @@ const DOWNLOAD_PROVIDER_SPEED_KEY = "playinfinity_download_provider_speed_v1";
 /** Sem NENHUM byte por este prazo = rede morta (não velocidade baixa:
  *  chunk chegando, por lento que seja, nunca cancela — decisão do
  *  dono 2026-12-16: sem piso de velocidade, aguarda e retoma). */
-export const DOWNLOAD_STALL_TIMEOUT_MS = 30_000;
+export const DOWNLOAD_STALL_TIMEOUT_MS = 45_000;
+/** Headers de um segmento passam por autorização + probe do pool +
+ *  resolução de token + peek no servidor saturado: 30s estourava
+ *  antes do 1º byte e virava "conexão interrompida" (AbortError)
+ *  com rotação de fonte. Corpo segue com o stall acima. */
+export const DOWNLOAD_HEADERS_TIMEOUT_MS = 60_000;
+/** Falhas seguidas SEM progresso dentro de um segmento antes de
+ *  subir pro plano externo. Progresso zera o contador: reset a
+ *  cada ~1MiB num segmento de 8MiB não pode matar a transferência
+ *  no 4º reset (simulação reseta 1x e passa; a CDN real reseta
+ *  recorrente ao longo de dezenas de segmentos). */
+export const DOWNLOAD_SEGMENT_MAX_STALLED_ATTEMPTS = 4;
+export const DOWNLOAD_SEGMENT_MAX_ATTEMPTS = 24;
 export const DOWNLOAD_HISTORY_LIMIT = 100;
 /** Retomadas automáticas após stall/rede morta, com backoff. */
 export const DOWNLOAD_STALL_MAX_RETRIES = 20;
@@ -1004,12 +1016,23 @@ export function clearPartialDownloadCache(id: string): void {
 }
 
 function rememberPartialDownloadCache(id: string, cache: PartialDownloadCache): void {
-  // Um parcial por vez: reter vários filmes em RAM derrubaria o WebView.
-  for (const key of [...partialDownloadCaches.keys()]) {
-    if (key !== id) partialDownloadCaches.delete(key);
-  }
   cache.updatedAt = Date.now();
   partialDownloadCaches.set(id, cache);
+  // Até MAX_CONCURRENT_DOWNLOADS parciais: com 2 downloads vivos, o
+  // 2º apagava o parcial do 1º e qualquer reset fazia o 1º
+  // recomeçar do zero. Acima do teto, sai o mais antigo (RAM).
+  while (partialDownloadCaches.size > MAX_CONCURRENT_DOWNLOADS) {
+    let oldestKey: string | null = null;
+    let oldestAt = Infinity;
+    for (const [key, entry] of partialDownloadCaches) {
+      if (key !== id && entry.updatedAt < oldestAt) {
+        oldestAt = entry.updatedAt;
+        oldestKey = key;
+      }
+    }
+    if (!oldestKey) break;
+    partialDownloadCaches.delete(oldestKey);
+  }
 }
 
 export interface DownloadTransferResult {
@@ -1066,7 +1089,7 @@ async function fetchDownloadRange(input: {
   range?: string;
 }): Promise<Response> {
   const linked = linkedAbortController(input.signal);
-  const timer = setTimeout(() => linked.controller.abort(), DOWNLOAD_STALL_TIMEOUT_MS);
+  const timer = setTimeout(() => linked.controller.abort(), DOWNLOAD_HEADERS_TIMEOUT_MS);
   try {
     return await input.fetchFn(input.url, {
       signal: linked.controller.signal,
@@ -1349,7 +1372,9 @@ export async function fetchDownloadBody(input: {
       state.complete = false;
     }
     let lastError: unknown = null;
-    for (let attempt = 0; attempt < 4 && state.bytes < span; attempt++) {
+    let stalledAttempts = 0;
+    for (let attempt = 0; attempt < DOWNLOAD_SEGMENT_MAX_ATTEMPTS && state.bytes < span; attempt++) {
+      const bytesAtAttemptStart = state.bytes;
       if (failureController.signal.aborted) throw lastError || Object.assign(new Error("aborted"), { name: "AbortError" });
       let release: (() => void) | null = null;
       try {
@@ -1402,9 +1427,13 @@ export async function fetchDownloadBody(input: {
         const sourceSuspect =
           ((err as any)?.name === "AbortError" && newBytes === 0) ||
           ((err as any)?.name === "DownloadHttpError" && (err as any)?.status === 401);
+        // Progresso nesta tentativa zera o contador de falhas: só
+        // falha repetida SEM byte novo condena o segmento.
+        stalledAttempts = state!.bytes > bytesAtAttemptStart ? 0 : stalledAttempts + 1;
         if (input.signal.aborted || failureController.signal.aborted ||
-            sourceSuspect || !isRetryableDownloadError(err) || attempt >= 3) throw err;
-        await new Promise((resolve) => setTimeout(resolve, Math.min(4000, 500 * 2 ** attempt)));
+            sourceSuspect || !isRetryableDownloadError(err) ||
+            stalledAttempts >= DOWNLOAD_SEGMENT_MAX_STALLED_ATTEMPTS) throw err;
+        await new Promise((resolve) => setTimeout(resolve, Math.min(8000, 500 * 2 ** stalledAttempts)));
       } finally {
         release?.();
       }
@@ -2534,6 +2563,10 @@ export function triggerDirectDownload(
     partialHttpRetries?: number;
     ticketRenewalBytes?: number;
     partialHttpBytes?: number;
+    /** Interno: bytes na última retomada (progresso zera o teto) e
+     *  total de retomadas (teto duro contra loop de 1 byte). */
+    stallRetryBytes?: number;
+    totalRetryAttempts?: number;
   }
 ): boolean {
   const intentValidNow = () => downloadIntentStillValid(
@@ -2792,8 +2825,15 @@ export function triggerDirectDownload(
     // mantém registro+card, agenda com backoff e nunca ressuscita após
     // cancelar/remover (geração muda) nem após fechar o aviso flutuante.
     const scheduleRetry = (err: unknown): boolean => {
-      const attempt = meta.stallRetryAttempt || 0;
       const bytesNow = activeDownloadBytes.get(id) || activeDownloads.get(id)?.bytesReceived || 0;
+      // Progresso desde a última retomada zera o contador: episódio
+      // longo com reset recorrente da CDN/VPS estourava as 20
+      // retomadas no meio e morria em "conexão interrompida" mesmo
+      // avançando. Teto duro total evita loop ganhando 1 byte/volta.
+      if ((meta.totalRetryAttempts || 0) >= 60) return false;
+      const attempt = bytesNow > (meta.stallRetryBytes || 0)
+        ? 0
+        : (meta.stallRetryAttempt || 0);
       // Parcial reusável de verdade: cache cuja chave casa com ESTA
       // cópia+áudio. Bytes da UI sem parcial (sem Range) não seguram.
       const partial = getPartialDownloadCache(id);
@@ -2841,6 +2881,8 @@ export function triggerDirectDownload(
             : (plan.rotated ? 0 : partialHttpRetries),
           partialHttpBytes: plan.partialHttpRetry ? bytesNow : (meta.partialHttpBytes || 0),
           stallRetryAttempt: attempt + 1,
+          stallRetryBytes: bytesNow,
+          totalRetryAttempts: (meta.totalRetryAttempts || 0) + 1,
           preserveDownloadProgress: !plan.rotated,
         });
       }, plan.delayMs);
