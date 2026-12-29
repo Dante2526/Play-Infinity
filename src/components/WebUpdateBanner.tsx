@@ -6,6 +6,7 @@ import {
   UPDATE_POLL_MS,
   advanceReleaseWatch,
   fetchServerRelease,
+  shouldShowUpdateBanner,
   shouldSilentReloadForUpdate,
   type ReleaseWatchState,
 } from "../services/appUpdateCheck";
@@ -34,6 +35,10 @@ import { safeSessionStorage } from "../utils/safeStorage";
  *   do admin e aba do filme no mesmo navegador são independentes:
  *   recarregar uma não derruba a outra.
  * - Dispensar vale só para aquela release, nesta sessão.
+ * - O card NÃO aparece com player aberto (VOD/Live, mesmo pausado,
+ *   mini e watch party inclusos) nem lendo HQ/mangá (pedido do
+ *   dono, 2026-12-29): o aviso espera e volta ao fechar o player/
+ *   leitor, sem perder a release confirmada.
  */
 
 const DISMISS_KEY = "playinfinity_dismiss_web_update_release";
@@ -57,6 +62,14 @@ function hasOpenPlayer(): boolean {
     if (document.body?.classList.contains("live-player-open")) return true;
     // Skin VOD montada (mini-player/PiP inclusive).
     return document.querySelector('[data-player-open="true"]') !== null;
+  } catch {
+    return true;
+  }
+}
+
+function hasHqReaderOpen(): boolean {
+  try {
+    return document.body?.classList.contains("hq-reader-open") ?? false;
   } catch {
     return true;
   }
@@ -91,10 +104,45 @@ export function WebUpdateBanner() {
   const [downloadInFlight, setDownloadInFlight] = useState<boolean>(() =>
     hasDownloadInFlight()
   );
+  const [surface, setSurface] = useState(() => ({
+    playerOpen: hasOpenPlayer(),
+    hqReaderOpen: hasHqReaderOpen(),
+  }));
   const watchRef = useRef<ReleaseWatchState>(INITIAL_RELEASE_WATCH);
   const confirmedRef = useRef<string | null>(null);
   const dismissedRef = useRef<string | null>(dismissedRelease);
   const checkingRef = useRef(false);
+
+  // Player/leitor abrem e fecham sem evento próprio: vigia os sinais
+  // do DOM (classes do App + skin montada) p/ esconder o card durante
+  // a reprodução e trazê-lo de volta ao fechar, sem perder o aviso.
+  useEffect(() => {
+    const sync = () =>
+      setSurface((prev) => {
+        const next = {
+          playerOpen: hasOpenPlayer(),
+          hqReaderOpen: hasHqReaderOpen(),
+        };
+        return prev.playerOpen === next.playerOpen &&
+          prev.hqReaderOpen === next.hqReaderOpen
+          ? prev
+          : next;
+      });
+    sync();
+    const interval = setInterval(sync, 1000);
+    const observer =
+      typeof MutationObserver !== "undefined" && document.body
+        ? new MutationObserver(sync)
+        : null;
+    observer?.observe(document.body, {
+      attributes: true,
+      attributeFilter: ["class"],
+    });
+    return () => {
+      clearInterval(interval);
+      observer?.disconnect();
+    };
+  }, []);
 
   useEffect(() => {
     const syncDownload = () => setDownloadInFlight(hasDownloadInFlight());
@@ -174,7 +222,16 @@ export function WebUpdateBanner() {
     };
   }, []);
 
-  if (!confirmedRelease || confirmedRelease === dismissedRelease) return null;
+  if (
+    !shouldShowUpdateBanner({
+      confirmed: confirmedRelease,
+      dismissed: dismissedRelease,
+      playerOpen: surface.playerOpen,
+      hqReaderOpen: surface.hqReaderOpen,
+    })
+  ) {
+    return null;
+  }
 
   const dismiss = () => {
     safeSessionStorage.setItem(DISMISS_KEY, confirmedRelease);

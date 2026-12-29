@@ -21,6 +21,7 @@ import { hqProvidersService } from "../services/hqProviders";
 import { applyHqControlUpdate, buildHqControlStatus, HqControlError, hqSettingsService } from "../services/hqSettings";
 import { readTextWithCap } from "../utils/httpSecurity";
 import { classifyAndroidJobs, filterVisibleDeployRuns, isAndroidWorkflow, isDeployWorkflow, pickLatestDeployRun } from "../../src/utils/deployRuns";
+import { alternateWwwUrl, escalateProbeBudget, isSameFamilySuccessor, orderProofTitles, runByteRepairLadder, BYTE_BLOCKED_TITLE } from "../services/byteAutoRepair";
 
 export const adminOpsRouter = Router();
 
@@ -31,6 +32,8 @@ export const adminOpsRouter = Router();
  * vale 15min (idade exibida na nota); falha re-sonda após 60s.
  */
 const playbackProbeCache = new Map<string, { at: number; result: any }>();
+/** Byte auto-reparo: último título de prova que verificou mídia por servidor. */
+const lastGoodProofTitle = new Map<string, string>();
 const PLAYBACK_PROBE_OK_TTL_MS = 15 * 60 * 1000;
 const PLAYBACK_PROBE_FAIL_TTL_MS = 60 * 1000;
 
@@ -511,7 +514,22 @@ adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
     // Saimo: usa /api/saimo-lookup com id numérico (The Shawshank Redemption = 278);
     // o endpoint lê req.query.id — tmdb_id retornava 400 e marcava OFFLINE à toa.
     // Confirmado available=true dublado em produção em 2026-12-15.
-    { name: "Saimo (lookup)", url: `${baseUrl}/api/saimo-lookup?type=movie&id=278`, category: "playback", serverKey: "srv_saimo_hls", proofLabel: "Um Sonho de Liberdade", health: { id: 278, type: "movie", name: "Um Sonho de Liberdade" } },
+    {
+      name: "Saimo (lookup)",
+      // 2026-12-29: cópias do 278 estouravam a sonda de mídia 3/3
+      // (unknown/timeout em ~7,6s) com lookup available dublado —
+      // título de prova lento pintava o card amarelo sem provar queda.
+      // Duna: Parte Dois verificou mídia dublada em 1,16s no mesmo
+      // dia; 278 fica de reserva.
+      url: `${baseUrl}/api/saimo-lookup?type=movie&id=693134`,
+      category: "playback",
+      serverKey: "srv_saimo_hls",
+      proofLabel: "Duna: Parte Dois",
+      health: { id: 693134, type: "movie", name: "Duna: Parte Dois" },
+      fallbacks: [
+        { url: `${baseUrl}/api/saimo-lookup?type=movie&id=278`, proofLabel: "Um Sonho de Liberdade", health: { id: 278, type: "movie", name: "Um Sonho de Liberdade" } },
+      ],
+    },
     // AnimesDigital: o teste TEM que ser título/episódio que o provedor
     // tem. One Piece S1E1 NÃO tem fonte dublada nele (available=false +
     // playback-health not_in_anidigital_catalog em 2026-12-15; a numeração
@@ -602,14 +620,41 @@ adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
         let healthTitle = target.health;
         let usedFallback = false;
         let primaryReason = "";
+        // Byte auto-reparo na prova: lookup available mas mídia não
+        // provada (unknown/timeout — caso Saimo 2026-12-29) não pinta
+        // amarelo direto: re-sonda com orçamento escalado (teto 30s) e,
+        // persistindo, troca pro título de prova reserva. Verde só com
+        // mídia verificada; 429/erro HTTP nunca chama reserva (martelo
+        // no mesmo IP / mascarar queda real).
+        let proofState: string | null = null;
+        let proofReason = "";
+        let lookupCandidate = false;
+        const probeMedia = async (title: PlaybackTarget["health"], budgetMs: number) => {
+          try {
+            const q = new URLSearchParams({
+              id: String(title.id), type: title.type, name: title.name,
+              servers: target.serverKey, startup: "1",
+            });
+            if (title.type === "tv") { q.set("s", String(title.s || 1)); q.set("e", String(title.e || 1)); }
+            const proofRes = await fetch(`${baseUrl}/api/playback-health?${q}`, {
+              signal: AbortSignal.timeout(budgetMs),
+              headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" },
+            });
+            const proofData: any = await proofRes.json().catch(() => null);
+            const verdict = proofData?.servers?.[target.serverKey];
+            return {
+              state: proofRes.ok && verdict?.state ? verdict.state : "unknown",
+              reason: verdict?.reason || `upstream_${proofRes.status}`,
+            };
+          } catch (proofError: any) {
+            return { state: "unknown", reason: proofError?.name === "TimeoutError" ? "timeout" : "network" };
+          }
+        };
         for (let i = 0; i < attempts.length; i++) {
           response = await fetch(attempts[i].url, {
             redirect: "follow",
-            // Lookup Streamberry frio leva ~9-13s; 10s marcava timeout à toa.
             signal: AbortSignal.timeout(cacheable ? 20000 : 10000),
-            headers: {
-              "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-            }
+            headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" }
           });
           const read = await readBodyWithSpeed(response);
           body = read.text;
@@ -621,39 +666,30 @@ adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
           healthTitle = attempts[i].health;
           usedFallback = i > 0;
           if (i === 0) primaryReason = String(lookup?.reason || "");
-          // Só available=false (lookup saudável, título sem fonte ou
-          // resolução transitória) chama o reserva. Erro/timeout/corpo
-          // inválido encerra aqui: é o estado real do provedor e não
-          // pode virar verde pelo título reserva. 429 também encerra:
-          // reserva no mesmo provedor/IP só martelaria o upstream.
-          if (!(httpOk && lookup?.available === false && lookup?.reason !== "rate_limited" && i < attempts.length - 1)) break;
-        }
-        const hasMedia = Boolean(lookup?.streamUrl) || lookup?.dub === true || lookup?.leg === true;
-        const mediaFieldPresent = lookup && ("streamUrl" in lookup || "dub" in lookup || "leg" in lookup);
-        const lookupCandidate = httpOk && lookup?.available === true && hasMedia;
-        // Prova de mídia (M6): playback-health no título de teste que o
-        // provedor tem. Sem available provado, NAO_CONFIRMADO.
-        let proofState: string | null = null;
-        let proofReason = "";
-        if (lookupCandidate) {
-          try {
-            const q = new URLSearchParams({
-              id: String(healthTitle.id), type: healthTitle.type, name: healthTitle.name,
-              servers: target.serverKey, startup: "1",
-            });
-            if (healthTitle.type === "tv") { q.set("s", String(healthTitle.s || 1)); q.set("e", String(healthTitle.e || 1)); }
-            const proofRes = await fetch(`${baseUrl}/api/playback-health?${q}`, {
-              signal: AbortSignal.timeout(cacheable ? 20000 : 15000),
-              headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" },
-            });
-            const proofData: any = await proofRes.json().catch(() => null);
-            const verdict = proofData?.servers?.[target.serverKey];
-            proofState = proofRes.ok && verdict?.state ? verdict.state : "unknown";
-            proofReason = verdict?.reason || `upstream_${proofRes.status}`;
-          } catch (proofError: any) {
-            proofState = "unknown";
-            proofReason = proofError?.name === "TimeoutError" ? "timeout" : "network";
+          const hasMedia = Boolean(lookup?.streamUrl) || lookup?.dub === true || lookup?.leg === true;
+          lookupCandidate = httpOk && lookup?.available === true && hasMedia;
+          proofState = null; proofReason = "";
+          if (lookupCandidate) {
+            const baseBudget = cacheable ? 20000 : 15000;
+            const first = await probeMedia(healthTitle, baseBudget);
+            proofState = first.state; proofReason = first.reason;
+            if (proofState === "unknown") {
+              const outcome = await runByteRepairLadder(`playback:${target.serverKey}`, [{
+                kind: "orcamento-sonda",
+                run: async () => {
+                  const retry = await probeMedia(healthTitle, escalateProbeBudget(baseBudget, 1, 30000));
+                  proofState = retry.state; proofReason = retry.reason;
+                  return proofState === "available";
+                },
+              }]);
+              if (!outcome.cured && i < attempts.length - 1) {
+                console.log(`[byte-auto-repair] playback:${target.serverKey} titulo-prova: ${proofLabel} nao provou (${proofReason}), tentando reserva`);
+                continue;
+              }
+            }
+            break;
           }
+          if (!(httpOk && lookup?.available === false && lookup?.reason !== "rate_limited" && i < attempts.length - 1)) break;
         }
         const latency = Date.now() - start;
         const online = lookupCandidate && proofState === "available";
@@ -690,7 +726,7 @@ adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
                       ? " legendado"
                       : "";
                   return usedFallback
-                    ? `Prova de reprodução: ${proofLabel}${audioLabel} com mídia verificada (título reserva — ${target.proofLabel} ${primaryReason === "transient" ? "não resolveu neste probe (transitório)" : "sem fonte neste probe"}).`
+                    ? `Prova de reprodução: ${proofLabel}${audioLabel} com mídia verificada (Byte trocou o título de prova — ${target.proofLabel} ${primaryReason === "transient" ? "não resolveu neste probe (transitório)" : "não provou mídia neste probe"}).`
                     : `Prova de reprodução: ${proofLabel}${audioLabel} com mídia verificada (playback-health).`;
                 })(),
               }
@@ -758,7 +794,7 @@ adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
       const ttl = previous.result.state === "available" ? PLAYBACK_PROBE_OK_TTL_MS : PLAYBACK_PROBE_FAIL_TTL_MS;
       if (Date.now() - previous.at < ttl) return previous.result;
     }
-    const probeTitle = async (title: ProofTitle): Promise<ServerProof> => {
+    const probeTitle = async (title: ProofTitle, budgetMs = 20000): Promise<ServerProof> => {
       try {
         if (target.proof!.serverKey === "srv_byse") {
           // Byse frio no playback-health é unknown (cold_resolution) e o
@@ -770,12 +806,12 @@ adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
           if (!resolved.ok || !data?.success || !data?.proxyUrl) {
             return { state: resolved.status === 404 ? "unavailable" : "unknown", reason: data?.reason || `upstream_${resolved.status}`, label: title.label };
           }
-          const media = await probeHealthMedia(baseUrl + data.proxyUrl, AbortSignal.timeout(10000));
+          const media = await probeHealthMedia(baseUrl + data.proxyUrl, AbortSignal.timeout(escalateProbeBudget(10000, budgetMs > 20000 ? 1 : 0, 15000)));
           return { state: media.state, reason: media.reason, label: title.label, audio: "dub" };
         }
         const q = new URLSearchParams({ id: String(title.id), type: title.type, name: title.name, servers: target.proof!.serverKey, startup: "1" });
         if (title.type === "tv") { q.set("s", String(title.s || 1)); q.set("e", String(title.e || 1)); }
-        const response = await fetch(`${baseUrl}/api/playback-health?${q}`, { signal: AbortSignal.timeout(20000) });
+        const response = await fetch(`${baseUrl}/api/playback-health?${q}`, { signal: AbortSignal.timeout(budgetMs) });
         const data: any = await response.json().catch(() => null);
         const verdict = data?.servers?.[target.proof!.serverKey];
         if (!response.ok || !verdict?.state) {
@@ -791,14 +827,17 @@ adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
     // mandando sozinha pintava o estado errado). Transitório ganha uma
     // segunda passada nos títulos inconclusivos antes do amarelo: um
     // soluço único do resolver não é prova de nada.
+    // Byte auto-reparo: último título que provou vai primeiro; a
+    // segunda passada (inconclusivos) usa orçamento escalado com teto.
+    const orderedTitles = orderProofTitles(target.proof.titles, lastGoodProofTitle.get(target.proof.serverKey));
     let results: ServerProof[] = [];
     for (let pass = 0; pass < 2; pass++) {
       const titles = pass === 0
-        ? target.proof.titles
-        : target.proof.titles.filter((_, i) => results[i]?.state === "unknown");
+        ? orderedTitles
+        : orderedTitles.filter((t) => results[target.proof!.titles.indexOf(t)]?.state === "unknown");
       if (!titles.length) break;
       for (const title of titles) {
-        const result = await probeTitle(title);
+        const result = await probeTitle(title, escalateProbeBudget(20000, pass, 30000));
         const index = target.proof.titles.indexOf(title);
         results[index] = result;
         if (result.state === "available") break;
@@ -810,6 +849,7 @@ adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
     const inconclusive = results.find((r) => r?.state === "unknown");
     let last: ServerProof = proven || inconclusive || results.find(Boolean) ||
       { state: "unknown", reason: "network", label: target.proof.titles[0].label };
+    if (proven) lastGoodProofTitle.set(target.proof.serverKey, proven.label);
     playbackProbeCache.set(cacheKey, { at: Date.now(), result: last });
     return last;
   };
@@ -870,13 +910,45 @@ adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
     ...staticTargets.map(async (target) => {
       try {
         const start = Date.now();
-        const response = await fetch(target.url, {
-          redirect: "follow",
+        // Byte auto-reparo no host: redirect manual (sucessor da mesma
+        // família só com prova de corpo real, parked nunca) e host
+        // alternado www/pelado em erro de rede. Sem prova, segue o
+        // estado honesto — host vivo não vira verde sozinho.
+        const hostFetch = (url: string) => fetch(url, {
+          redirect: "manual",
           signal: AbortSignal.timeout(8000),
-          headers: {
-            "User-Agent": target.userAgent || "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-          }
+          headers: { "User-Agent": target.userAgent || "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" },
         });
+        let response: Awaited<ReturnType<typeof fetch>>;
+        try {
+          response = await hostFetch(target.url);
+        } catch (hostError: any) {
+          const alt = target.category === "server" ? alternateWwwUrl(target.url) : null;
+          if (!alt || isProbeTimeout(hostError)) throw hostError;
+          console.log(`[byte-auto-repair] ${target.name} host-alternado: ${target.url} -> ${alt}`);
+          response = await hostFetch(alt);
+        }
+        if (response.status >= 300 && response.status < 400) {
+          const location = response.headers.get("location");
+          const dest = location ? new URL(location, target.url) : null;
+          await response.body?.cancel().catch(() => {});
+          if (dest && (dest.hostname === new URL(target.url).hostname || alternateWwwUrl(target.url) === dest.origin + "/")) {
+            response = await hostFetch(dest.toString());
+          } else if (dest && target.category === "server" && isSameFamilySuccessor(target.url, dest.toString())) {
+            const candidate = await hostFetch(dest.toString());
+            const { text } = candidate.status === 200 ? await readBodyWithSpeed(candidate) : { text: "" };
+            const family = dest.hostname.replace(/^www\./, "").split(".")[0];
+            if (candidate.status === 200 && text.length > 1000 && !BYTE_BLOCKED_TITLE.test(text) && text.toLowerCase().includes(family)) {
+              console.log(`[byte-auto-repair] ${target.name} dominio-sucessor provado: ${dest.origin}`);
+              response = candidate;
+            } else {
+              await candidate.body?.cancel().catch(() => {});
+              throw new Error(`${target.name} redirecionou pra domínio sucessor não validado (${dest.hostname}).`);
+            }
+          } else {
+            throw new Error(`${target.name} redirecionou pra host fora da família (${dest?.hostname || "?"}).`);
+          }
+        }
         const latency = Date.now() - start;
         const speedKbps = await measureDownloadSpeed(response);
         // Homepage 200 (ou 403 anti-bot do Byse) prova só que o HOST

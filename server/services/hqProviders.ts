@@ -84,6 +84,8 @@ import {
 } from "./hqNow";
 import { readTextWithCap } from "../utils/httpSecurity";
 import { canonicalHqTitleKey, isCanonicalAliasKey } from "./hqCollections";
+import { BYTE_BLOCKED_TITLE, isSameFamilySuccessor, runByteRepairLadder } from "./byteAutoRepair";
+import { createSharedFileCache } from "./sharedFileCache";
 
 export const DEFAULT_JON_SITE_URL = "https://jondomingues.com";
 export const DEFAULT_MANGA_SITE_URL = "https://mangalivre.to";
@@ -326,6 +328,27 @@ const KNOWN_ALIAS_HOSTS: Record<ProviderKey, string[]> = {
   mangaflix: ["mangaflix.net", "cdn.mangaflix.net", "static.mangaflix.net"],
 };
 
+// Byte auto-reparo: domínio sucessor da mesma família adotado em
+// runtime depois de prova forte (ver fetchText), persistido entre
+// workers — fonte HQ que migra de domínio não espera deploy nem
+// troca manual no painel. Só origem validada entra aqui.
+const adoptedHqOrigins = createSharedFileCache<{ origins: Partial<Record<ProviderKey, string>> }>({
+  name: "hq-adopted-origins-cache.json",
+  defaultTtlMs: 30 * 24 * 60 * 60 * 1000,
+  validate: (value): value is { origins: Partial<Record<ProviderKey, string>> } =>
+    !!value && typeof value === "object"
+    && typeof (value as any).origins === "object" && (value as any).origins !== null,
+});
+export function getAdoptedHqOrigin(provider: ProviderKey): string | null {
+  return adoptedHqOrigins.get("adopted")?.origins?.[provider] || null;
+}
+function adoptHqOrigin(provider: ProviderKey, origin: string, label: string): void {
+  const current = adoptedHqOrigins.get("adopted")?.origins || {};
+  if (current[provider] === origin) return;
+  adoptedHqOrigins.set("adopted", { origins: { ...current, [provider]: origin } });
+  console.log(`[byte-auto-repair] ${label} dominio-sucessor adotado: ${origin} (prova: redirect+catalogo)`);
+}
+
 function hostRoot(hostname: string): string {
   return hostname.toLowerCase().replace(/\.$/, "").replace(/^www\./, "");
 }
@@ -371,6 +394,10 @@ export function validateProviderUrl(
     return null;
   }
   const roots = new Set<string>(KNOWN_ALIAS_HOSTS[provider]);
+  const adopted = getAdoptedHqOrigin(provider);
+  if (adopted) {
+    try { roots.add(hostRoot(new URL(adopted).hostname)); } catch { /* origem adotada já validada */ }
+  }
   try {
     roots.add(hostRoot(new URL(siteUrl).hostname));
   } catch {
@@ -1040,6 +1067,44 @@ export function createHqProvidersService(deps: HqProvidersDeps = {}) {
     return refreshInBackground(key, ttlMs, loader);
   }
 
+  // Prova forte de domínio sucessor HQ: o mesmo caminho no candidato
+  // responde 200 com corpo substancial da fonte (rótulo/família no
+  // texto e links), sem parked/challenge/login. Só então adota.
+  async function proveHqSuccessor(
+    provider: ProviderKey,
+    candidate: URL,
+    label: string,
+  ): Promise<string | null> {
+    try {
+      const response = await fetchFn(candidate.toString(), {
+        redirect: "manual",
+        headers: {
+          accept: "text/html,application/xhtml+xml",
+          "accept-language": "pt-BR,pt;q=0.9",
+          "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        },
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (!response || response.status !== 200) {
+        await response?.body?.cancel?.().catch(() => {});
+        return null;
+      }
+      const capped = await readTextWithCap(response, 256 * 1024, { timeoutMs });
+      const text = capped.text || "";
+      const family = candidate.hostname.replace(/^www\./, "").split(".")[0];
+      const looksLikeSource =
+        text.length > 2000 &&
+        !BYTE_BLOCKED_TITLE.test(text) &&
+        (text.toLowerCase().includes(family) || text.toLowerCase().includes(label.toLowerCase().split(" ")[0])) &&
+        /href=["'][^"']*(manga|capitulo|chapter|series|quadrinhos)/i.test(text);
+      if (!looksLikeSource) return null;
+      adoptHqOrigin(provider, candidate.origin, label);
+      return candidate.toString();
+    } catch {
+      return null;
+    }
+  }
+
   // ---- fetch com redirect validado + teto de corpo ----
   async function fetchText(
     provider: ProviderKey,
@@ -1087,6 +1152,7 @@ export function createHqProvidersService(deps: HqProvidersDeps = {}) {
             const validated = validateProviderUrl(alt.toString(), provider, siteUrl);
             if (validated && validated !== current) {
               triedAltHost = true;
+              console.log(`[byte-auto-repair] ${opts.label} host-alternado: ${new URL(current).hostname} -> ${alt.hostname}`);
               current = validated;
               continue;
             }
@@ -1104,12 +1170,37 @@ export function createHqProvidersService(deps: HqProvidersDeps = {}) {
       }
       if (response.status >= 300 && response.status < 400) {
         const location = response.headers?.get?.("location");
-        const next = location
-          ? validateProviderUrl(new URL(location, current).toString(), provider, siteUrl)
+        await response.body?.cancel?.().catch(() => {});
+        let locationUrl: URL | null = null;
+        try {
+          locationUrl = location ? new URL(location, current) : null;
+        } catch {
+          throw new HqUpstreamError(`${opts.label} redirecionou com Location inválido.`);
+        }
+        const next = locationUrl
+          ? validateProviderUrl(locationUrl.toString(), provider, siteUrl)
           : null;
-        if (!next) throw new HqUpstreamError(`${opts.label} redirecionou pra host inválido.`);
-        current = next;
-        continue;
+        if (next) {
+          current = next;
+          continue;
+        }
+        // Byte auto-reparo: redirect pra sucessor da mesma família
+        // (oxeanimes.com.br -> oxeanimes.net) só segue depois de prova
+        // forte no candidato — mesmo caminho responde 200 com corpo
+        // de catálogo da fonte, sem título parked/challenge/login.
+        // Provou: adota a origem (persiste entre workers) e segue.
+        // Não provou/fora da família: nunca contactado além da prova,
+        // erro honesto com causa.
+        const candidate = locationUrl;
+        if (candidate && isSameFamilySuccessor(current, candidate.toString())) {
+          const proven = await proveHqSuccessor(provider, candidate, opts.label);
+          if (proven) {
+            current = proven;
+            continue;
+          }
+          throw new HqUpstreamError(`${opts.label} redirecionou pra domínio sucessor não validado.`);
+        }
+        throw new HqUpstreamError(`${opts.label} redirecionou pra host inválido.`);
       }
       let text = "";
       try {
@@ -2748,7 +2839,7 @@ export function createHqProvidersService(deps: HqProvidersDeps = {}) {
 
   const probeCache = new Map<ProviderKey, { at: number; result: ProviderHealth }>();
 
-  async function probeOne(provider: ProviderKey, fresh: boolean): Promise<ProviderHealth> {
+  async function probeOne(provider: ProviderKey, fresh: boolean, isRepairRetry = false): Promise<ProviderHealth> {
     const enabled =
       provider === "jon" ? isJonEnabled()
       : provider === "kamisama" ? isKamiEnabled()
@@ -2850,6 +2941,22 @@ export function createHqProvidersService(deps: HqProvidersDeps = {}) {
       };
     } catch (err: any) {
       const timeout = err instanceof HqUpstreamError && err.timeout;
+      // Byte auto-reparo: uma re-sonda com backoff antes de pintar
+      // OFFLINE/âmbar — soluço único de rede não é fonte morta. A
+      // escada limita tentativas e loga; sem prova fresca, o estado
+      // honesto abaixo continua valendo com a causa.
+      if (!isRepairRetry) {
+        let retryResult: ProviderHealth | null = null;
+        const outcome = await runByteRepairLadder(`hq:${provider}`, [{
+          kind: "re-sonda",
+          run: async () => {
+            await new Promise((resolve) => setTimeout(resolve, 1500));
+            retryResult = await probeOne(provider, true, true);
+            return retryResult.status === "ONLINE";
+          },
+        }]);
+        if (outcome.cured && retryResult) return retryResult;
+      }
       result = {
         provider,
         ok: false,

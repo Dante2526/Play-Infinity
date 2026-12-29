@@ -218,6 +218,13 @@ export default function App() {
   const [activeProfile, setActiveProfile] = useState(() => getActiveProfile());
   const [profileSwitcherOpen, setProfileSwitcherOpen] = useState(false);
   const [hqReaderOpen, setHqReaderOpen] = useState(false);
+  // Sinal p/ o card de nova versão não aparecer durante a leitura.
+  useEffect(() => {
+    document.body.classList.toggle('hq-reader-open', hqReaderOpen);
+    return () => {
+      document.body.classList.remove('hq-reader-open');
+    };
+  }, [hqReaderOpen]);
   useEffect(() => {
     const syncProfile = () => setActiveProfile(getActiveProfile());
     window.addEventListener(PROFILES_UPDATED_EVENT, syncProfile);

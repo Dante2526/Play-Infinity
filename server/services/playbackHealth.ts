@@ -36,6 +36,13 @@ export function playbackHealthBudgetMs(serverKey: string): number {
     case 'srv_vip':
     case 'srv_watchplay':
       return 10000;
+    case 'srv_saimo':
+    case 'srv_saimo_hls':
+    case 'srv_saimo_mp4':
+      // Seleção do Saimo tem deadline próprio de 12s (HLS 4s + MP4 8s
+      // com reserva): orçamento de 7s cortava a sonda no meio e virava
+      // unknown/timeout mesmo com a mídia a caminho (2026-12-29).
+      return 14000;
     default:
       return 7000;
   }

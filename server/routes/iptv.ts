@@ -53,7 +53,7 @@ export async function getFreshXtreamToken(): Promise<string> {
 
   // Faz autenticacao Xtream Codes — recebe player_api
   const authUrl = `${host}/player_api.php?username=${encodeURIComponent(user)}&password=${encodeURIComponent(pass)}`;
-  const res = await fetch(authUrl, { signal: AbortSignal.timeout(15000) });
+  const res = await fetchWithValidatedRedirects(authUrl, { signal: AbortSignal.timeout(15000), checkPrivateHost: isPrivateOrLocalHost });
   const data = await res.json();
 
   if (!data?.user_info?.auth) {
@@ -125,7 +125,7 @@ router.get("/api/admin/iptv-streams", async (req, res) => {
       const { host, user, pass } = requireXtreamConfig();
 
       const authUrl = `${host}/player_api.php?username=${encodeURIComponent(user)}&password=${encodeURIComponent(pass)}&action=get_live_streams`;
-      const response = await fetch(authUrl, { signal: AbortSignal.timeout(15000) });
+      const response = await fetchWithValidatedRedirects(authUrl, { signal: AbortSignal.timeout(15000), checkPrivateHost: isPrivateOrLocalHost });
       const list = await response.json();
 
       if (Array.isArray(list)) {
@@ -236,14 +236,24 @@ export async function probeLiveStreamUrl(targetUrl: string, timeoutMs = 7000): P
       }
     }
 
-    const response = await fetch(urlToProbe, {
+    // Externa (incl. base Xtream resolvida): redirect validado salto a
+    // salto — follow automático atravessava o anti-SSRF pra
+    // 169.254.169.254/127.0.0.1. Loopback interno controlado segue direto.
+    const isInternalLoopback = targetUrl.startsWith("/") && !isXtreamPath;
+    const probeInit = {
       signal: AbortSignal.timeout(timeoutMs),
       headers: {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
         "Accept": "*/*",
         "Referer": "https://play-infinity.stream/"
       }
-    });
+    };
+    const response = isInternalLoopback
+      ? await fetch(urlToProbe, probeInit)
+      : await fetchWithValidatedRedirects(urlToProbe, {
+          ...probeInit,
+          checkPrivateHost: isPrivateOrLocalHost,
+        });
 
     // Status 5xx do provedor Xtream também = queda do provedor (não do canal)
     if (isXtreamPath && response.status >= 500) {
@@ -277,9 +287,10 @@ export async function probeLiveStreamUrl(targetUrl: string, timeoutMs = 7000): P
       try {
         const data = await response.json();
         if (data?.mpd_url && /^https:\/\//i.test(data.mpd_url)) {
-          const mpdRes = await fetch(data.mpd_url, {
+          const mpdRes = await fetchWithValidatedRedirects(data.mpd_url, {
             signal: AbortSignal.timeout(timeoutMs),
             headers: { "User-Agent": "Mozilla/5.0 Chrome/126.0.0.0" },
+            checkPrivateHost: isPrivateOrLocalHost,
           });
           if (mpdRes.ok) {
             const mpdText = new TextDecoder().decode(await readHealthPrefix(mpdRes, 4096));

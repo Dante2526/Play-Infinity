@@ -1,6 +1,10 @@
 import type { Server } from "node:http";
 
-export const DEFAULT_DRAIN_TIMEOUT_MS = 20 * 1000;
+// 60s (era 20s): conexão longa pelo nosso proxy (MP4/download lento)
+// morria no meio do deploy; segmento HLS/download segmentado é curto e
+// nem sente, mas o dreno maior cobre a cauda sem segurar o reload —
+// worker novo já serve enquanto o velho drena (rolling, 2 instâncias).
+export const DEFAULT_DRAIN_TIMEOUT_MS = 60 * 1000;
 
 // Keep PM2's deadline longer than this deadline (see ecosystem.config.cjs).
 export function configureServerLifecycle(server: Server) {

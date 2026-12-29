@@ -221,6 +221,7 @@ anidigitalRouter.get("/api/anidigital-stream", async (req: Request, res: Respons
     });
     if (!upstream.ok) {
       const status = upstream.status;
+      await upstream.body?.cancel?.().catch(() => {});
       // Manifesto morto (401/403/404/410, ex.: pausa longa): invalida E
       // re-resolve a identidade servindo o manifesto novo nesta
       // requisição — antes o cache 6h devolvia a mesma URL morta no
@@ -374,6 +375,7 @@ anidigitalRouter.get("/api/anidigital-segment", async (req: Request, res: Respon
 
     const upstream = await fetchUpstream(true);
     if (!upstream.ok && upstream.status !== 206) {
+      await upstream.body?.cancel?.().catch(() => {});
       clearTimeout(timer);
       // Segmento 401/403/404/410 = token morto: derruba a resolução
       // cacheada daquela pasta e marca a URL (catálogo não ressuscita).

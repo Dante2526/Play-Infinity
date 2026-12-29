@@ -139,7 +139,14 @@ const router = Router();
           },
         });
         if (signRes.status >= 300 && signRes.status < 400) {
-          const location = new URL(signRes.headers.get("location") || "", signTarget).toString();
+          let location = "";
+          try {
+            location = new URL(signRes.headers.get("location") || "", signTarget).toString();
+          } catch {
+            await signRes.body?.cancel?.().catch(() => {});
+            return res.status(403).json({ error: "blocked" });
+          }
+          await signRes.body?.cancel?.().catch(() => {});
           if (!(await isAllowedWatchUrl(location))) return res.status(403).json({ error: "blocked" });
           signRes = await fetch(location, { signal: AbortSignal.timeout(Math.max(500, remainingMs())), redirect: "manual",
             headers: { "Referer": targetUrl, "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" } });
@@ -1232,12 +1239,8 @@ const router = Router();
               }
 
               // Timeout após 100 ticks (6.0 segundos sem stream válido,
-              // fora da janela de re-assinatura e com a aba visível).
-              // Com player já montado (ArtPlayer/<video>/#tv-player), concede
-              // até 180 ticks (~10.8s) para manifesto HLS pesado sob carga.
+              // fora da janela de re-assinatura e com a aba visível)
               if (!piAutoStartHeld && tries > 100) {
-                var piHasMountedPlayer = !!(v || window.artInstance || document.querySelector('#tv-player'));
-                if (piHasMountedPlayer && tries <= 180) return;
                 clearInterval(autoStartTimer);
                 if (!piUserPaused && (!v || (!v.duration && v.currentTime === 0 && v.paused))) {
                   try {

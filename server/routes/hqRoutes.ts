@@ -418,6 +418,19 @@ export function createHqRouter(deps: HqRouterDeps = {}): Router {
       : Promise.reject(new Error("jon disabled"));
     const [hqResult, jonResult] = await Promise.allSettled([service.getHome(), jonPromise]);
     if (hqResult.status === "rejected" && jonResult.status === "rejected") {
+      // Biblioteca local não some porque as fontes externas caíram.
+      const localOnly = library.listItems("comics");
+      if (localOnly.length) {
+        metadataCacheHeader(res, false);
+        res.json({
+          success: true,
+          recent: localOnly.slice(0, 36),
+          mostViewed: [],
+          publishers: Object.entries(HQ_PUBLISHERS).map(([id, name]) => ({ id: Number(id), name })),
+          degraded: true,
+        });
+        return;
+      }
       handleError(res, hqResult.reason);
       return;
     }
@@ -487,13 +500,16 @@ export function createHqRouter(deps: HqRouterDeps = {}): Router {
         ? service.getPublisherCatalog(publisherId)
         : service.getPublisher(publisherId, 0, 200).then(({ items, stale }) => ({ items, stale }));
     const [hqResult, jonResult] = await Promise.allSettled([hqCatalogPromise, jonPromise]);
-    if (hqResult.status === "rejected" && jonResult.status === "rejected") {
+    const localItems = library.listItems("comics").filter(
+      (item: any) => String(item.publisherName || "").trim().toLowerCase() === HQ_PUBLISHERS[publisherId].toLowerCase(),
+    );
+    if (hqResult.status === "rejected" && jonResult.status === "rejected" && !localItems.length) {
       handleError(res, hqResult.reason);
       return;
     }
     const hqItems = hqResult.status === "fulfilled" ? hqResult.value.items : [];
     const jonItems = jonResult.status === "fulfilled" ? jonResult.value.items : [];
-    const merged = mergeProviderItems(hqItems, jonItems);
+    const merged = mergeProviderItems(localItems, mergeProviderItems(hqItems, jonItems));
     const stale =
       (hqResult.status === "fulfilled" && hqResult.value.stale) ||
       (jonResult.status === "fulfilled" && jonResult.value.stale);
@@ -636,12 +652,28 @@ export function createHqRouter(deps: HqRouterDeps = {}): Router {
       kitsuneResult.status === "rejected" &&
       flixResult.status === "rejected"
     ) {
+      const localOnly = library.listItems("manga");
+      if (localOnly.length) {
+        metadataCacheHeader(res, false);
+        res.json({ success: true, recent: localOnly.slice(0, 36), popular: [], degraded: true });
+        return;
+      }
       if (!mangaEnabledOf(req) && !jonEnabledOf(req) && !kamiEnabledOf(req) && !orangeEnabledOf(req) && !oxeEnabledOf(req) && !kitsuneEnabledOf(req) && !flixEnabledOf(req)) {
         metadataCacheHeader(res, false);
         res.json({ success: true, recent: [], popular: [], degraded: true });
         return;
       }
-      handleError(res, mangaEnabledOf(req) ? mangaResult.reason : jonResult.reason);
+      // Primeira razão de fonte EFETIVAMENTE ligada: desligada gera
+      // Error comum e handleError pintava 500 falso em vez de 502.
+      const enabledReasons = [
+        [mangaEnabledOf(req), mangaResult], [jonEnabledOf(req), jonResult],
+        [kamiEnabledOf(req), kamiResult], [orangeEnabledOf(req), orangeResult],
+        [oxeEnabledOf(req), oxeResult], [kitsuneEnabledOf(req), kitsuneResult],
+        [flixEnabledOf(req), flixResult],
+      ] as const;
+      handleError(res, enabledReasons.find(([on]) => on)?.[1].status === "rejected"
+        ? (enabledReasons.find(([on]) => on)![1] as PromiseRejectedResult).reason
+        : mangaResult.reason);
       return;
     }
     const jonItems = jonResult.status === "fulfilled" ? jonResult.value.items : [];
@@ -730,12 +762,26 @@ export function createHqRouter(deps: HqRouterDeps = {}): Router {
       kitsuneResult.status === "rejected" &&
       flixResult.status === "rejected"
     ) {
+      const localOnly = library.search(q, "manga");
+      if (localOnly.length) {
+        metadataCacheHeader(res, false);
+        res.json({ success: true, items: localOnly.slice(0, 60), degraded: true });
+        return;
+      }
       if (!mangaEnabledOf(req) && !jonEnabledOf(req) && !kamiEnabledOf(req) && !orangeEnabledOf(req) && !oxeEnabledOf(req) && !kitsuneEnabledOf(req) && !flixEnabledOf(req)) {
         metadataCacheHeader(res, false);
         res.json({ success: true, items: [], degraded: true });
         return;
       }
-      handleError(res, mangaEnabledOf(req) ? mangaResult.reason : jonResult.reason);
+      const enabledReasons = [
+        [mangaEnabledOf(req), mangaResult], [jonEnabledOf(req), jonResult],
+        [kamiEnabledOf(req), kamiResult], [orangeEnabledOf(req), orangeResult],
+        [oxeEnabledOf(req), oxeResult], [kitsuneEnabledOf(req), kitsuneResult],
+        [flixEnabledOf(req), flixResult],
+      ] as const;
+      handleError(res, enabledReasons.find(([on]) => on)?.[1].status === "rejected"
+        ? (enabledReasons.find(([on]) => on)![1] as PromiseRejectedResult).reason
+        : mangaResult.reason);
       return;
     }
     const mangaItems = mangaResult.status === "fulfilled" ? mangaResult.value.items : [];
@@ -1098,25 +1144,55 @@ export function createHqLibraryAdminRouter(
       }
       let received = 0;
       let tooLarge = false;
+      let writeError: Error | null = null;
       try {
         const out = fs.createWriteStream(uploadPath, { mode: 0o600 });
+        // Sem listener, erro de escrita (ENOSPC/permissão/IO) vira
+        // uncaughtException e derruba o worker; drain/end também
+        // penduravam pra sempre esperando evento que não vem.
+        out.on("error", (err) => { writeError = err; });
+        const waitDrain = () => new Promise<void>((resolve, reject) => {
+          if (writeError) return reject(writeError);
+          const cleanup = () => { out.off("drain", onDrain); out.off("error", onErr); out.off("close", onClose); };
+          const onDrain = () => { cleanup(); resolve(); };
+          const onErr = (err: Error) => { cleanup(); reject(err); };
+          const onClose = () => { cleanup(); writeError ? reject(writeError) : resolve(); };
+          out.once("drain", onDrain);
+          out.once("error", onErr);
+          out.once("close", onClose);
+        });
         try {
           for await (const chunk of req as AsyncIterable<Buffer>) {
+            if (writeError) throw writeError;
             received += chunk.length;
             if (received > maxUpload) {
               tooLarge = true;
               continue; // drena sem guardar
             }
-            if (!out.write(chunk)) {
-              await new Promise<void>((resolve) => out.once("drain", resolve));
-            }
+            if (!out.write(chunk)) await waitDrain();
           }
+          if (writeError) throw writeError;
         } finally {
-          await new Promise<void>((resolve) => out.end(resolve));
+          if (!out.destroyed && !out.writableEnded) {
+            await new Promise<void>((resolve, reject) => {
+              const cleanup = () => { out.off("error", onErr); out.off("close", onClose); };
+              const onErr = (err: Error) => { cleanup(); reject(err); };
+              const onClose = () => { cleanup(); writeError ? reject(writeError) : resolve(); };
+              out.once("error", onErr);
+              out.once("close", onClose);
+              out.end(() => { cleanup(); writeError ? reject(writeError) : resolve(); });
+            }).catch((err) => { writeError = writeError || err; });
+          }
         }
+        if (writeError) throw writeError;
       } catch {
         await fs.promises.rm(uploadDir, { recursive: true, force: true }).catch(() => undefined);
-        sendError(res, 400, "HQ_LIBRARY_UPLOAD_ABORTED", "Upload interrompido.");
+        if (writeError) {
+          console.error("[hqLibrary] Erro de escrita no upload:", writeError.message);
+          sendError(res, 500, "HQ_LIBRARY_ERROR", "Erro interno ao gravar o upload.");
+        } else {
+          sendError(res, 400, "HQ_LIBRARY_UPLOAD_ABORTED", "Upload interrompido.");
+        }
         return;
       }
       if (tooLarge) {

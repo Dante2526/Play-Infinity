@@ -111,6 +111,31 @@ export function shouldSilentReloadForUpdate(signals: SilentReloadSignals): boole
   return true;
 }
 
+export interface UpdateBannerSignals {
+  confirmed: string | null;
+  dismissed: string | null;
+  /** Player VOD/Live aberto (tocando, pausado, mini, watch party). */
+  playerOpen: boolean;
+  /** Leitor de HQ/mangá aberto. */
+  hqReaderOpen?: boolean;
+}
+
+/**
+ * O card de nova versão não aparece durante a reprodução (pedido do
+ * dono, 2026-12-29): com player aberto — mesmo pausado — ou lendo
+ * HQ/mangá, o aviso espera; ao fechar e voltar pra home ele volta,
+ * sem perder a release confirmada. Download vivo NÃO esconde: o
+ * card avisa que atualizar interrompe, e é a saída do download
+ * preso no bundle antigo.
+ */
+export function shouldShowUpdateBanner(signals: UpdateBannerSignals): boolean {
+  if (!signals.confirmed) return false;
+  if (signals.confirmed === signals.dismissed) return false;
+  if (signals.playerOpen) return false;
+  if (signals.hqReaderOpen) return false;
+  return true;
+}
+
 /** Lê a release em produção; null em qualquer falha (rede fora etc.). */
 export async function fetchServerRelease(): Promise<string | null> {
   try {

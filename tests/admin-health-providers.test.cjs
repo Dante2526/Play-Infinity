@@ -300,7 +300,7 @@ test('health-check cobre catálogos, servidores de vídeo individuais e APIs com
   }
   assert.match(byName['MixDrop'].note, /Prova de reprodução: Rauls S1E1 com mídia verificada/);
   assert.match(byName['AnimesDigital (lookup)'].note, /Prova de reprodução: One Piece Ep\. 324 dublado/);
-  assert.match(byName['Saimo (lookup)'].note, /Prova de reprodução: Um Sonho de Liberdade dublado/);
+  assert.match(byName['Saimo (lookup)'].note, /Prova de reprodução: Duna: Parte Dois dublado/);
   assert.match(byName['Catálogo Saimo TV'].note, /Site no ar\. Prova de reprodução confirmada pelo lookup Saimo/);
   assert.match(byName['Catálogo AnimesDigital'].note, /Site no ar\. Prova de reprodução confirmada pelo lookup AnimesDigital/);
   // Byse responde 403 ao probe de homepage (anti-bot), mas prova reprodução
@@ -350,7 +350,7 @@ test('catálogos carregam stats locais e o Vizer valida a listagem real antes de
 test('provedor de vídeo individual fora do ar aparece OFFLINE sem quebrar os demais', async () => {
   const broken = async (url) => {
     const href = String(url);
-    if (href.startsWith('https://streamtape.com')) throw new Error('socket hang up');
+    if (/^https:\/\/(www\.)?streamtape\.com/.test(href)) throw new Error('socket hang up');
     if (href.includes('/api/playback-health') && href.includes('srv_streamtape')) throw new Error('socket hang up');
     return mockFetch(url);
   };
@@ -488,7 +488,7 @@ test('AnimesDigital: primário sem fonte cai pro título reserva comprovado e fi
     const results = await getResults(true);
     const byName = Object.fromEntries(results.map(r => [r.name, r]));
     assert.equal(byName['AnimesDigital (lookup)'].status, 'ONLINE');
-    assert.match(byName['AnimesDigital (lookup)'].note, /Dragon Ball Z S1E1 dublado com mídia verificada \(título reserva/);
+    assert.match(byName['AnimesDigital (lookup)'].note, /Dragon Ball Z S1E1 dublado com mídia verificada \(Byte trocou o título de prova/);
     assert.equal(byName['Catálogo AnimesDigital'].status, 'ONLINE');
     assert.match(byName['Catálogo AnimesDigital'].note, /Prova de reprodução confirmada pelo lookup AnimesDigital/);
   } finally {
@@ -521,7 +521,7 @@ test('Vidara: primário sem fonte cai pro reserva Rauls S1E2 comprovado e fica O
     const byName = Object.fromEntries(results.map(r => [r.name, r]));
     for (const name of ['Vidara HD (lookup)']) {
       assert.equal(byName[name].status, 'ONLINE', `${name} deveria provar pelo reserva`);
-      assert.match(byName[name].note, /Rauls S1E2 dublado com mídia verificada \(título reserva — Rauls S1E1 sem fonte neste probe\)/);
+      assert.match(byName[name].note, /Rauls S1E2 dublado com mídia verificada \(Byte trocou o título de prova — Rauls S1E1 não provou mídia neste probe\)/);
     }
   } finally {
     streamberryLookupMode = 'ok';
