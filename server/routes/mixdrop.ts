@@ -2534,7 +2534,13 @@ const router = Router();
       // morta definitiva, troca pela seleção verificada do título.
       // Busy/transitório ou sem alternativa: caminho normal intacto
       // (cópia não-MP4 que o probe ftyp reprova também segue normal).
-      if (downloadIdentity) {
+      // Segmento de continuação (Range start>0): cópia já provada
+      // pela sonda/segmento anterior — re-sondar no pool a cada
+      // segmento (cache de medição 30s) só adiciona pré-headers e
+      // contenção de admissão no meio do download. Fallback de
+      // cópia morta é decisão do início (start=0).
+      const rangeStart = Number(String(req.headers.range || "").match(/^bytes=(\d+)-/)?.[1] || 0);
+      if (downloadIdentity && rangeStart === 0) {
         const verdict = await mixdropPool.selectDetailed(
           [{ fileId, source: "direct" as const, audio: "" }]).catch(() => null);
         if (verdict?.selected) {
@@ -2762,11 +2768,18 @@ const router = Router();
         const { Readable } = await import("stream");
         const { reader: peekReader, first: firstChunk } = peeked;
         const sourceReadable = Readable.from((async function* () {
-          yield Buffer.from(firstChunk);
-          for (;;) {
-            const next = await peekReader.read();
-            if (next.done) return;
-            if (next.value?.byteLength) yield Buffer.from(next.value);
+          try {
+            yield Buffer.from(firstChunk);
+            for (;;) {
+              const next = await peekReader.read();
+              if (next.done) return;
+              if (next.value?.byteLength) yield Buffer.from(next.value);
+            }
+          } finally {
+            // Pipe cortou no prometido (sonda 1 byte com CDN
+            // ignorando Range): sem cancelar, o upstream seguia
+            // baixando o arquivo inteiro pro vazio pela VPS.
+            try { await peekReader.cancel(); } catch {}
           }
         })());
         // Idle-timeout do corpo: o teto de 60s cobre só os headers de

@@ -55,6 +55,11 @@ const checkEpisodeInflight = new Map<string, Promise<boolean | null>>();
   // episódios qualquer episódio que ainda não tenha streaming disponível em nenhum servidor
   // homologado (ex: temporada anunciada com 50 episódios mas só 40 realmente no ar).
   router.get("/api/check-season", async (req, res) => {
+    // Deadline de sondagem é 25s (CHECK_SEASON_DEADLINE_MS) + catálogo/
+    // serialização na VPS saturada: perto demais do socket global de
+    // 30s, que resetava a resposta antes dela sair. Socket com folga,
+    // sem restore manual (Node restaura sozinho no keep-alive).
+    req.socket?.setTimeout(60_000);
     try {
       const tmdbId = String(req.query.tmdbId || "").trim();
       const season = Number(req.query.season);

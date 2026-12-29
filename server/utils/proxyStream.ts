@@ -315,16 +315,22 @@ export function pipeUpstreamToResponse(
   };
 
   const pump = async (): Promise<void> => {
+    const iterator = toAsyncIterator(stream);
+    // Cortar no prometido (sonda/segmento) TEM que fechar a origem:
+    // break sem destroy deixava o upstream baixando o arquivo
+    // inteiro pro vazio (CDN ignorando Range) e segurando socket.
+    const closeSource = () => {
+      try { stream.destroy(); } catch {}
+      try { void iterator.return?.(); } catch {}
+    };
     try {
-      const iterator = toAsyncIterator(stream);
       for (;;) {
         if (clientGone) return;
         const next = await nextWithIdle(iterator);
         if (next.kind === "timeout") {
           try { options.onTimeout?.(); } catch {}
           noteIncomplete();
-          try { stream.destroy(); } catch {}
-          try { void iterator.return?.(); } catch {}
+          closeSource();
           destroyResponse();
           return;
         }
@@ -334,7 +340,7 @@ export function pipeUpstreamToResponse(
         if (chunk === undefined || chunk === null || chunk.length === 0) continue;
         if (expectedBytes !== null) {
           const remaining = expectedBytes - sentBytes;
-          if (remaining <= 0) break;
+          if (remaining <= 0) { closeSource(); break; }
           // Excedente além do Content-Length prometido derruba a
           // resposta no Node/navegador: corta no prometido e encerra.
           if (chunk.length > remaining) {
@@ -345,10 +351,13 @@ export function pipeUpstreamToResponse(
         }
         sentBytes += chunk.length;
         if (!(await writeChunk(chunk))) {
-          try { stream.destroy(); } catch {}
+          closeSource();
           return;
         }
-        if (expectedBytes !== null && sentBytes >= expectedBytes) break;
+        if (expectedBytes !== null && sentBytes >= expectedBytes) {
+          closeSource();
+          break;
+        }
       }
       if (expectedBytes !== null && sentBytes < expectedBytes && !clientGone) {
         // Corpo truncado: destroy (não end) + aviso — quem chamou marca

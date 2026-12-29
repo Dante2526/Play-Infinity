@@ -24,6 +24,10 @@ export async function proxyStreamtapeMedia(req: Request, res: Response, options:
    * página HTML/JSON no lugar do vídeo): quem chama apaga essa URL do cache. */
   invalidate?: (fileId: string, url: string, status: number) => void;
   timeoutMs?: number;
+  /** Prazo só pros headers do upstream. Download passa 30s: o teto
+   *  fixo de 6s abortava pré-headers lento na VPS saturada e virava
+   *  502/renovação em loop; streaming mantém 6s (troca rápida). */
+  headerTimeoutMs?: number;
   observe?: (ok: boolean, latencyMs?: number) => void;
   /** Download: anexo só quando a mídia validou (erro não vira .mp4). */
   downloadFilename?: string;
@@ -52,7 +56,8 @@ export async function proxyStreamtapeMedia(req: Request, res: Response, options:
     for (let attempt = 0; attempt < 2 && !disconnected; attempt++) {
       controller = new AbortController();
       clearTimeout(timer);
-      timer = setTimeout(() => controller?.abort(), Math.min(timeoutMs, 6000));
+      timer = setTimeout(() => controller?.abort(),
+        options.headerTimeoutMs ?? Math.min(timeoutMs, 6000));
       const started = Date.now();
       let upstream: globalThis.Response | undefined;
       try {

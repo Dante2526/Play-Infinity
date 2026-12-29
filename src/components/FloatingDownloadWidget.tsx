@@ -88,6 +88,12 @@ export function FloatingDownloadWidget({ onNavigateToDownloads }: FloatingDownlo
           </button>
         </div>
 
+        {activeDownload.diagnostic && (activeDownload.status === "retrying" || isError) && (
+          <p className="text-[10px] text-neutral-500 font-mono truncate mb-1">
+            Detalhe: {activeDownload.diagnostic}
+          </p>
+        )}
+
         {/* BARRA DE PROGRESSO BIDIRECIONAL COM 4 SEGMENTOS EXPANDINDO PARA AMBOS OS LADOS */}
         <div className="my-2">
           <BidirectionalProgressBar

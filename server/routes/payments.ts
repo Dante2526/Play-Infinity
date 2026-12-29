@@ -959,6 +959,9 @@ const paymentActionLimiter = rateLimit({
 // indicação de cliente comum vinculava linhagem. Retorna só o mínimo
 // público da linhagem — nunca e-mail nem dado do indicador.
 router.post("/api/referral/resolve", paymentActionLimiter, async (req, res) => {
+  // Chamadas Asaas sequenciais de até 15s cada podem passar do
+  // socket global de 30s na VPS saturada. Sem restore manual.
+  req.socket?.setTimeout(90_000);
   try {
     const authenticated = await authenticatePaymentUser(req);
     if (!authenticated) {
@@ -1016,6 +1019,9 @@ router.post("/api/referral/resolve", paymentActionLimiter, async (req, res) => {
 });
 
 router.post("/api/referral/sync", paymentActionLimiter, async (req, res) => {
+  // Chamadas Asaas sequenciais de até 15s cada podem passar do
+  // socket global de 30s na VPS saturada. Sem restore manual.
+  req.socket?.setTimeout(90_000);
   try {
     const authenticated = await authenticatePaymentUser(req);
     if (!authenticated) {
@@ -1043,6 +1049,13 @@ router.post("/api/referral/sync", paymentActionLimiter, async (req, res) => {
 });
 
 router.post("/api/create-subscription", paymentActionLimiter, async (req, res) => {
+  // Chamadas Asaas sequenciais de até 15s cada (cliente, assinatura,
+  // cobranças, QR Pix) e captura no cartão até 60s: a espera
+  // desenhada passa do socket global de 30s, que resetava a
+  // conexão no meio do pagamento (QR nunca chegava; no cartão a
+  // resposta honesta nem saía). Socket com folga, sem restore
+  // manual (Node restaura sozinho no keep-alive).
+  req.socket?.setTimeout(180_000);
   try {
     // 1. Autenticação mandatória: extrai e valida o token do usuário
     const authenticated = await authenticatePaymentUser(req);
@@ -1535,6 +1548,9 @@ router.post("/api/create-subscription", paymentActionLimiter, async (req, res) =
 
 // Webhook de recebimento de pagamentos com validação estrita (Token + Consulta à API do Asaas)
 router.post("/api/webhook/asaas", async (req, res) => {
+  // Chamadas Asaas sequenciais de até 15s cada podem passar do
+  // socket global de 30s na VPS saturada. Sem restore manual.
+  req.socket?.setTimeout(90_000);
   try {
     const configuredToken = (process.env.ASAAS_WEBHOOK_TOKEN || "").trim();
     const receivedToken = (req.header("asaas-access-token") || "").trim();
@@ -1851,6 +1867,9 @@ async function reconcileUserSubscription(userId: string): Promise<any> {
 }
 
 router.post("/api/reconcile-subscription", paymentActionLimiter, async (req, res) => {
+  // Chamadas Asaas sequenciais de até 15s cada podem passar do
+  // socket global de 30s na VPS saturada. Sem restore manual.
+  req.socket?.setTimeout(90_000);
   try {
     const authenticated = await authenticatePaymentUser(req);
     if (!authenticated) {
@@ -1900,6 +1919,9 @@ router.post("/api/reconcile-subscription", paymentActionLimiter, async (req, res
 // assinatura apagada/inativa como inexistente.
 // ---------------------------------------------------------------------------
 router.post("/api/cancel-subscription", paymentActionLimiter, async (req, res) => {
+  // Chamadas Asaas sequenciais de até 15s cada podem passar do
+  // socket global de 30s na VPS saturada. Sem restore manual.
+  req.socket?.setTimeout(90_000);
   try {
     const authenticated = await authenticatePaymentUser(req);
     if (!authenticated) {

@@ -241,7 +241,7 @@ test('estado honesto: retrying é espera própria, sem fila/Reproduzir falso', (
   assert.equal(dl.isDownloadInFlight('retrying'), true);
   assert.equal(dl.shouldReuseActiveDownload('retrying'), true);
   const svc = read('src/services/downloadService.ts');
-  assert.match(svc, /status: "retrying", speed: plan\.label/,
+  assert.match(svc, /status: "retrying",\s*speed: plan\.label/,
     'espera de retomada não se disfarça de fila do limitador');
   assert.match(svc, /preserveDownloadProgress: !plan\.rotated/,
     'mesma cópia preserva barra; rotação zera honesto');

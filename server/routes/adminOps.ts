@@ -190,6 +190,10 @@ function executeSshCommand(command: string, timeoutMs = 25000): Promise<{ stdout
  *    servindo a VPS; null quando não há corpo suficiente pra medir.
  */
 adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
+  // Probes em paralelo, mas o ramo Byse é sequencial (resolve até 30s
+  // + mídia até 10s) e passa do socket global de 30s na VPS saturada:
+  // resetava o painel antes da resposta. Sem restore manual.
+  req.socket?.setTimeout(90_000);
   // ?fresh=1 fura o cache do probe Vidara/Lulu (refresh manual consciente).
   const freshProbe = req.query.fresh === "1";
   const tmdbApiKey = process.env.TMDB_API_KEY || process.env.VITE_TMDB_API_KEY;

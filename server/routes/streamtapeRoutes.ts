@@ -220,7 +220,9 @@ streamtapeRouter.get("/api/download", async (req: Request, res: Response, next) 
   // Busy/transitório ou sem alternativa: caminho normal intacto.
   let effectiveFileId = fileId;
   let directUrl: string | null = null;
-  if (identity) {
+  // Segmento de continuação: sem re-probe no pool (ver MixDrop).
+  const rangeStart = Number(String(req.headers.range || "").match(/^bytes=(\d+)-/)?.[1] || 0);
+  if (identity && rangeStart === 0) {
     const verdict = await sourcePool.selectDetailed(
       [{ fileId, source: "direct" as const, audio: "" }]).catch(() => null);
     if (verdict?.selected) {
@@ -246,6 +248,7 @@ streamtapeRouter.get("/api/download", async (req: Request, res: Response, next) 
     // Download: idle de corpo igual ao stall do cliente (45s);
     // 15s do streaming destruía segmento com gap da CDN.
     timeoutMs: 45000,
+    headerTimeoutMs: 30000,
     refresh: (id) => resolveStreamTapeToken(id, true),
     invalidate: invalidateStreamTapeToken,
   });

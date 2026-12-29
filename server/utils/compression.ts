@@ -122,7 +122,10 @@ export function compressionMiddleware(req: Request, res: Response, next: NextFun
     isHashedAsset ||
     reqPath === "/" ||
     !reqPath.startsWith("/api/") ||
-    !/(proxy|stream|hls|segment|manifest|playlist)/i.test(reqPath);
+    // Download sem Range (web <a>) não pode bufferizar 8MB antes
+    // do 1º byte nem passar pelo gzip: vídeo nunca comprime.
+    (!/(proxy|stream|hls|segment|manifest|playlist)/i.test(reqPath) &&
+     reqPath !== "/api/download" && reqPath !== "/api/download-ticket");
   if (!mayBuffer) return next();
 
   (res as any).write = (chunk: any, encoding?: any, callback?: any): boolean => {

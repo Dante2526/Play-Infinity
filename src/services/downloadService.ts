@@ -1093,6 +1093,9 @@ async function fetchDownloadRange(input: {
   try {
     return await input.fetchFn(input.url, {
       signal: linked.controller.signal,
+      // Sonda/segmentos reusam a mesma URL com Range diferente:
+      // cache HTTP de WebView antigo não pode servir fatia errada.
+      cache: "no-store",
       headers: input.range ? { Range: input.range } : undefined,
     });
   } catch (err) {
@@ -1190,23 +1193,25 @@ export async function fetchDownloadBody(input: {
   // interrompida" sem nunca baixar. Um retry curto da sonda (só
   // reset de rede; servidor mudo de 30s e HTTP sobem direto).
   let probe: Response;
-  try {
-    probe = await fetchDownloadRange({
-      fetchFn,
-      url: input.url,
-      signal: input.signal,
-      range: "bytes=0-0",
-    });
-  } catch (err) {
-    if ((err as any)?.name !== "DownloadNetworkError" || input.signal.aborted) throw err;
-    await new Promise((resolve) => setTimeout(resolve, 1000));
-    if (input.signal.aborted) throw err;
-    probe = await fetchDownloadRange({
-      fetchFn,
-      url: input.url,
-      signal: input.signal,
-      range: "bytes=0-0",
-    });
+  // Reset intermitente no caminho aparelho->nginx (Frisco King
+  // 2026-12-29: cópias provadas vivas por fora, sonda resetando no
+  // S23) não condena a cópia na 2ª queda: até 3 sondas curtas antes
+  // de rotacionar/esperar longa. HTTP e servidor mudo sobem direto.
+  for (let probeAttempt = 0; ; probeAttempt++) {
+    try {
+      probe = await fetchDownloadRange({
+        fetchFn,
+        url: input.url,
+        signal: input.signal,
+        range: "bytes=0-0",
+      });
+      break;
+    } catch (err) {
+      if ((err as any)?.name !== "DownloadNetworkError" ||
+          input.signal.aborted || probeAttempt >= 2) throw err;
+      await new Promise((resolve) => setTimeout(resolve, 1000 * (probeAttempt + 1)));
+      if (input.signal.aborted) throw err;
+    }
   }
   if (!probe.ok && probe.status !== 206) {
     try { await probe.body?.cancel(); } catch {}
@@ -2164,6 +2169,9 @@ export interface ActiveDownload {
   bytesReceived?: number;
   totalBytes?: number;
   speed: string;
+  /** Detalhe curto da última falha (provedor/etapa/causa) p/ o card
+   *  não ser cego na próxima investigação. Sem URL/token. */
+  diagnostic?: string;
   /** queued = esperando slot do limitador (progresso 0, honesto);
    *  external = download do navegador/SO (sem progresso conhecido,
    *  nunca "concluído" fingido). */
@@ -2863,7 +2871,13 @@ export function triggerDirectDownload(
         `rotaciona=${plan.rotated}, espera=${plan.delayMs}ms, bytes=${bytesNow}, ` +
         `causa=${String((err as any)?.cause?.message || (err as any)?.message || "").slice(0, 120)})`,
       );
-      updateActiveDownload(id, { status: "retrying", speed: plan.label });
+      updateActiveDownload(id, {
+        status: "retrying",
+        speed: plan.label,
+        diagnostic: `${downloadProviderFromUrl(url)} · ${(err as any)?.name || "erro"}` +
+          `${(err as any)?.status ? ` ${(err as any).status}` : ""} · tentativa ${attempt + 1}` +
+          `${bytesNow > 0 ? ` · ${(bytesNow / 1024 / 1024).toFixed(1)}MB` : " · 0MB"}`,
+      });
       setTimeout(() => {
         if (downloadGenerations.get(id) !== generation) return;
         const active = activeDownloads.get(id);
