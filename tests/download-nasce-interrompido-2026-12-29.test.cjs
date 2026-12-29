@@ -22,7 +22,8 @@ test('três rotas /api/download elevam socket sem restore manual', () => {
     'server/routes/saimoRoutes.ts',
   ]) {
     const src = read(file);
-    const idx = src.indexOf('"/api/download"');
+    // Rota GET de bytes (prepare/ticket citam o caminho antes dela).
+    const idx = Math.max(src.indexOf('router.get("/api/download"'), src.indexOf('Router.get("/api/download"'));
     assert.ok(idx >= 0, file);
     const head = src.slice(idx, idx + 900);
     assert.match(head, /req\.socket\?\.setTimeout\(120_000\)/, file);

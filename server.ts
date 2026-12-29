@@ -61,6 +61,7 @@ import { renewExpiringByseTokens, syncByseSharedCache } from "./server/services/
 import { startByseTopWatchedPrewarm } from "./server/services/byse/prewarmTopWatched";
 import { warmHqNowCache } from "./server/services/hqNow";
 import { hqSettingsService } from "./server/services/hqSettings";
+import { logDownloadTelemetry, downloadProviderOf } from "./server/services/downloadPrepare";
 import { compressionMiddleware } from "./server/utils/compression";
 
 export const app = express();
@@ -418,7 +419,7 @@ process.on("uncaughtException", (err) => {
   // TypeError antes de qualquer HTTP, e sem Expose-Headers o
   // Content-Range da sonda é ilegível. Ticket continua exigindo
   // Bearer+Plus; CORS não libera nada sozinho.
-  app.use(["/api/download", "/api/download-ticket"], (req, res, next) => {
+  app.use(["/api/download", "/api/download-ticket", "/api/download-prepare"], (req, res, next) => {
     res.setHeader("Access-Control-Allow-Origin", "*");
     res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
     res.setHeader("Access-Control-Allow-Headers", "Range, Authorization, Content-Type");
@@ -427,6 +428,25 @@ process.on("uncaughtException", (err) => {
       "Content-Range, Content-Length, Accept-Ranges, Content-Disposition",
     );
     if (req.method === "OPTIONS") return res.status(204).end();
+    return next();
+  });
+
+  // Telemetria mínima do download (2026-12-29): uma linha por
+  // requisição de bytes — provedor, etapa (sonda/segmento/inteiro/
+  // preparo), status e tempo até fechar. Sem URL/token/fileId/PII:
+  // a próxima falha no aparelho tem log nosso, não só print.
+  app.use("/api/download", (req, res, next) => {
+    const startedAt = Date.now();
+    res.on("finish", () => {
+      const range = String(req.headers.range || "");
+      const stage = req.headers["x-download-prepare"] ? "prepare-warm"
+        : range === "bytes=0-0" ? "probe"
+        : range ? "segment" : "full";
+      logDownloadTelemetry({
+        provider: downloadProviderOf(String(req.query.url || "")),
+        stage, status: res.statusCode, ms: Date.now() - startedAt,
+      });
+    });
     return next();
   });
 

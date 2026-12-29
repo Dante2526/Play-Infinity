@@ -36,7 +36,7 @@ const dl = loadProduction(
     'rememberPartialDownloadCache', 'downloadConnectionLimiter',
     'downloadPartialCacheKey', 'downloadPartialCacheKeysMatch',
     'headFromChunks', 'downloadHttpError', 'linkedAbortController',
-    'fetchDownloadRange', 'readDownloadBody', 'fetchDownloadBody',
+    'fetchDownloadRange', 'readDownloadBody', 'prepareDownloadCopy', 'fetchDownloadBody',
     'downloadTicketRequestFor',
   ],
   { safeLocalStorage: { getItem: () => null, setItem: () => {} } },

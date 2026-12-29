@@ -1,7 +1,7 @@
 {
   "name": "play-infinity",
   "private": true,
-  "version": "1.5.183",
+  "version": "1.5.184",
   "type": "module",
   "scripts": {
     "dev": "tsx watch --exclude \"data/**\" --exclude \"scratch/**\" server.ts",

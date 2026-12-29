@@ -1163,6 +1163,61 @@ async function readDownloadBody(input: {
 }
 
 /**
+ * Fase de preparo (2026-12-29): pede ao servidor aquecer a cópia
+ * (pool/token/peek) em background e faz polling curto do estado;
+ * só então a sonda de bytes abre, com caches quentes. Qualquer
+ * falha/expiração do preparo = segue direto pro caminho atual
+ * (fallback honesto, nunca pior que sem preparo). Teto total 60s
+ * de polling; abort do usuário interrompe na hora.
+ */
+export async function prepareDownloadCopy(input: {
+  fetchFn: typeof fetch;
+  url: string;
+  signal: AbortSignal;
+}): Promise<"ready" | "failed" | "skipped"> {
+  let prepareUrl: string;
+  let downloadUrl: string;
+  try {
+    const parsed = new URL(input.url, window.location.origin);
+    if (!parsed.pathname.endsWith("/api/download")) return "skipped";
+    prepareUrl = `${parsed.origin}/api/download-prepare`;
+    downloadUrl = `${parsed.pathname}${parsed.search}`;
+  } catch { return "skipped"; }
+  try {
+    const resp = await input.fetchFn(prepareUrl, {
+      method: "POST",
+      signal: input.signal,
+      cache: "no-store",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ downloadUrl }),
+    });
+    if (!resp.ok) return "failed";
+    const data = await resp.json().catch(() => null);
+    const prepareId = String(data?.prepareId || "");
+    if (!prepareId) return "failed";
+    if (data?.state === "ready") return "ready";
+    const deadline = Date.now() + 60_000;
+    while (Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      if (input.signal.aborted) throw Object.assign(new Error("aborted"), { name: "AbortError" });
+      const poll = await input.fetchFn(`${prepareUrl}/${encodeURIComponent(prepareId)}`, {
+        signal: input.signal, cache: "no-store",
+      }).catch(() => null);
+      if (!poll) continue;
+      if (poll.status === 404) return "failed";
+      if (!poll.ok) continue;
+      const state = await poll.json().catch(() => null);
+      if (state?.state === "ready") return "ready";
+      if (state?.state === "failed") return "failed";
+    }
+    return "failed";
+  } catch (err) {
+    if ((err as any)?.name === "AbortError" && input.signal.aborted) throw err;
+    return "failed";
+  }
+}
+
+/**
  * Transferência nativa: sonda Range de 1 byte; se a fonte prova 206 +
  * total, baixa segmentos de 8 MiB em fila dinâmica (conexão lenta não
  * segura 1/4 do filme) e cada segmento retoma do byte onde parou.
@@ -1194,6 +1249,9 @@ export async function fetchDownloadBody(input: {
   // duas cópias resetando uma vez cada, espera longa em "conexão
   // interrompida" sem nunca baixar. Um retry curto da sonda (só
   // reset de rede; servidor mudo de 30s e HTTP sobem direto).
+  // Preparo em background no servidor antes da sonda (fallback
+  // silencioso pro caminho direto se falhar/expirar).
+  await prepareDownloadCopy({ fetchFn, url: input.url, signal: input.signal });
   let probe: Response;
   // Reset intermitente no caminho aparelho->nginx (Frisco King
   // 2026-12-29: cópias provadas vivas por fora, sonda resetando no

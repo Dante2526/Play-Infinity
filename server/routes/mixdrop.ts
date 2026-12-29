@@ -24,6 +24,11 @@ import {
   issueDownloadTicket,
   downloadIdentityKey,
 } from "../services/downloadAccess";
+import {
+  startDownloadPrepare,
+  getDownloadPrepare,
+  DOWNLOAD_PREPARE_WARM_TIMEOUT_MS,
+} from "../services/downloadPrepare";
 
 type MixdropCached = { videoUrl: string; posterUrl: string; title: string; expiresAt: number };
 const isMixdropCached = (value: unknown): value is MixdropCached => {
@@ -2477,6 +2482,68 @@ const router = Router();
       console.error("[Download Ticket Error]:", err);
       return res.status(500).json({ success: false, code: "DOWNLOAD_TICKET_ERROR", error: "Erro interno ao autorizar o download." });
     }
+  });
+
+  // POST /api/download-prepare { downloadUrl } — fase de preparo
+  // (2026-12-29): aquece pool/token/peek em background via loopback
+  // na própria rota /api/download (Range bytes=0-0) e devolve um
+  // prepareId consultável. O cliente só abre o fetch de bytes quando
+  // "ready"; failed/expired = fallback pro caminho direto. A URL
+  // precisa ser a de download já autorizada (ticket válido p/ alvo).
+  router.post("/api/download-prepare", async (req, res) => {
+    try {
+      const raw = String(req.body?.downloadUrl || "").trim();
+      let parsed: URL;
+      try { parsed = new URL(raw, "http://localhost"); } catch {
+        return res.status(400).json({ success: false, code: "DOWNLOAD_PREPARE_INVALID" });
+      }
+      if (parsed.pathname !== "/api/download") {
+        return res.status(400).json({ success: false, code: "DOWNLOAD_PREPARE_INVALID" });
+      }
+      const target = parseDownloadTarget(String(parsed.searchParams.get("url") || ""));
+      if ("error" in target) {
+        return res.status(400).json({ success: false, code: "DOWNLOAD_TARGET_INVALID", error: target.error });
+      }
+      const identity = identityFromQuery(Object.fromEntries(parsed.searchParams));
+      const auth = await authorizeDownloadRequest(
+        { query: { ticket: parsed.searchParams.get("ticket") || "" }, header: () => "" },
+        target.claimId,
+        target.provider === "saimo" ? "" : downloadIdentityKey(identity),
+      );
+      if (auth.ok === false) {
+        return res.status(auth.status).json({ success: false, code: auth.code, error: auth.error });
+      }
+      const port = Number(process.env.PORT || 3000);
+      const warm = async (): Promise<number> => {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), DOWNLOAD_PREPARE_WARM_TIMEOUT_MS);
+        try {
+          const resp = await fetch(
+            `http://127.0.0.1:${port}/api/download?${parsed.searchParams.toString()}`,
+            { headers: { Range: "bytes=0-0", "x-download-prepare": "1" }, signal: controller.signal },
+          );
+          try { await resp.body?.cancel(); } catch {}
+          return resp.status;
+        } finally { clearTimeout(timer); }
+      };
+      const { prepareId, state } = startDownloadPrepare({
+        uid: auth.uid, claimId: target.claimId, provider: target.provider, warm,
+      });
+      res.setHeader("Cache-Control", "no-store");
+      return res.json({ success: true, prepareId, state });
+    } catch (err: any) {
+      console.error("[Download Prepare Error]:", err?.message || err);
+      return res.status(500).json({ success: false, code: "DOWNLOAD_PREPARE_ERROR" });
+    }
+  });
+
+  // GET /api/download-prepare/:id — estado do preparo (id aleatório
+  // de 24 bytes; resposta sem nenhum dado do alvo/usuário).
+  router.get("/api/download-prepare/:id", (req, res) => {
+    const entry = getDownloadPrepare(String(req.params.id || ""));
+    res.setHeader("Cache-Control", "no-store");
+    if (!entry) return res.status(404).json({ success: false, code: "DOWNLOAD_PREPARE_EXPIRED" });
+    return res.json({ success: true, state: entry.state, status: entry.status, ms: entry.ms });
   });
 
   // /api/download?url=<mixdrop_fileId>&filename=<filename>&ticket=<ticket>
