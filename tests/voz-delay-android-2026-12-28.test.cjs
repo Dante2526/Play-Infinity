@@ -90,13 +90,13 @@ test('voz: tentativa one-shot pendurada aborta em 8s, não 15s x3', async () => 
   );
   assert.ok(Date.now() - started < 2000, 'timeout por tentativa tem que valer');
   const capture = read('src/utils/voiceCapture.ts');
-  assert.match(capture, /timeoutMs: 8000/);
+  assert.match(capture, /timeoutMs: 11000/, 'margem acima dos 8s do servidor pro 502 acionar o retry (auditoria v177)');
 });
 
 test('voz: cancelar durante carga do worklet não vaza captura no player', () => {
   const player = read('src/hooks/usePlayerVoiceAssistant.ts');
   const awaitAt = player.indexOf('processor = await createVoiceWorkletNode');
-  const guardAt = player.indexOf('if (!isContinuousRef.current && !oneShotPendingRef.current)', awaitAt);
+  const guardAt = player.indexOf('if (isStaleStart() || (!isContinuousRef.current && !oneShotPendingRef.current))', awaitAt);
   const legacyAt = player.indexOf('if (!processor)', awaitAt);
   assert.ok(awaitAt > 0 && guardAt > awaitAt && legacyAt > guardAt,
     'guard de cancelamento tem que ficar fora do if (processor), antes do ScriptProcessor');

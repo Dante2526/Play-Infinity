@@ -695,7 +695,8 @@ export function HomePage({
     };
   };
 
-  // Fileira só após ~30s assistidos (ou episódio concluído -> próximo);
+  // Fileira após ~30s assistidos (ou concluído -> próximo; série já
+  // estabelecida não some nos primeiros segundos do episódio novo);
   // teto de exibição = teto do store (50).
   const buildContinueWatchingList = () =>
     listContinueWatching()

@@ -173,6 +173,12 @@ export interface PlaybackHistoryItem {
   /** Episódio finalizado (regra única `isCompletedPosition`): marcador de
    *  concluído, sem resume nos créditos. */
   completed?: boolean;
+  /** Derivado só na leitura da fileira (`listContinueWatching`), nunca
+   *  persistido/sincronizado: a série já tinha episódio concluído ou
+   *  >=30s assistidos, então o episódio atual nos primeiros segundos
+   *  (autoplay p/ o próximo + pausa/fechar) não some do Continue
+   *  Assistindo pelo filtro de ~30s do título novo. */
+  continueWatchingEstablished?: boolean;
   /** Conta que gravou o item (guarda anti-vazamento entre contas no mesmo
    *  aparelho). Itens legados não têm uid e são aceitos na migração. */
   uid?: string;
@@ -2499,7 +2505,43 @@ export function getPlaybackHistory(): PlaybackHistoryItem[] {
  * decide o próximo episódio); filme concluído não aparece.
  */
 export function listContinueWatching(): PlaybackHistoryItem[] {
-  return getPlaybackHistory();
+  const pointers = getPlaybackHistory();
+  // Série estabelecida: algum episódio dela já foi concluído ou
+  // assistido por >=30s (mesmo limiar da fileira em
+  // ContinueWatchingRow.CONTINUE_WATCHING_MIN_SECONDS). Sem isso, o
+  // autoplay p/ o próximo episódio sobrescrevia o pointer concluído
+  // com ~5-10s do episódio novo e o filtro de 30s escondia a série
+  // inteira ao pausar/fechar (relato do dono, 2026-12-28). Derivado
+  // das entradas de episódio já salvas/sincronizadas: recupera até
+  // quem já caiu no bug, sem campo novo no store/nuvem.
+  const establishedTitleKeys = new Set<string>();
+  for (const [key, entry] of Object.entries(getStore())) {
+    if (!entry) continue;
+    const type = normalizeHistoryMediaType(entry.type || entry.mediaType);
+    if (type !== 'series') continue;
+    const titleKey = playbackTitleKey(entry.id, type);
+    if (key === titleKey) continue; // só entrada de episódio prova histórico
+    if (
+      entry.completed ||
+      isCompletedPosition(entry.currentTime, entry.duration) ||
+      (Number(entry.currentTime) || 0) >= 30
+    ) {
+      establishedTitleKeys.add(titleKey);
+      if (entry.tmdbId !== undefined && entry.tmdbId !== null) {
+        establishedTitleKeys.add(playbackTitleKey(entry.tmdbId, type));
+      }
+    }
+  }
+  if (!establishedTitleKeys.size) return pointers;
+  return pointers.map((item) => {
+    const type = normalizeHistoryMediaType(item.type || item.mediaType);
+    const established = type === 'series' && (
+      establishedTitleKeys.has(playbackTitleKey(item.id, type)) ||
+      (item.tmdbId !== undefined && item.tmdbId !== null &&
+        establishedTitleKeys.has(playbackTitleKey(item.tmdbId, type)))
+    );
+    return established ? { ...item, continueWatchingEstablished: true } : item;
+  });
 }
 
 function asResumeItem(item: PlaybackHistoryItem | null | undefined): PlaybackHistoryItem | null {

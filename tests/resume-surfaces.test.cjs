@@ -118,6 +118,26 @@ test('fileira só após ~30s; concluído entra como próximo episódio', () => {
   assert.equal(shouldShowInContinueWatching(series({ currentTime: 2380, completed: true })), true);
 });
 
+test('próximo episódio nos primeiros segundos não some se a série já estava na fileira', () => {
+  // Fluxo do dono (2026-12-28): E2 terminou, autoplay abriu o E3,
+  // tocou 5-10s, pausou e fechou. O pointer vira E3 a ~7s (não
+  // concluído) e o filtro de 30s escondia a série inteira.
+  assert.equal(shouldShowInContinueWatching(series({
+    episode: 3, currentTime: 7, progressPercent: 0, continueWatchingEstablished: true,
+  })), true);
+  assert.equal(shouldShowInContinueWatching(series({
+    episode: 3, currentTime: 2, progressPercent: 0, continueWatchingEstablished: true,
+  })), true);
+  // Título novo amostrado por poucos segundos continua fora (regra
+  // anti-abertura-acidental dos 30s segue valendo sem histórico).
+  assert.equal(shouldShowInContinueWatching(series({
+    episode: 1, currentTime: 7, progressPercent: 0, continueWatchingEstablished: false,
+  })), false);
+  assert.equal(shouldShowInContinueWatching(series({
+    episode: 3, currentTime: 1, progressPercent: 0, continueWatchingEstablished: true,
+  })), false);
+});
+
 test('tempo restante formatado sem inventar duração', () => {
   assert.equal(formatRemainingTime(32 * 60), '32 min');
   assert.equal(formatRemainingTime(65 * 60), '1h 05min');

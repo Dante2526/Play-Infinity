@@ -339,6 +339,45 @@ test('mapa por episódio: resume exato sobrevive a assistir outro episódio', ()
   assert.deepEqual(api.getSavedEpisodeResume({ tmdbId: 100 }, 1, 1).currentTime, 600);
 });
 
+test('autoplay: E2 concluído -> E3 a 7s mantém a série estabelecida na fileira', () => {
+  // Fluxo exato do dono: E2 termina (completed), autoplay inicia o
+  // E3, toca ~5-10s, pausa e fecha no X. Pointer = E3 a 7s.
+  seriesSave({ episode: 2, currentTime: 2400, duration: 2400 });
+  seriesSave({ episode: 3, currentTime: 7, duration: 2400 });
+  const row = api.listContinueWatching();
+  assert.equal(row.length, 1);
+  assert.equal(row[0].episode, 3);
+  assert.equal(row[0].currentTime, 7);
+  assert.equal(row[0].completed, false);
+  assert.equal(row[0].continueWatchingEstablished, true,
+    'episódio anterior concluído estabelece a série p/ o filtro da fileira');
+  // Retomada aponta o E3 (nunca volta ao E2 concluído).
+  assert.equal(api.getLatestResume(100, 'series').episode, 3);
+  assert.equal(api.getEpisodeResume(100, 'series', 1, 3).currentTime, 7);
+});
+
+test('troca manual/card/voz: episódio anterior >=30s também estabelece a série', () => {
+  seriesSave({ episode: 2, currentTime: 600, duration: 2400 });
+  seriesSave({ episode: 3, currentTime: 5, duration: 2400 });
+  const row = api.listContinueWatching();
+  assert.equal(row[0].episode, 3);
+  assert.equal(row[0].continueWatchingEstablished, true);
+});
+
+test('título novo nos primeiros segundos não nasce estabelecido', () => {
+  seriesSave({ episode: 1, currentTime: 7, duration: 2400 });
+  const row = api.listContinueWatching();
+  assert.equal(row[0].episode, 1);
+  assert.notEqual(row[0].continueWatchingEstablished, true);
+  // Filme amostrado idem: sem episódio anterior, regra dos 30s manda.
+  api.savePlaybackProgress({
+    id: 200, tmdbId: 200, title: 'Filme B', type: 'movie',
+    currentTime: 7, duration: 5400, imageUrl: 'https://img.example/b.jpg',
+  });
+  const movie = api.listContinueWatching().find((entry) => entry.id === 200);
+  assert.notEqual(movie.continueWatchingEstablished, true);
+});
+
 test('merge por episódio: lados diferentes se combinam, pointer é o mais recente', () => {
   const local = { 'series:100': item({ episode: 1, currentTime: 900, updatedAt: 2000 }) };
   const remote = { 'series:100': item({ episode: 2, currentTime: 300, updatedAt: 3000 }) };

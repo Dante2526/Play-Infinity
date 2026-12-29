@@ -522,8 +522,10 @@ function startWebAudioCapture(
           apiBase,
           lang: opts.lang,
           // One-shot: tentativa pendurada não pode segurar 15s x3 antes do
-          // fallback nativo; 8s cobre o upstream (timeout do servidor).
-          timeoutMs: 8000,
+          // fallback nativo. 11s > timeout do servidor (8s no upstream):
+          // com 8s dos dois lados o timer local disparava antes do 502
+          // chegar e o retry de 5xx nunca rodava (timeout não retenta).
+          timeoutMs: 11000,
           body: new Uint8Array(merged.buffer, merged.byteOffset, merged.byteLength)
         })
         .then((r) => {
@@ -657,7 +659,10 @@ function startWebAudioCapture(
         return;
       }
       if (settled) {
+        // Cancelou aguardando permissão: stream e ctx nasceram depois do
+        // cleanup do settle — fechar os dois, senão o ctx vaza aberto.
         try { stream.getTracks().forEach((t) => t.stop()); } catch {}
+        try { if (ctx && ctx.state !== 'closed') void ctx.close(); } catch {}
         return;
       }
       if (!ctx) {

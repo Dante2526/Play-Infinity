@@ -216,6 +216,14 @@ export function usePlayerVoiceAssistant({
   const webAudioCtxRef = useRef<AudioContext | null>(null);
   const webAudioStreamRef = useRef<MediaStream | null>(null);
   const webAudioNodesRef = useRef<any[]>([]);
+  // Geração do start WebAudio: watchdog/stop durante getUserMedia ou carga
+  // do worklet invalida a geração; quando o await volta, a sessão órfã
+  // fecha stream/ctx em vez de sobrescrever os refs da sessão vigente
+  // (mic vazando aceso + envios duplicados ao /api/voice-stt).
+  const webAudioStartGenRef = useRef(0);
+  const webAudioStartInFlightRef = useRef(false);
+  const awaitingMicPermissionRef = useRef(false);
+  const stuckStartStreakRef = useRef(0);
   const lastAudioFrameAtRef = useRef(0);
   const prevIsPlayingRef = useRef(isPlaying);
   const onCommandRef = useRef(onCommand);
@@ -260,6 +268,11 @@ export function usePlayerVoiceAssistant({
 
   // Encerra a instância atual limpando handlers; retorna true se havia sessão ativa abortada.
   const safeStopCurrentRecognition = useCallback((): boolean => {
+    // Invalida start WebAudio em voo (getUserMedia/worklet pendentes):
+    // a geração velha se auto-encerra quando o await resolver.
+    webAudioStartGenRef.current += 1;
+    webAudioStartInFlightRef.current = false;
+    awaitingMicPermissionRef.current = false;
     let hadActive = false;
     if (webAudioSessionRef.current) {
       hadActive = true;
@@ -614,6 +627,7 @@ export function usePlayerVoiceAssistant({
         isListeningRef.current = true;
         setIsListening(true);
         isStartingRef.current = false;
+        stuckStartStreakRef.current = 0;
         consecutiveFailuresRef.current = 0;
         nextRetryAtRef.current = 0;
         finalizedIndicesRef.current.clear();
@@ -749,11 +763,19 @@ export function usePlayerVoiceAssistant({
 
   // Motor WebAudio + /api/voice-stt para Mobile (zero conflito de AudioFocus com o vídeo) e navegadores sem Web Speech nativa
   const startWebAudioSttSession = useCallback(async () => {
+    const startGen = ++webAudioStartGenRef.current;
+    const isStaleStart = () => startGen !== webAudioStartGenRef.current;
+    const finishStart = () => {
+      if (isStaleStart()) return;
+      webAudioStartInFlightRef.current = false;
+      awaitingMicPermissionRef.current = false;
+    };
     if (!hasWebAudioSttSupport()) {
       setIsSupported(false);
       isStartingRef.current = false;
       return;
     }
+    webAudioStartInFlightRef.current = true;
 
     isStartingRef.current = true;
     startingAtRef.current = Date.now();
@@ -781,6 +803,8 @@ export function usePlayerVoiceAssistant({
     }
 
     let stream: MediaStream | null = null;
+    // Diálogo de permissão pode levar >2s: não é start travado.
+    awaitingMicPermissionRef.current = true;
     try {
       const mobileAudioSafe = isMobileAudioFocusSensitive();
       try {
@@ -811,6 +835,8 @@ export function usePlayerVoiceAssistant({
       if (preCreatedCtx) {
         try { if (preCreatedCtx.state !== 'closed') void preCreatedCtx.close(); } catch {}
       }
+      if (isStaleStart()) return;
+      finishStart();
       isStartingRef.current = false;
       if (err?.name === 'NotAllowedError' || err?.name === 'PermissionDeniedError') {
         syncMicrophonePermission('denied');
@@ -826,12 +852,16 @@ export function usePlayerVoiceAssistant({
       return;
     }
 
-    if (!isContinuousRef.current && !oneShotPendingRef.current) {
+    awaitingMicPermissionRef.current = false;
+    if (isStaleStart() || (!isContinuousRef.current && !oneShotPendingRef.current)) {
       try { stream.getTracks().forEach(t => t.stop()); } catch {}
       if (preCreatedCtx) {
         try { if (preCreatedCtx.state !== 'closed') void preCreatedCtx.close(); } catch {}
       }
-      isStartingRef.current = false;
+      if (!isStaleStart()) {
+        finishStart();
+        isStartingRef.current = false;
+      }
       return;
     }
 
@@ -1059,13 +1089,17 @@ export function usePlayerVoiceAssistant({
       // público e ScriptProcessor seguem como fallback no helper.
       processor = await createVoiceWorkletNode(ctx, bufferSize, processAudioFrame);
       if (processor) isWorkletNode = true;
-      // Parou enquanto o worklet carregava (inclusive fallback de rede
-      // retornando null): não montar ScriptProcessor com stream/ctx abertos.
-      if (!isContinuousRef.current && !oneShotPendingRef.current) {
+      // Parou (ou geração invalidada) enquanto o worklet carregava
+      // (inclusive fallback de rede retornando null): não montar
+      // ScriptProcessor com stream/ctx abertos nem sobrescrever refs.
+      if (isStaleStart() || (!isContinuousRef.current && !oneShotPendingRef.current)) {
         try { processor?.port?.close?.(); } catch {}
         try { stream.getTracks().forEach(t => t.stop()); } catch {}
         try { if (ctx.state !== 'closed') void ctx.close(); } catch {}
-        isStartingRef.current = false;
+        if (!isStaleStart()) {
+          finishStart();
+          isStartingRef.current = false;
+        }
         return;
       }
 
@@ -1121,6 +1155,12 @@ export function usePlayerVoiceAssistant({
         });
       } catch {}
 
+      // Nunca sobrescrever sessão anterior viva: ela ficaria órfã com
+      // mic aberto e enviando utterances em duplicidade.
+      if (webAudioSessionRef.current) {
+        try { webAudioSessionRef.current.stop(); } catch {}
+        webAudioSessionRef.current = null;
+      }
       const nowStarted = Date.now();
       webAudioCtxRef.current = ctx;
       webAudioStreamRef.current = stream;
@@ -1128,6 +1168,8 @@ export function usePlayerVoiceAssistant({
       lastAudioFrameAtRef.current = nowStarted;
       webAudioSessionRef.current = { stop: stopSession };
       recognitionRef.current = { isWebAudioFallback: true, abort: stopSession };
+      finishStart();
+      stuckStartStreakRef.current = 0;
       isStartingRef.current = false;
       isListeningRef.current = true;
       setIsListening(true);
@@ -1139,6 +1181,8 @@ export function usePlayerVoiceAssistant({
       if (preCreatedCtx) {
         try { if (preCreatedCtx.state !== 'closed') void preCreatedCtx.close(); } catch {}
       }
+      if (isStaleStart()) return;
+      finishStart();
       isStartingRef.current = false;
       registerFailure('start_error');
     }
@@ -1150,9 +1194,36 @@ export function usePlayerVoiceAssistant({
     const now = Date.now();
 
     if (isStartingRef.current) {
-      if (now - startingAtRef.current < 2000) return;
-      console.warn('[VoiceAssistant] Destravando start() pendente após 2s.');
+      // Aguardando permissão de mic ou carregando worklet não é travamento:
+      // destravar em 2s disparava segunda sessão em paralelo e a primeira
+      // vazava órfã. Só o rec.start() nativo mantém o limiar curto.
+      const stuckThresholdMs = awaitingMicPermissionRef.current
+        ? 30000
+        : webAudioStartInFlightRef.current
+          ? 15000
+          : 2000;
+      if (now - startingAtRef.current < stuckThresholdMs) return;
+      console.warn('[VoiceAssistant] Destravando start() pendente.');
       isStartingRef.current = false;
+      if (webAudioStartInFlightRef.current) {
+        // Invalida a geração órfã: quando o await voltar ela fecha
+        // stream/ctx sozinha em vez de montar sessão duplicada.
+        webAudioStartGenRef.current += 1;
+        webAudioStartInFlightRef.current = false;
+        awaitingMicPermissionRef.current = false;
+      } else {
+        // rec.start() travado sem onstart/onerror: backoff progressivo
+        // (sem ele o watchdog reiniciava em loop a cada 2-3s) e, após
+        // 2 travamentos, migra pro motor WebAudio.
+        stuckStartStreakRef.current += 1;
+        if (stuckStartStreakRef.current >= 2 && hasWebAudioSttSupport()) {
+          useWebAudioFallbackRef.current = true;
+        }
+        nextRetryAtRef.current = Math.max(
+          nextRetryAtRef.current,
+          now + computeVoiceBackoffMs(stuckStartStreakRef.current)
+        );
+      }
     }
 
     if (typeof document !== 'undefined' && document.visibilityState !== 'visible' && !allowOneShot) {
@@ -1324,7 +1395,12 @@ export function usePlayerVoiceAssistant({
       }
 
       // 1. Se caiu fora de um agendamento ativo (ou start ficou preso > 2s), reanima
-      const stuckStarting = isStartingRef.current && now - startingAtRef.current >= 2000;
+      const stuckThresholdMs = awaitingMicPermissionRef.current
+        ? 30000
+        : webAudioStartInFlightRef.current
+          ? 15000
+          : 2000;
+      const stuckStarting = isStartingRef.current && now - startingAtRef.current >= stuckThresholdMs;
       if (stuckStarting || ((!recognitionRef.current || !isListeningRef.current) && !restartTimerRef.current)) {
         startSessionRef.current();
         return;

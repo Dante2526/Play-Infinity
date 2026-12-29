@@ -1451,11 +1451,15 @@ export function balloonMaskFromPixels(
   const compMap = new Int32Array(total);
   compMap.fill(-1);
   const components: Component[] = [];
+  // Id monotônico: componente descartado (<0,8%) mantém os pixels marcados
+  // no compMap; reusar components.length fazia o próximo aceito herdar o
+  // mesmo id e receber o focusFactor 30x do pixel descartado.
+  let nextCompId = 0;
   const stack: number[] = [];
   for (let start = 0; start < total; start += 1) {
     if (!light[start] || compMap[start] >= 0) continue;
     const baseKind = light[start];
-    const compId = components.length;
+    const compId = nextCompId++;
     const component: Component = {
       id: compId,
       pixels: [],

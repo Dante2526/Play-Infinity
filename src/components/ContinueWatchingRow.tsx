@@ -34,6 +34,9 @@ export interface ResumeHistoryLike {
   duration?: number;
   progressPercent?: number;
   completed?: boolean;
+  /** Série já estabelecida na fileira (episódio anterior concluído ou
+   *  >=30s): derivado em listContinueWatching, não persistido. */
+  continueWatchingEstablished?: boolean;
   serverKey?: string;
 }
 
@@ -85,11 +88,20 @@ export function applyResumeRewind(currentTime?: number | null): number {
   return Math.max(0, Math.floor(t) - RESUME_REWIND_SECONDS);
 }
 
-/** Entra na fileira só com ~30s assistidos (ou concluído: card vira próximo episódio). */
+/**
+ * Entra na fileira com ~30s assistidos (ou concluído: card vira
+ * próximo episódio). Exceção: série já estabelecida (episódio
+ * anterior concluído/>=30s) não some quando o autoplay/troca abre o
+ * próximo episódio e o dono pausa/fecha nos primeiros segundos —
+ * pointer novo a ~5-10s já é onde-parei de verdade (2026-12-28).
+ * Título novo amostrado segue fora até os ~30s.
+ */
 export function shouldShowInContinueWatching(item?: ResumeHistoryLike | null): boolean {
   if (!item) return false;
   if (isResumeCompleted(item)) return true;
-  return (Number(item.currentTime) || 0) >= CONTINUE_WATCHING_MIN_SECONDS;
+  const currentTime = Number(item.currentTime) || 0;
+  if (currentTime >= CONTINUE_WATCHING_MIN_SECONDS) return true;
+  return item.continueWatchingEstablished === true && currentTime >= 2;
 }
 
 export function findHistoryEntry<T extends ResumeHistoryLike>(
