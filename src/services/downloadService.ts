@@ -1083,9 +1083,6 @@ function linkedAbortController(parent: AbortSignal): {
 }
 
 
-/** Último desfecho do preparo nesta transferência (diagnóstico). */
-let lastPrepareState: string = "none";
-
 /**
  * Mesmo Range via XMLHttpRequest: pilha de rede distinta do fetch
  * no WebView Android. Segmento de 8 MiB em arraybuffer é aceitável
@@ -1109,6 +1106,19 @@ export function fetchDownloadRangeViaXhr(input: {
     if (input.range) xhr.setRequestHeader("Range", input.range);
     const onAbort = () => { try { xhr.abort(); } catch {} done(null); };
     input.signal.addEventListener("abort", onAbort, { once: true });
+    // Fonte ignorando Range responde 200 com o MP4 inteiro:
+    // arraybuffer acumularia tudo na RAM do WebView (OOM). Nos
+    // headers, 200 acima do teto de segmento aborta e devolve
+    // null (caminho fetch/erro de rede decide), nunca bufferiza.
+    xhr.onreadystatechange = () => {
+      if (xhr.readyState !== 2) return; // HEADERS_RECEIVED
+      const declared = parseInt(xhr.getResponseHeader("Content-Length") || "0", 10) || 0;
+      if (xhr.status === 200 && declared > DOWNLOAD_SEGMENT_BYTES + 1024 * 1024) {
+        input.signal.removeEventListener("abort", onAbort);
+        try { xhr.abort(); } catch {}
+        done(null);
+      }
+    };
     xhr.onload = () => {
       input.signal.removeEventListener("abort", onAbort);
       try {
@@ -1117,14 +1127,18 @@ export function fetchDownloadRangeViaXhr(input: {
           const idx = line.indexOf(":");
           if (idx > 0) headers.set(line.slice(0, idx).trim(), line.slice(idx + 1).trim());
         }
+        // status 0 = falha de transporte/CORS/abort: null mantém o
+        // erro como rede retomável (retries curtos da sonda), não
+        // 502 sintético condenando a cópia.
+        if (!xhr.status) { done(null); return; }
         done(new Response(xhr.response || new ArrayBuffer(0), {
-          status: xhr.status || 502, headers,
+          status: xhr.status, headers,
         }));
       } catch { done(null); }
     };
     xhr.onerror = () => { input.signal.removeEventListener("abort", onAbort); done(null); };
     xhr.ontimeout = () => { input.signal.removeEventListener("abort", onAbort); done(null); };
-    try { xhr.send(); } catch { done(null); }
+    try { xhr.send(); } catch { input.signal.removeEventListener("abort", onAbort); done(null); }
   });
 }
 
@@ -1134,6 +1148,7 @@ async function fetchDownloadRange(input: {
   signal: AbortSignal;
   range?: string;
   timeoutMs?: number;
+  prepareState?: string;
 }): Promise<Response> {
   const linked = linkedAbortController(input.signal);
   let timedOut = false;
@@ -1160,7 +1175,7 @@ async function fetchDownloadRange(input: {
     throw Object.assign(new Error("download network"), {
       name: "DownloadNetworkError",
       cause: err,
-      prepareState: lastPrepareState,
+      prepareState: input.prepareState ?? "none",
     });
   } finally {
     clearTimeout(timer);
@@ -1305,7 +1320,7 @@ export async function fetchDownloadBody(input: {
   // reset de rede; servidor mudo de 30s e HTTP sobem direto).
   // Preparo em background no servidor antes da sonda (fallback
   // silencioso pro caminho direto se falhar/expirar).
-  lastPrepareState = await prepareDownloadCopy({ fetchFn, url: input.url, signal: input.signal });
+  const prepareState = await prepareDownloadCopy({ fetchFn, url: input.url, signal: input.signal });
   let probe: Response;
   // Reset intermitente no caminho aparelho->nginx (Frisco King
   // 2026-12-29: cópias provadas vivas por fora, sonda resetando no
@@ -1319,6 +1334,7 @@ export async function fetchDownloadBody(input: {
         signal: input.signal,
         range: "bytes=0-0",
         timeoutMs: 25000,
+        prepareState,
       });
       break;
     } catch (err) {
@@ -1391,7 +1407,7 @@ export async function fetchDownloadBody(input: {
     for (let start = 0; ; start += DOWNLOAD_SEGMENT_BYTES) {
       const end = start + DOWNLOAD_SEGMENT_BYTES - 1;
       const response = await fetchDownloadRange({
-        fetchFn, url: fetchUrl, signal: input.signal, range: `bytes=${start}-${end}`,
+        fetchFn, url: fetchUrl, signal: input.signal, range: `bytes=${start}-${end}`, prepareState,
       });
       if (response.status === 416 && start > 0) break;
       if (response.status !== 206) {
@@ -1505,6 +1521,7 @@ export async function fetchDownloadBody(input: {
           url: fetchUrl,
           signal: failureController.signal,
           range: `bytes=${start}-${segment.end}`,
+          prepareState,
         });
         if (response.status !== 206) {
           try { await response.body?.cancel(); } catch {}

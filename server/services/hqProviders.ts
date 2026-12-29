@@ -1049,6 +1049,11 @@ export function createHqProvidersService(deps: HqProvidersDeps = {}) {
   ): Promise<{ status: number; text: string; headers: any }> {
     let current = validateProviderUrl(new URL(pathAndQuery, `${siteUrl}/`).toString(), provider, siteUrl);
     if (!current) throw new HqUpstreamError(`${opts.label}: URL upstream inválida.`);
+    // OxeAnimes 2026-12-29: domínio vivo fora da VPS, mas fetch da VPS
+    // morreu em rede (fetch failed) — origem pode recusar o IP no host
+    // pelado. Reserva: mesmo host com/sem www (mesma raiz validada),
+    // uma vez, só em erro de rede. Timeout não repete (já esperou tudo).
+    let triedAltHost = false;
     for (let hop = 0; hop <= 4; hop++) {
       const controller = new AbortController();
       let timedOut = false;
@@ -1075,7 +1080,22 @@ export function createHqProvidersService(deps: HqProvidersDeps = {}) {
         if (timedOut || err?.name === "TimeoutError" || err?.name === "AbortError") {
           throw new HqUpstreamError(`Timeout ao consultar ${opts.label} (${timeoutMs}ms).`, { timeout: true });
         }
-        throw new HqUpstreamError(`Falha de rede ao consultar ${opts.label}: ${err?.message || err}`);
+        if (!triedAltHost) {
+          try {
+            const alt = new URL(current);
+            alt.hostname = alt.hostname.startsWith("www.") ? alt.hostname.slice(4) : `www.${alt.hostname}`;
+            const validated = validateProviderUrl(alt.toString(), provider, siteUrl);
+            if (validated && validated !== current) {
+              triedAltHost = true;
+              current = validated;
+              continue;
+            }
+          } catch { /* cai pro erro honesto abaixo */ }
+        }
+        const cause = err?.cause?.code || err?.code || err?.cause?.message || "";
+        throw new HqUpstreamError(
+          `Falha de rede ao consultar ${opts.label}: ${err?.message || err}${cause ? ` (${cause})` : ""}`,
+        );
       } finally {
         clearTimeout(timer);
       }

@@ -18,8 +18,9 @@ test('xhr: reserva só em erro de rede, com Range e headers', () => {
 
 test('diagnóstico: estado do preparo no card', () => {
   const svc = read('src/services/downloadService.ts');
-  assert.match(svc, /lastPrepareState = await prepareDownloadCopy/);
-  assert.match(svc, /prepareState: lastPrepareState/);
+  assert.match(svc, /const prepareState = await prepareDownloadCopy/);
+  assert.match(svc, /prepareState: input\.prepareState/);
+  assert.doesNotMatch(svc, /let lastPrepareState/);
   assert.match(svc, /prep:\$\{\(err as any\)\.prepareState\}/);
 });
 

@@ -222,7 +222,9 @@ streamtapeRouter.get("/api/download", async (req: Request, res: Response, next) 
   let directUrl: string | null = null;
   // Segmento de continuação: sem re-probe no pool (ver MixDrop).
   const rangeStart = Number(String(req.headers.range || "").match(/^bytes=(\d+)-/)?.[1] || 0);
-  if (identity && rangeStart === 0 && !/^bytes=0-0$/.test(String(req.headers.range || ""))) {
+  // Sonda/preparo também pelo pool (ver MixDrop): cópia morta tem
+  // que trocar na sonda, não virar 502 inalcançável pro segmento.
+  if (identity && rangeStart === 0) {
     const verdict = await Promise.race([
       sourcePool.selectDetailed([{ fileId, source: "direct" as const, audio: "" }]),
       new Promise<null>(resolve => setTimeout(() => resolve(null), 4000)),

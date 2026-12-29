@@ -2610,8 +2610,13 @@ const router = Router();
       // contenção de admissão no meio do download. Fallback de
       // cópia morta é decisão do início (start=0).
       const rangeStart = Number(String(req.headers.range || "").match(/^bytes=(\d+)-/)?.[1] || 0);
-      const isProbeRange = /^bytes=0-0$/.test(String(req.headers.range || ""));
-      if (downloadIdentity && rangeStart === 0 && !isProbeRange) {
+      // Sonda bytes=0-0 e aquecimento do prepare TAMBÉM passam pelo
+      // pool (auditoria v186): pular a sonda tornava a auto-cura de
+      // cópia morta inalcançável — primária morta virava 502 na sonda
+      // e o cliente nunca chegava ao segmento. Medição do pool é
+      // cacheada (30s) e o prepare aquece antes; corrida de 4s capa
+      // o custo pré-headers. Continuação (start>0) segue sem pool.
+      if (downloadIdentity && rangeStart === 0) {
         const verdict = await Promise.race([
           mixdropPool.selectDetailed([{ fileId, source: "direct" as const, audio: "" }]),
           new Promise<null>(resolve => setTimeout(() => resolve(null), 4000)),

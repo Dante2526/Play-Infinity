@@ -5,7 +5,7 @@
 // públicas para preservar imports existentes.
 import fs from "fs";
 import path from "path";
-import { getVizerDomainOrder, rememberVizerDomain, resolveVizerRedirect, adoptVizerDomain } from "./vizerDomains";
+import { getVizerDomainOrder, rememberVizerDomain, resolveVizerRedirect, adoptVizerDomain, isVizerCandidateOrigin } from "./vizerDomains";
 import { setBoundedMapEntry } from "../utils/boundedCache";
 import {
   loadCatalogs,
@@ -147,7 +147,7 @@ export async function vizerFetchJson(
             signal: r2Controller.signal,
             redirect: "manual",
           });
-          if (!r2.ok) { clearTimeout(r2Timer); continue; }
+          if (!r2.ok) { clearTimeout(r2Timer); try { await r2.body?.cancel(); } catch {} continue; }
           const data2 = await r2.json().catch(() => null);
           clearTimeout(r2Timer);
           if (!data2) continue;
@@ -155,7 +155,7 @@ export async function vizerFetchJson(
           return data2;
         } catch { clearTimeout(r2Timer); continue; }
       }
-      if (!res.ok) { clearTimeout(timer); continue; }
+      if (!res.ok) { clearTimeout(timer); try { await res.body?.cancel(); } catch {} continue; }
       const data = await res.json().catch(() => null);
       clearTimeout(timer);
       if (!data) continue;
@@ -166,13 +166,11 @@ export async function vizerFetchJson(
         // sem credenciais, fora da blacklist) — qualquer host = SSRF.
         let redirUrl: URL;
         try { redirUrl = new URL(data.redirect); } catch { continue; }
-        if (redirUrl.protocol !== "https:" || redirUrl.username || redirUrl.password ||
-            !/^(?:www\.)?vizer\.[a-z]{2,}$/.test(redirUrl.hostname) ||
-            isServerBlacklisted(redirUrl.hostname)) continue;
+        if (!isVizerCandidateOrigin(redirUrl.href)) continue;
         const redirBase = redirUrl.origin;
+        const r2Controller = new AbortController();
+        const r2Timer = setTimeout(() => r2Controller.abort(), timeoutMs);
         try {
-          const r2Controller = new AbortController();
-          const r2Timer = setTimeout(() => r2Controller.abort(), timeoutMs);
           const r2 = await fetch(data.redirect, {
             headers: {
               "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
@@ -182,9 +180,9 @@ export async function vizerFetchJson(
             signal: r2Controller.signal,
             redirect: "manual",
           });
-          if (r2.ok) {
+          if (!r2.ok) { try { await r2.body?.cancel(); } catch {} }
+          else {
             const data2 = await r2.json().catch(() => null);
-            clearTimeout(r2Timer);
             if (data2 && (data2.episodes || data2.servers_dub)) {
               // Dados reais vindos do domínio novo provam a migração:
               // adota pra ordem/persistência acompanhar sem deploy.
@@ -192,7 +190,7 @@ export async function vizerFetchJson(
               return data2;
             }
           }
-        } catch {}
+        } catch {} finally { clearTimeout(r2Timer); }
         continue; // redirect falhou → tenta o próximo domínio da lista
       }
 
@@ -554,6 +552,37 @@ async function configuredVizerRedirect(raw: unknown, base: string): Promise<stri
 }
 
 /** Busca textual direta no Vizer (do=buscarContent) para encontrar lançamentos além da página 1. */
+/** GET JSON da busca com redirect MANUAL: salto HTTP passa pelo
+ *  resolveVizerRedirect (anti-SSRF + adoção de domínio migrado),
+ *  igual vizerFetchHtml/checkVizerHealth. Follow automático aqui
+ *  seguia pra qualquer host e nunca adotava a migração. */
+async function fetchVizerSearchJson(startUrl: string): Promise<{ res: Response; finalUrl: string } | null> {
+  let url = startUrl;
+  for (let hop = 0; hop < 4; hop++) {
+    const res = await fetch(url, {
+      headers: {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        "X-Requested-With": "XMLHttpRequest",
+        "Accept": "application/json, text/javascript, */*; q=0.01",
+        "Referer": `${new URL(url).origin}/buscar/`,
+      },
+      signal: AbortSignal.timeout(5000),
+      redirect: "manual",
+    });
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get("location") || "";
+      try { await res.body?.cancel(); } catch {}
+      const resolved = await resolveVizerRedirect(location, url, { timeoutMs: 5000 });
+      if (!resolved || resolved === url) return null;
+      url = resolved;
+      continue;
+    }
+    if (!res.ok) { try { await res.body?.cancel(); } catch {} return null; }
+    return { res, finalUrl: url };
+  }
+  return null;
+}
+
 async function vizerSearchLive(
   kind: "series" | "movies",
   title: string
@@ -573,31 +602,17 @@ async function vizerSearchLive(
     for (const base of order) {
       try {
         const url = `${base}/index.php?app=videobox&module=video&controller=index&do=buscarContent&q=${encodeURIComponent(q)}&type=${searchType}`;
-        const res = await fetch(url, {
-          headers: {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-            "X-Requested-With": "XMLHttpRequest",
-            "Accept": "application/json, text/javascript, */*; q=0.01",
-            "Referer": `${base}/buscar/`,
-          },
-          signal: AbortSignal.timeout(5000),
-        });
-        if (!res.ok) continue;
+        const fetched = await fetchVizerSearchJson(url);
+        if (!fetched) continue;
+        const res = fetched.res;
         let json = await res.json().catch(() => null);
-        let finalUrl = res.url || base;
+        let finalUrl = fetched.finalUrl || base;
         const appRedirect = await configuredVizerRedirect(json?.redirect, base);
         if (appRedirect) {
-          const r2 = await fetch(appRedirect, {
-            headers: {
-              "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-              "X-Requested-With": "XMLHttpRequest",
-              "Accept": "application/json, text/javascript, */*; q=0.01",
-            },
-            signal: AbortSignal.timeout(5000),
-          });
-          if (!r2.ok) continue;
-          json = await r2.json().catch(() => null);
-          finalUrl = r2.url || appRedirect;
+          const fetched2 = await fetchVizerSearchJson(appRedirect);
+          if (!fetched2) continue;
+          json = await fetched2.res.json().catch(() => null);
+          finalUrl = fetched2.finalUrl || appRedirect;
         }
         const html = String(json?.html || "");
         if (!html) continue;

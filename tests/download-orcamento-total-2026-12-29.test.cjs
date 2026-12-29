@@ -22,15 +22,16 @@ test('orçamento total pré-headers ~25s com resolver dentro', () => {
   assert.match(mix, /Date\.now\(\) - downloadStartedAt > 15000/);
 });
 
-test('Carbon: renovação única, sem pool na sonda, sem attachment em Range', () => {
+test('Carbon: renovação única, pool na sonda (auto-cura), sem attachment em Range', () => {
   const mix = read('server/routes/mixdrop.ts');
   const tape = read('server/routes/streamtapeRoutes.ts');
   const proxy = read('server/services/streamtapeMediaProxy.ts');
   const svc = read('src/services/downloadService.ts');
   const srv = read('server.ts');
   assert.match(mix, /let renewed = false/);
-  assert.match(mix, /!isProbeRange/);
-  assert.match(tape, /bytes=0-0/);
+  assert.match(mix, /if \(downloadIdentity && rangeStart === 0\)/);
+  assert.doesNotMatch(mix, /!isProbeRange/);
+  assert.match(tape, /if \(identity && rangeStart === 0\)/);
   assert.match(mix, /if \(!req\.headers\.range\) res\.setHeader\("Content-Disposition"/);
   assert.match(proxy, /downloadFilename && !req\.headers\.range/);
   assert.match(svc, /timeoutMs: 25000/);
