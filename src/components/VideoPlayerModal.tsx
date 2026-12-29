@@ -1,4 +1,4 @@
-import { preparePlaybackStartup, createStartupMediaClock, startupMediaLimit, startupNoMetadataLimit, shouldReloadMixdropFrame, nextStartupKey, provenSourceRetryKey, shouldSkipInconclusiveTailToProvenRetry, isPlaybackStartedStatus, type CatalogueHint } from "../services/playbackStartup";
+import { preparePlaybackStartup, createStartupMediaClock, startupMediaLimit, startupNoMetadataLimit, isSoleProvenFamily, shouldReloadMixdropFrame, nextStartupKey, provenSourceRetryKey, shouldSkipInconclusiveTailToProvenRetry, isPlaybackStartedStatus, type CatalogueHint } from "../services/playbackStartup";
 import { triggerBysePrewarm } from "../services/bysePrewarm";
 import { buildRenewalUrl, buildResumeTelemetry, decideResumeWatchdog, isLongPause, resumeDeadlineMs, resumeProfileFor, shouldRenewWhilePaused, renewalResponseProvesSource, type ResumeOutcome } from "../services/resumeAfterPause";
 import { getApiBaseUrl } from "../utils/apiBaseUrl";
@@ -3599,9 +3599,7 @@ export function VideoPlayerModal({
     // unknown ou listado restante não pode cortar a retomada em 8s — teto
     // maior pra seleção+primeiro frame no aparelho (T7E26 / Harry Potter S1E2).
     const soleProven=isProvenRetry||(!!plan&&plan.identity===healthIdentityRef.current&&
-      (health[selectedServerKey]?.state==='available'||plan.hints?.[selectedServerKey]?.listed===true)&&
-      !plan.candidates.some(key=>key!==selectedServerKey&&!fallbackAttemptsRef.current.has(key)&&
-        (health[key]?.state==='available'||plan.hints?.[key]?.listed===true)));
+      isSoleProvenFamily(selectedServerKey,plan.candidates,fallbackAttemptsRef.current,health,plan.hints));
     const limit=startupMediaLimit(selectedServerKey,alternative,!!plan?.urls[selectedServerKey],soleProven,coldSelect);
     const frameClockKey=`${activeIframeUrl || ""}:${frameEpoch}`;
     const timeoutDuration=plan&&plan.identity===healthIdentityRef.current&&!healthPlaybackStartedRef.current&&!playbackConfirmedRef.current

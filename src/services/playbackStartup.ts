@@ -570,7 +570,7 @@ export async function preparePlaybackStartup(
     // fazendo a cascata tratar fonte provada por catálogo como cascata
     // cega. Teto de espera 4s: prova rápida entra, senão abre já.
     const listedKeys = candidates.filter(k => hints[k]?.listed);
-    const soleListed = listedKeys.length === 1 && probeKeys.includes(listedKeys[0]);
+    const soleListed = listedKeys.length > 0 && new Set(listedKeys.map(startupServerFamily)).size === 1 && probeKeys.some(k => listedKeys.includes(k));
     // Única listada legendada com reserva de possível dublado sondando:
     // o teto curto de 4s não corta a sondagem da reserva (item 9).
     const soleListedLegWithReserve =
@@ -950,6 +950,28 @@ export const COLD_POOL_SELECT_BUDGET_MS = 18000;
 export const isColdPoolSelectKey = (key: string) =>
   key === 'srv_streamtape' || key === 'srv_mixdrop';
 
+export const startupServerFamily = (key: string) => key.startsWith('srv_saimo') ? 'srv_saimo' : key;
+
+/**
+ * Única fonte provada/listada contando por FAMÍLIA: srv_saimo_hls e
+ * srv_saimo_mp4 são o mesmo catálogo (Hora de Aventura T7E25 lista os
+ * dois + legado) — contar variante como "outra listada" desligava o
+ * soleProven e o corte sem-metadados caía pra 8s contra seleção fria
+ * de ~10,5s, matando a única fonte antes do 1º frame.
+ */
+export function isSoleProvenFamily(
+  selectedKey: string,
+  candidates: string[],
+  attempted: ReadonlySet<string>,
+  health: ServerHealthMap,
+  hints: Record<string, CatalogueHint> = {},
+): boolean {
+  const proven = (k: string) => health[k]?.state === 'available' || hints[k]?.listed === true;
+  return proven(selectedKey) && !candidates.some(k =>
+    k !== selectedKey && startupServerFamily(k) !== startupServerFamily(selectedKey) &&
+    !attempted.has(k) && proven(k));
+}
+
 export function startupMediaLimit(key: string, hasAlternative: boolean, prepared: boolean, soleProven = false, coldSelect = false) {
   // Seleção fria StreamTape/MixDrop sem ticket preparado: 18s de
   // seleção server-side + margem p/ HTML/metadados/1º frame. Vale
@@ -1044,6 +1066,7 @@ export function startupNoMetadataLimit(
     candidates.some(k =>
       k !== selectedKey && !attempted.has(k) &&
       opts.hints?.[k]?.listed === true &&
+      startupServerFamily(k) !== startupServerFamily(selectedKey) &&
       freshHealth[k]?.state !== 'unavailable')
   ) return 8000;
   // StreamTape/MixDrop frios (sem ticket do health): o iframe é a
@@ -1077,7 +1100,7 @@ export function startupNoMetadataLimit(
   // metadados; listada com outra listada por tentar mantém 10,5s.
   if (opts.hints?.[selectedKey]?.listed) {
     const otherListed = candidates.some(
-      k => k !== selectedKey && !attempted.has(k) && opts.hints?.[k]?.listed,
+      k => k !== selectedKey && startupServerFamily(k) !== startupServerFamily(selectedKey) && !attempted.has(k) && opts.hints?.[k]?.listed,
     );
     return otherListed ? 10500 : 15000;
   }
