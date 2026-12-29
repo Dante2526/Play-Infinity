@@ -2486,6 +2486,17 @@ const router = Router();
   // FECHADO: exige ticket válido p/ este arquivo ou Bearer de Plus
   // ativo/vitalício (downloadAccess) — fileId sozinho não baixa mais.
   router.get("/api/download", async (req, res, next) => {
+    // Pré-headers (pool+token+peek+renovação) passa de 30s na VPS
+    // saturada: o socket global de 30s (server.setTimeout) destruía
+    // a conexão antes dos headers = reset TypeError no cliente
+    // ("conexão interrompida" no byte 0, Frisco King 2026-12-29).
+    // Cliente espera headers por 60s; socket acompanha com folga e
+    // volta ao padrão no fim (keep-alive reusado).
+    req.socket?.setTimeout(120_000);
+    // Sem restore manual: o Node aplica keepAliveTimeout no fim e
+    // restaura server.timeout na próxima requisição do socket
+    // (restore em finish/close sobrescrevia keepAlive e podia
+    // rebaixar o timeout de requisição nova no mesmo socket).
     try {
       const rawUrl = String(req.query.url || "").trim();
       const filename = String(req.query.filename || "video.mp4").trim();

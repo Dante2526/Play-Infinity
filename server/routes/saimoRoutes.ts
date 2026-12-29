@@ -2084,6 +2084,11 @@ export function parseSaimoDownloadTarget(raw: string) {
 }
 
 saimoRouter.get("/api/download", async (req: Request, res: Response, next) => {
+  // Mesmo contrato MixDrop/StreamTape: pré-headers >30s não pode
+  // morrer no socket global de 30s (reset sem status no byte 0).
+  req.socket?.setTimeout(120_000);
+  // Sem restore manual: Node aplica keepAliveTimeout no fim e
+  // restaura server.timeout na próxima requisição do socket.
   const rawUrl = String(req.query.url || "").trim();
   if (!rawUrl.startsWith("saimo:")) return next();
   const target = parseSaimoDownloadTarget(rawUrl);

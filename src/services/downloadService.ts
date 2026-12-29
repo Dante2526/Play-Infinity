@@ -2860,7 +2860,8 @@ export function triggerDirectDownload(
       console.warn(
         `[downloadService] Retomada ${attempt + 1} (${downloadProviderFromUrl(url)}, ` +
         `${(err as any)?.name || "erro"}${(err as any)?.status ? ` ${(err as any).status}` : ""}, ` +
-        `rotaciona=${plan.rotated}, espera=${plan.delayMs}ms)`,
+        `rotaciona=${plan.rotated}, espera=${plan.delayMs}ms, bytes=${bytesNow}, ` +
+        `causa=${String((err as any)?.cause?.message || (err as any)?.message || "").slice(0, 120)})`,
       );
       updateActiveDownload(id, { status: "retrying", speed: plan.label });
       setTimeout(() => {

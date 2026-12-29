@@ -183,6 +183,11 @@ streamtapeRouter.get("/api/streamtape-resolve", async (req: Request, res: Respon
  * de Plus não baixa. Alvo que não é StreamTape segue p/ rota MixDrop.
  */
 streamtapeRouter.get("/api/download", async (req: Request, res: Response, next) => {
+  // Mesmo contrato MixDrop: pré-headers >30s não pode morrer no
+  // socket global de 30s (reset sem status no byte 0).
+  req.socket?.setTimeout(120_000);
+  // Sem restore manual: Node aplica keepAliveTimeout no fim e
+  // restaura server.timeout na próxima requisição do socket.
   const rawUrl = String(req.query.url || "").trim();
   const match = /^streamtape:([a-zA-Z0-9_-]{5,100})$/.exec(rawUrl);
   if (!match) return next();
