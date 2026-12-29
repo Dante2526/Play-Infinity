@@ -28,6 +28,10 @@ export async function proxyStreamtapeMedia(req: Request, res: Response, options:
    *  fixo de 6s abortava pré-headers lento na VPS saturada e virava
    *  502/renovação em loop; streaming mantém 6s (troca rápida). */
   headerTimeoutMs?: number;
+  /** Prazo do peek do 1º byte pré-headers. Download: 8s — usar o
+   *  idle de corpo (45s) aqui segurava os headers ao cliente por
+   *  45s e o nginx/cliente (60s) matava antes do 1º byte. */
+  peekTimeoutMs?: number;
   observe?: (ok: boolean, latencyMs?: number) => void;
   /** Download: anexo só quando a mídia validou (erro não vira .mp4). */
   downloadFilename?: string;
@@ -126,7 +130,7 @@ export async function proxyStreamtapeMedia(req: Request, res: Response, options:
                 // controller é por tentativa — o retry cria um novo.
                 controller?.abort();
                 reject(new Error('peek timeout'));
-              }, timeoutMs);
+              }, options.peekTimeoutMs ?? timeoutMs);
             }),
           ]);
           if (!first.done && first.value?.byteLength) peekFirst = first.value;

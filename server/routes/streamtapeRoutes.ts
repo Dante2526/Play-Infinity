@@ -223,8 +223,10 @@ streamtapeRouter.get("/api/download", async (req: Request, res: Response, next) 
   // Segmento de continuação: sem re-probe no pool (ver MixDrop).
   const rangeStart = Number(String(req.headers.range || "").match(/^bytes=(\d+)-/)?.[1] || 0);
   if (identity && rangeStart === 0) {
-    const verdict = await sourcePool.selectDetailed(
-      [{ fileId, source: "direct" as const, audio: "" }]).catch(() => null);
+    const verdict = await Promise.race([
+      sourcePool.selectDetailed([{ fileId, source: "direct" as const, audio: "" }]),
+      new Promise<null>(resolve => setTimeout(() => resolve(null), 8000)),
+    ]).catch(() => null);
     if (verdict?.selected) {
       directUrl = verdict.selected.directUrl;
     } else if (verdict && !verdict.transient) {
@@ -248,7 +250,13 @@ streamtapeRouter.get("/api/download", async (req: Request, res: Response, next) 
     // Download: idle de corpo igual ao stall do cliente (45s);
     // 15s do streaming destruía segmento com gap da CDN.
     timeoutMs: 45000,
-    headerTimeoutMs: 30000,
+    // Orçamento pré-headers total < 60s (nginx proxy_read_timeout
+    // padrão e headers do cliente): pool ≤8s + headers ≤15s +
+    // peek ≤8s + renovação idem. Antes: 8+30+45+renovação passava
+    // de 60s em título frio e o reset vinha sem status (S23
+    // 2026-12-29, curl quente fazia 1,2s e não reproduzia).
+    headerTimeoutMs: 15000,
+    peekTimeoutMs: 8000,
     refresh: (id) => resolveStreamTapeToken(id, true),
     invalidate: invalidateStreamTapeToken,
   });

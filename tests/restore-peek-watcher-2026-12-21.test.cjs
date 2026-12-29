@@ -202,7 +202,7 @@ test('item7 guardas MixDrop: peek aborta, retry tem timeout de headers, controll
   const src = read('server/routes/mixdrop.ts');
   const dl = src.slice(src.indexOf('let activeController'));
   assert.match(dl, /const fetchUpstream = async/);
-  assert.match(dl, /setTimeout\(\(\) => controller\.abort\(\), 60000\)/,
+  assert.match(dl, /setTimeout\(\(\) => controller\.abort\(\), 15000\)/,
     'timeout de headers armado em cada fetch');
   assert.match(dl, /const retry = await fetchUpstream\(\);/,
     'retryUpstream passa pelo fetch com timeout (não fetch cru)');

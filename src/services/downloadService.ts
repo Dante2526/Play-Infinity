@@ -2874,9 +2874,10 @@ export function triggerDirectDownload(
       updateActiveDownload(id, {
         status: "retrying",
         speed: plan.label,
-        diagnostic: `${downloadProviderFromUrl(url)} · ${(err as any)?.name || "erro"}` +
-          `${(err as any)?.status ? ` ${(err as any).status}` : ""} · tentativa ${attempt + 1}` +
-          `${bytesNow > 0 ? ` · ${(bytesNow / 1024 / 1024).toFixed(1)}MB` : " · 0MB"}`,
+        diagnostic: `${downloadProviderFromUrl(url)} · ` +
+          `${(err as any)?.name === "DownloadNetworkError" ? "rede" : (err as any)?.name || "erro"}` +
+          `${(err as any)?.status ? ` ${(err as any).status}` : ""} · tent. ${attempt + 1}` +
+          `${bytesNow > 0 ? ` · ${(bytesNow / 1024 / 1024).toFixed(1)}MB` : ""}`,
       });
       setTimeout(() => {
         if (downloadGenerations.get(id) !== generation) return;

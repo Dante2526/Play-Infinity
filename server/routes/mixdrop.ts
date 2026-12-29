@@ -2541,8 +2541,10 @@ const router = Router();
       // cópia morta é decisão do início (start=0).
       const rangeStart = Number(String(req.headers.range || "").match(/^bytes=(\d+)-/)?.[1] || 0);
       if (downloadIdentity && rangeStart === 0) {
-        const verdict = await mixdropPool.selectDetailed(
-          [{ fileId, source: "direct" as const, audio: "" }]).catch(() => null);
+        const verdict = await Promise.race([
+          mixdropPool.selectDetailed([{ fileId, source: "direct" as const, audio: "" }]),
+          new Promise<null>(resolve => setTimeout(() => resolve(null), 8000)),
+        ]).catch(() => null);
         if (verdict?.selected) {
           videoUrl = verdict.selected.directUrl;
         } else if (verdict && !verdict.transient) {
@@ -2605,7 +2607,7 @@ const router = Router();
       const fetchUpstream = async (): Promise<{ upstream: Response; controller: AbortController }> => {
         const controller = new AbortController();
         activeController = controller;
-        const headersTimer = setTimeout(() => controller.abort(), 60000); // 60s só pros headers
+        const headersTimer = setTimeout(() => controller.abort(), 15000); // orçamento pré-headers <60s (nginx/cliente)
         try {
           const upstream = await fetch(videoUrl, { signal: controller.signal, headers: upstreamHeaders });
           return { upstream, controller };
@@ -2706,7 +2708,7 @@ const router = Router();
                   // podia pendurar atrás do read travado).
                   fetchController.abort();
                   reject(new Error("peek timeout"));
-                }, 15000);
+                }, 8000);
               }),
             ]);
             if (first.done || !first.value?.byteLength) {
