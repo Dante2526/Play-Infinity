@@ -521,18 +521,22 @@ export function getPlaybackCataloguePresence(id: number, season?: number, episod
       // dublado só em MP4 não rotula o HLS de dublado (e vice-versa) —
       // antes o hasDub do título pintava as duas variantes. Variante só
       // fica "listed" com fonte válida dela; só-legendado é prioridade 2.
+      // warm é mídia verificada recente, não presença em catálogo:
+      // listado com cópias mortas (T7E26) nascia warm=true e o cliente
+      // tratava seleção fria/morta como quente (corte de 8s, seletor
+      // quente sem prova). Sem prova de mídia, warm=false.
       result.srv_saimo = {
         audioPriority: hasDub ? 0 : 2,
         listed: true,
-        warm: true,
+        warm: false,
         fileIds: []
       };
       const variantAudio = saimoVariantAudioPriorities(dubUrls, legUrls);
       if (variantAudio.hls !== null) {
-        result.srv_saimo_hls = { audioPriority: variantAudio.hls, listed: true, warm: true, fileIds: [] };
+        result.srv_saimo_hls = { audioPriority: variantAudio.hls, listed: true, warm: false, fileIds: [] };
       }
       if (variantAudio.mp4 !== null) {
-        result.srv_saimo_mp4 = { audioPriority: variantAudio.mp4, listed: true, warm: true, fileIds: [] };
+        result.srv_saimo_mp4 = { audioPriority: variantAudio.mp4, listed: true, warm: false, fileIds: [] };
       }
     }
   }

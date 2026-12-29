@@ -230,10 +230,25 @@ export function saimoCandidateBudgetMs(options: {
   isHls: boolean;
   remainingMs: number;
   hasOtherFamilyRemaining: boolean;
+  /** Cópias da mesma família ainda por tentar (incl. esta). */
+  sameFamilyRemaining?: number;
+  /** Cópia fixada por prova anterior: não divide orçamento. */
+  pinned?: boolean;
 }): number {
   const familyCap = options.isHls ? 4000 : 8000;
   const reserve = options.hasOtherFamilyRemaining ? SAIMO_OTHER_FAMILY_RESERVE_MS : 0;
-  return Math.max(0, Math.min(familyCap, options.remainingMs - reserve));
+  const usable = Math.max(0, options.remainingMs - reserve);
+  // Cópia provada (pin) usa o teto da família: dividir cortava a boa
+  // em 2,5–3s no frio com 4+ irmãs (revisão Carbon 2026-12-29).
+  if (options.pinned) return Math.max(0, Math.min(familyCap, usable));
+  // Divide o restante entre as cópias da família: 1ª cópia lenta com
+  // teto cheio de 8s comia o deadline de 12s e as demais nem eram
+  // tentadas (T7E26: 502 em ~11s sem provar as outras cópias). Sem
+  // piso: piso de 2,5s zerava a 6ª+ cópia (Carbon); divisão igual
+  // prova todas, última usa o restante inteiro.
+  const siblings = Math.max(1, options.sameFamilyRemaining ?? 1);
+  const share = siblings > 1 ? Math.floor(usable / siblings) : usable;
+  return Math.max(0, Math.min(familyCap, usable, share));
 }
 
 /**
@@ -1618,6 +1633,10 @@ export async function handleSaimoStream(req: Request, res: Response, opts?: { mp
       isHls: candidateIsHls,
       remainingMs: selectionRemaining,
       hasOtherFamilyRemaining,
+      sameFamilyRemaining: finalCandidates
+        .slice(candidateIndex)
+        .filter((url) => isHlsSourceUrl(url) === candidateIsHls && !legFallbackSet.has(url)).length,
+      pinned: streamUrl === pinnedUrl,
     });
     if (candidateBudgetMs <= 0) {
       noteTransientFailure(streamUrl);

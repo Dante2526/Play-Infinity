@@ -1042,10 +1042,21 @@ export function startupNoMetadataLimit(
   }
   const freshHealth = normalizePlaybackHealth(health);
   const verified = (k: string) => freshHealth[k]?.state === 'available';
+  // Alternativa verificada é outra FAMÍLIA: variante Saimo available
+  // (mesmo catálogo/seleção) não é alternativa — contá-la cortava a
+  // única fonte em 8s antes do soleProven abaixo (T7E25/E26, health
+  // da variante provado e seleção fria de ~11s).
   const alternativeVerified = candidates.some(
-    k => k !== selectedKey && !attempted.has(k) && verified(k),
+    k => k !== selectedKey && startupServerFamily(k) !== startupServerFamily(selectedKey) && !attempted.has(k) && verified(k),
   );
   if (alternativeVerified) return verified(selectedKey) ? 8000 : 6000;
+  // Irmã da mesma família verificada e atual não: variante ruim não
+  // segura os 20s do soleProven — corta em 6s e cai na irmã provada
+  // (revisão Carbon 2026-12-29: MP4 provado, HLS/legado na frente).
+  const siblingVerified = !verified(selectedKey) && candidates.some(
+    k => k !== selectedKey && startupServerFamily(k) === startupServerFamily(selectedKey) && !attempted.has(k) && verified(k),
+  );
+  if (siblingVerified) return 6000;
   // Única provada/listada restante (incl. retomada provada, log Harry
   // Potter 2026-12-25): o teto de mídia dela é 20s (startupMediaLimit),
   // mas o sem-metadados cortava em 10,5s — resume em t=1845 + MSE→nativo
@@ -1092,7 +1103,14 @@ export function startupNoMetadataLimit(
   // Única fonte verificada não perde a vez pra alternativa sem prova:
   // o corte de 7,5s é pra cascata cega (ninguém verificado), não pra
   // abandonar quem o probe provou em favor de unknown.
-  if (verified(selectedKey)) return 10500;
+  if (verified(selectedKey)) {
+    // Verificada e única família listada: 15s (seleção fria ~11s no
+    // T7E25/E26); com outra família listada, mantém 10,5s.
+    const otherListed = candidates.some(
+      k => k !== selectedKey && startupServerFamily(k) !== startupServerFamily(selectedKey) && !attempted.has(k) && opts.hints?.[k]?.listed,
+    );
+    return opts.hints?.[selectedKey]?.listed && !otherListed ? 15000 : 10500;
+  }
   // Listado no catálogo é prova de existência mesmo quando o probe não
   // confirmou a tempo no aparelho (health unknown): abandonar em 7,5s
   // a única fonte listada pra tentar reserva sem prova era o defeito
