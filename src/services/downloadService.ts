@@ -1082,6 +1082,52 @@ function linkedAbortController(parent: AbortSignal): {
   };
 }
 
+
+/** Último desfecho do preparo nesta transferência (diagnóstico). */
+let lastPrepareState: string = "none";
+
+/**
+ * Mesmo Range via XMLHttpRequest: pilha de rede distinta do fetch
+ * no WebView Android. Segmento de 8 MiB em arraybuffer é aceitável
+ * como reserva (só roda quando o fetch já morreu em rede).
+ */
+export function fetchDownloadRangeViaXhr(input: {
+  url: string;
+  signal: AbortSignal;
+  range?: string;
+  timeoutMs?: number;
+}): Promise<Response | null> {
+  if (typeof XMLHttpRequest === "undefined" || input.signal.aborted) {
+    return Promise.resolve(null);
+  }
+  return new Promise((resolve) => {
+    const xhr = new XMLHttpRequest();
+    const done = (value: Response | null) => resolve(value);
+    xhr.open("GET", input.url, true);
+    xhr.responseType = "arraybuffer";
+    xhr.timeout = Math.max(input.timeoutMs ?? DOWNLOAD_HEADERS_TIMEOUT_MS, 60_000);
+    if (input.range) xhr.setRequestHeader("Range", input.range);
+    const onAbort = () => { try { xhr.abort(); } catch {} done(null); };
+    input.signal.addEventListener("abort", onAbort, { once: true });
+    xhr.onload = () => {
+      input.signal.removeEventListener("abort", onAbort);
+      try {
+        const headers = new Headers();
+        for (const line of String(xhr.getAllResponseHeaders() || "").split(/\r?\n/)) {
+          const idx = line.indexOf(":");
+          if (idx > 0) headers.set(line.slice(0, idx).trim(), line.slice(idx + 1).trim());
+        }
+        done(new Response(xhr.response || new ArrayBuffer(0), {
+          status: xhr.status || 502, headers,
+        }));
+      } catch { done(null); }
+    };
+    xhr.onerror = () => { input.signal.removeEventListener("abort", onAbort); done(null); };
+    xhr.ontimeout = () => { input.signal.removeEventListener("abort", onAbort); done(null); };
+    try { xhr.send(); } catch { done(null); }
+  });
+}
+
 async function fetchDownloadRange(input: {
   fetchFn: typeof fetch;
   url: string;
@@ -1104,9 +1150,17 @@ async function fetchDownloadRange(input: {
     // Só rejeição de fetch/read é "conexão interrompida" retomável;
     // TypeError de programação em outro estágio não entra aqui.
     if ((err as any)?.name === "AbortError" && !timedOut) throw err;
+    // Transporte de reserva (Frisco King S23 2026-12-29): fetch do
+    // WebView morria em rede na sonda com cópias provadas vivas e
+    // preparo pronto no servidor — mesmo pedido via XHR (pilha de
+    // rede distinta no WebView) antes de condenar a cópia. Só em
+    // erro de rede/timeout de headers; HTTP nunca passa por aqui.
+    const viaXhr = await fetchDownloadRangeViaXhr(input).catch(() => null);
+    if (viaXhr) return viaXhr;
     throw Object.assign(new Error("download network"), {
       name: "DownloadNetworkError",
       cause: err,
+      prepareState: lastPrepareState,
     });
   } finally {
     clearTimeout(timer);
@@ -1251,7 +1305,7 @@ export async function fetchDownloadBody(input: {
   // reset de rede; servidor mudo de 30s e HTTP sobem direto).
   // Preparo em background no servidor antes da sonda (fallback
   // silencioso pro caminho direto se falhar/expirar).
-  await prepareDownloadCopy({ fetchFn, url: input.url, signal: input.signal });
+  lastPrepareState = await prepareDownloadCopy({ fetchFn, url: input.url, signal: input.signal });
   let probe: Response;
   // Reset intermitente no caminho aparelho->nginx (Frisco King
   // 2026-12-29: cópias provadas vivas por fora, sonda resetando no
@@ -2938,7 +2992,8 @@ export function triggerDirectDownload(
         diagnostic: `${downloadProviderFromUrl(url)} · ` +
           `${(err as any)?.name === "DownloadNetworkError" ? "rede" : (err as any)?.name || "erro"}` +
           `${(err as any)?.status ? ` ${(err as any).status}` : ""} · tent. ${attempt + 1}` +
-          `${bytesNow > 0 ? ` · ${(bytesNow / 1024 / 1024).toFixed(1)}MB` : ""}`,
+          `${bytesNow > 0 ? ` · ${(bytesNow / 1024 / 1024).toFixed(1)}MB` : ""}` +
+          `${(err as any)?.prepareState ? ` · prep:${(err as any).prepareState}` : ""}`,
       });
       setTimeout(() => {
         if (downloadGenerations.get(id) !== generation) return;

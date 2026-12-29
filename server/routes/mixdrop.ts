@@ -26,6 +26,7 @@ import {
 } from "../services/downloadAccess";
 import {
   startDownloadPrepare,
+  logDownloadTelemetry,
   getDownloadPrepare,
   DOWNLOAD_PREPARE_WARM_TIMEOUT_MS,
 } from "../services/downloadPrepare";
@@ -2511,6 +2512,7 @@ const router = Router();
         target.provider === "saimo" ? "" : downloadIdentityKey(identity),
       );
       if (auth.ok === false) {
+        logDownloadTelemetry({ provider: target.provider, stage: "prepare-auth-failed", status: auth.status, ms: 0 });
         return res.status(auth.status).json({ success: false, code: auth.code, error: auth.error });
       }
       const port = Number(process.env.PORT || 3000);

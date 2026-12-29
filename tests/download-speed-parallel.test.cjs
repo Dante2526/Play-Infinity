@@ -26,7 +26,7 @@ const dl = loadProduction(
     'getPartialDownloadCache', 'clearPartialDownloadCache',
     'rememberPartialDownloadCache', 'downloadConnectionLimiter',
     'downloadPartialCacheKey', 'downloadPartialCacheKeysMatch',
-    'headFromChunks', 'downloadHttpError', 'linkedAbortController', 'fetchDownloadRange',
+    'headFromChunks', 'downloadHttpError', 'linkedAbortController', 'fetchDownloadRangeViaXhr', 'fetchDownloadRange',
     'readDownloadBody', 'prepareDownloadCopy', 'fetchDownloadBody',
     'downloadAudioRank', 'downloadAudioKind', 'buildDownloadCandidates', 'buildDownloadCandidateUrls',
   ],

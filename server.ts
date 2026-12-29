@@ -437,16 +437,25 @@ process.on("uncaughtException", (err) => {
   // a próxima falha no aparelho tem log nosso, não só print.
   app.use("/api/download", (req, res, next) => {
     const startedAt = Date.now();
-    res.on("finish", () => {
+    let telemetryLogged = false;
+    const logOnce = (closed: boolean) => {
+      if (telemetryLogged) return;
+      telemetryLogged = true;
       const range = String(req.headers.range || "");
       const stage = req.headers["x-download-prepare"] ? "prepare-warm"
         : range === "bytes=0-0" ? "probe"
         : range ? "segment" : "full";
       logDownloadTelemetry({
         provider: downloadProviderOf(String(req.query.url || "")),
-        stage, status: res.statusCode, ms: Date.now() - startedAt,
+        stage: closed && !res.writableFinished ? `${stage}-closed` : stage,
+        status: res.statusCode, ms: Date.now() - startedAt,
       });
-    });
+    };
+    // finish não dispara quando o aparelho reseta: close cobre a
+    // tentativa que morre no tramo cliente↔nginx (sem isso a
+    // telemetria era cega exatamente no relato do Frisco King).
+    res.on("finish", () => logOnce(false));
+    res.on("close", () => logOnce(true));
     return next();
   });
 

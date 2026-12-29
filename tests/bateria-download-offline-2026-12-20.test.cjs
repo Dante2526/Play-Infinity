@@ -32,7 +32,7 @@ const dl = loadProduction(
     'partialDownloadCaches', 'PARTIAL_DOWNLOAD_TTL_MS',
     'getPartialDownloadCache', 'clearPartialDownloadCache',
     'rememberPartialDownloadCache', 'downloadConnectionLimiter',
-    'headFromChunks', 'downloadHttpError', 'linkedAbortController', 'fetchDownloadRange',
+    'headFromChunks', 'downloadHttpError', 'linkedAbortController', 'fetchDownloadRangeViaXhr', 'fetchDownloadRange',
     'readDownloadBody', 'prepareDownloadCopy', 'fetchDownloadBody',
   ],
   { safeLocalStorage: { getItem: () => null, setItem: () => {} } },
