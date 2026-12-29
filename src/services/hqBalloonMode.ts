@@ -649,6 +649,13 @@ function widestPathBottleneck(
   return Math.max(0, best[endIdx]);
 }
 
+/**
+ * Meyer's Priority Watershed (96 baldes em ordem decrescente de `dist`):
+ * preenche primeiro o interior largo de cada balão e só entra nos
+ * pescoços estreitos no final, fazendo as frentes se encontrarem
+ * EXATAMENTE no ponto mais estreito entre dois balões (nunca no ponto
+ * médio nem invadindo o balão vizinho ou calha diagonal).
+ */
 function geodesicWatershedLabels(
   domain: Uint8Array,
   bw: number,
@@ -661,86 +668,76 @@ function geodesicWatershedLabels(
   if (seeds.length === 0) return labels;
 
   const dist = chamferDistance(domain, bw, bh);
-  const queue = new Int32Array(total);
-  let qHead = 0;
-  let qTail = 0;
+  let maxD = 0;
+  for (let i = 0; i < total; i += 1) if (dist[i] > maxD) maxD = dist[i];
+  if (maxD <= 0) return labels;
+
+  const BUCKETS = 96;
+  const buckets: number[][] = Array.from({ length: BUCKETS + 1 }, () => []);
+  const toBucket = (val: number) => Math.min(BUCKETS, Math.max(0, Math.round((val / maxD) * BUCKETS)));
 
   seeds.forEach((seed, sIdx) => {
-    const sx0 = Math.min(bw - 1, Math.max(0, Math.round(seed.x)));
-    const sy0 = Math.min(bh - 1, Math.max(0, Math.round(seed.y)));
-    let anchorIdx = sy0 * bw + sx0;
-    if (!domain[anchorIdx]) {
-      const searchR = Math.max(6, Math.ceil(seed.r));
-      let bestIdx = -1;
-      let bestD2 = Infinity;
-      for (let y = Math.max(0, sy0 - searchR); y <= Math.min(bh - 1, sy0 + searchR); y += 1) {
-        for (let x = Math.max(0, sx0 - searchR); x <= Math.min(bw - 1, sx0 + searchR); x += 1) {
+    const sx = Math.min(bw - 1, Math.max(0, Math.round(seed.x)));
+    const sy = Math.min(bh - 1, Math.max(0, Math.round(seed.y)));
+    const sr = Math.max(4, Math.round(seed.r * 0.45));
+    let bestIdx = -1;
+    let bestD = -1;
+    for (let y = Math.max(0, sy - sr); y <= Math.min(bh - 1, sy + sr); y += 1) {
+      for (let x = Math.max(0, sx - sr); x <= Math.min(bw - 1, sx + sr); x += 1) {
+        const idx = y * bw + x;
+        if (!domain[idx] || labels[idx] >= 0) continue;
+        if (dist[idx] > bestD) {
+          bestD = dist[idx];
+          bestIdx = idx;
+        }
+      }
+    }
+    if (bestIdx < 0) {
+      const wr = Math.max(12, Math.round(seed.r * 1.4));
+      let bestDist2 = Infinity;
+      for (let y = Math.max(0, sy - wr); y <= Math.min(bh - 1, sy + wr); y += 1) {
+        for (let x = Math.max(0, sx - wr); x <= Math.min(bw - 1, sx + wr); x += 1) {
           const idx = y * bw + x;
           if (!domain[idx] || labels[idx] >= 0) continue;
           const d2 = (x - seed.x) ** 2 + (y - seed.y) ** 2;
-          if (d2 < bestD2) {
-            bestD2 = d2;
+          if (d2 < bestDist2) {
+            bestDist2 = d2;
             bestIdx = idx;
           }
         }
       }
-      if (bestIdx < 0) return;
-      anchorIdx = bestIdx;
     }
-
-    const peakDist = Math.max(dist[anchorIdx], seed.r * 0.75);
-    const ridgeFloor = Math.max(2.5, peakDist * 0.66);
-    const spineStack: number[] = [anchorIdx];
-    const visitedSpine = new Uint8Array(total);
-    visitedSpine[anchorIdx] = 1;
-    while (spineStack.length > 0) {
-      const cur = spineStack.pop() as number;
-      const cx = cur % bw;
-      const cy = (cur / bw) | 0;
-      const myDist = Math.hypot(cx - seed.x, cy - seed.y) / Math.max(4, seed.r);
-      const closerToOther = seeds.some((other, oIdx) => {
-        if (oIdx === sIdx) return false;
-        const od = Math.hypot(cx - other.x, cy - other.y) / Math.max(4, other.r);
-        return od < myDist * 0.92;
-      });
-      if (closerToOther && cur !== anchorIdx) continue;
-      if (labels[cur] < 0) {
-        labels[cur] = sIdx;
-        queue[qTail] = cur;
-        qTail += 1;
-      }
-      const nexts = [
-        cx > 0 ? cur - 1 : -1,
-        cx < bw - 1 ? cur + 1 : -1,
-        cy > 0 ? cur - bw : -1,
-        cy < bh - 1 ? cur + bw : -1,
-      ];
-      for (const nxt of nexts) {
-        if (nxt >= 0 && domain[nxt] && !visitedSpine[nxt] && dist[nxt] >= ridgeFloor) {
-          visitedSpine[nxt] = 1;
-          spineStack.push(nxt);
-        }
-      }
+    if (bestIdx >= 0 && labels[bestIdx] < 0) {
+      labels[bestIdx] = sIdx;
+      buckets[toBucket(dist[bestIdx])].push(bestIdx);
     }
   });
 
-  while (qHead < qTail) {
-    const idx = queue[qHead];
-    qHead += 1;
-    const lbl = labels[idx];
-    const px = idx % bw;
-    const py = (idx / bw) | 0;
-    if (px > 0 && domain[idx - 1] && labels[idx - 1] < 0) {
-      labels[idx - 1] = lbl; queue[qTail] = idx - 1; qTail += 1;
-    }
-    if (px < bw - 1 && domain[idx + 1] && labels[idx + 1] < 0) {
-      labels[idx + 1] = lbl; queue[qTail] = idx + 1; qTail += 1;
-    }
-    if (py > 0 && domain[idx - bw] && labels[idx - bw] < 0) {
-      labels[idx - bw] = lbl; queue[qTail] = idx - bw; qTail += 1;
-    }
-    if (py < bh - 1 && domain[idx + bw] && labels[idx + bw] < 0) {
-      labels[idx + bw] = lbl; queue[qTail] = idx + bw; qTail += 1;
+  for (let b = BUCKETS; b >= 0; b -= 1) {
+    const queue = buckets[b];
+    let head = 0;
+    while (head < queue.length) {
+      const idx = queue[head];
+      head += 1;
+      const lbl = labels[idx];
+      const px = idx % bw;
+      const py = (idx / bw) | 0;
+      if (px > 0 && domain[idx - 1] && labels[idx - 1] < 0) {
+        labels[idx - 1] = lbl;
+        buckets[Math.min(b, toBucket(dist[idx - 1]))].push(idx - 1);
+      }
+      if (px < bw - 1 && domain[idx + 1] && labels[idx + 1] < 0) {
+        labels[idx + 1] = lbl;
+        buckets[Math.min(b, toBucket(dist[idx + 1]))].push(idx + 1);
+      }
+      if (py > 0 && domain[idx - bw] && labels[idx - bw] < 0) {
+        labels[idx - bw] = lbl;
+        buckets[Math.min(b, toBucket(dist[idx - bw]))].push(idx - bw);
+      }
+      if (py < bh - 1 && domain[idx + bw] && labels[idx + bw] < 0) {
+        labels[idx + bw] = lbl;
+        buckets[Math.min(b, toBucket(dist[idx + bw]))].push(idx + bw);
+      }
     }
   }
   return labels;
@@ -1772,6 +1769,111 @@ export function sharpenBalloonPixels(
  * em vez de entupi-los!) com limpeza do papel e reforço de tinta preta
  * e colorida (vermelho/marrom em caixas de narração). Alfa intocado.
  */
+/**
+ * Ampliação bicúbica Catmull-Rom real em 2 passadas separáveis O(W·H):
+ * no Android WebView, `canvas.drawImage` usa bilinear ao ampliar e borra
+ * letras pequenas; Catmull-Rom preserva as hastes finas de 1px nítidas
+ * sem criar anéis fortes nem depender da implementação do navegador.
+ */
+export function upscaleBalloonBicubic(
+  src: Uint8ClampedArray,
+  srcW: number,
+  srcH: number,
+  dstW: number,
+  dstH: number,
+): Uint8ClampedArray {
+  if (srcW <= 1 || srcH <= 1 || dstW <= 0 || dstH <= 0 || (srcW === dstW && srcH === dstH)) {
+    return new Uint8ClampedArray(src);
+  }
+  const tmp = new Float32Array(dstW * srcH * 4);
+  const scaleX = srcW / dstW;
+  const scaleY = srcH / dstH;
+  const clampI = (v: number, hi: number) => (v < 0 ? 0 : v > hi ? hi : v);
+
+  // Pré-calcula índices e pesos Catmull-Rom horizontais (4 taps).
+  const ix0 = new Int32Array(dstW);
+  const ix1 = new Int32Array(dstW);
+  const ix2 = new Int32Array(dstW);
+  const ix3 = new Int32Array(dstW);
+  const wx0 = new Float32Array(dstW);
+  const wx1 = new Float32Array(dstW);
+  const wx2 = new Float32Array(dstW);
+  const wx3 = new Float32Array(dstW);
+  for (let x = 0; x < dstW; x += 1) {
+    const fx = (x + 0.5) * scaleX - 0.5;
+    const xi = Math.floor(fx);
+    const t = fx - xi;
+    const t2 = t * t;
+    const t3 = t2 * t;
+    ix0[x] = clampI(xi - 1, srcW - 1) * 4;
+    ix1[x] = clampI(xi, srcW - 1) * 4;
+    ix2[x] = clampI(xi + 1, srcW - 1) * 4;
+    ix3[x] = clampI(xi + 2, srcW - 1) * 4;
+    wx0[x] = -0.5 * t3 + t2 - 0.5 * t;
+    wx1[x] = 1.5 * t3 - 2.5 * t2 + 1;
+    wx2[x] = -1.5 * t3 + 2 * t2 + 0.5 * t;
+    wx3[x] = 0.5 * t3 - 0.5 * t2;
+  }
+
+  for (let y = 0; y < srcH; y += 1) {
+    const sRow = y * srcW * 4;
+    const tRow = y * dstW * 4;
+    for (let x = 0; x < dstW; x += 1) {
+      const p0 = sRow + ix0[x];
+      const p1 = sRow + ix1[x];
+      const p2 = sRow + ix2[x];
+      const p3 = sRow + ix3[x];
+      const w0 = wx0[x];
+      const w1 = wx1[x];
+      const w2 = wx2[x];
+      const w3 = wx3[x];
+      const di = tRow + x * 4;
+      tmp[di] = src[p0] * w0 + src[p1] * w1 + src[p2] * w2 + src[p3] * w3;
+      tmp[di + 1] = src[p0 + 1] * w0 + src[p1 + 1] * w1 + src[p2 + 1] * w2 + src[p3 + 1] * w3;
+      tmp[di + 2] = src[p0 + 2] * w0 + src[p1 + 2] * w1 + src[p2 + 2] * w2 + src[p3 + 2] * w3;
+      tmp[di + 3] = src[p0 + 3] * w0 + src[p1 + 3] * w1 + src[p2 + 3] * w2 + src[p3 + 3] * w3;
+    }
+  }
+
+  const out = new Uint8ClampedArray(dstW * dstH * 4);
+  for (let y = 0; y < dstH; y += 1) {
+    const fy = (y + 0.5) * scaleY - 0.5;
+    const yi = Math.floor(fy);
+    const t = fy - yi;
+    const t2 = t * t;
+    const t3 = t2 * t;
+    const r0 = clampI(yi - 1, srcH - 1) * dstW * 4;
+    const r1 = clampI(yi, srcH - 1) * dstW * 4;
+    const r2 = clampI(yi + 1, srcH - 1) * dstW * 4;
+    const r3 = clampI(yi + 2, srcH - 1) * dstW * 4;
+    const w0 = -0.5 * t3 + t2 - 0.5 * t;
+    const w1 = 1.5 * t3 - 2.5 * t2 + 1;
+    const w2 = -1.5 * t3 + 2 * t2 + 0.5 * t;
+    const w3 = 0.5 * t3 - 0.5 * t2;
+    const oRow = y * dstW * 4;
+    for (let x = 0; x < dstW; x += 1) {
+      const x4 = x * 4;
+      const p0 = r0 + x4;
+      const p1 = r1 + x4;
+      const p2 = r2 + x4;
+      const p3 = r3 + x4;
+      const di = oRow + x4;
+      out[di] = Math.round(tmp[p0] * w0 + tmp[p1] * w1 + tmp[p2] * w2 + tmp[p3] * w3);
+      out[di + 1] = Math.round(tmp[p0 + 1] * w0 + tmp[p1 + 1] * w1 + tmp[p2 + 1] * w2 + tmp[p3 + 1] * w3);
+      out[di + 2] = Math.round(tmp[p0 + 2] * w0 + tmp[p1 + 2] * w1 + tmp[p2 + 2] * w2 + tmp[p3 + 2] * w3);
+      out[di + 3] = Math.round(tmp[p0 + 3] * w0 + tmp[p1 + 3] * w1 + tmp[p2 + 3] * w2 + tmp[p3 + 3] * w3);
+    }
+  }
+  return out;
+}
+
+/**
+ * Realce do texto na resolução final: curva assimétrica de reforço de
+ * tinta (`pow(t, 1.75)` entre black=55 e white=232). Limpa o papel para
+ * branco puro e ESCURECE os traços finos cinzas de 1px (como em páginas
+ * duplas) sem esburacar ou quebrar letras — e preserva caixas amarelas,
+ * rosas, texto colorido e caixas pretas com letras brancas. Alfa intocado.
+ */
 export function enhanceBalloonPixels(
   data: Uint8ClampedArray,
   width: number,
@@ -1780,67 +1882,6 @@ export function enhanceBalloonPixels(
   const out = new Uint8ClampedArray(data);
   if (width < 3 || height < 3 || data.length < width * height * 4) return out;
   const total = width * height;
-
-  // Média local 5x5 separável para abrir o miolo das letras pequenas.
-  const hasLocal = width >= 7 && height >= 7;
-  const localR = hasLocal ? new Float32Array(total) : null;
-  const localG = hasLocal ? new Float32Array(total) : null;
-  const localB = hasLocal ? new Float32Array(total) : null;
-  if (hasLocal && localR && localG && localB) {
-    const tmpR = new Float32Array(total);
-    const tmpG = new Float32Array(total);
-    const tmpB = new Float32Array(total);
-    const tmpW = new Uint8Array(total);
-    const rad = 2;
-    for (let y = 0; y < height; y += 1) {
-      const row = y * width;
-      for (let x = 0; x < width; x += 1) {
-        let sr = 0;
-        let sg = 0;
-        let sb = 0;
-        let cnt = 0;
-        for (let dx = -rad; dx <= rad; dx += 1) {
-          const qx = x + dx;
-          if (qx < 0 || qx >= width) continue;
-          const qi = (row + qx) * 4;
-          if (data[qi + 3] === 0) continue;
-          sr += data[qi];
-          sg += data[qi + 1];
-          sb += data[qi + 2];
-          cnt += 1;
-        }
-        if (cnt > 0) {
-          tmpR[row + x] = sr / cnt;
-          tmpG[row + x] = sg / cnt;
-          tmpB[row + x] = sb / cnt;
-          tmpW[row + x] = 1;
-        }
-      }
-    }
-    for (let y = 0; y < height; y += 1) {
-      for (let x = 0; x < width; x += 1) {
-        let sr = 0;
-        let sg = 0;
-        let sb = 0;
-        let cnt = 0;
-        for (let dy = -rad; dy <= rad; dy += 1) {
-          const qy = y + dy;
-          if (qy < 0 || qy >= height) continue;
-          const qi = qy * width + x;
-          if (!tmpW[qi]) continue;
-          sr += tmpR[qi];
-          sg += tmpG[qi];
-          sb += tmpB[qi];
-          cnt += 1;
-        }
-        const idx = y * width + x;
-        const pi = idx * 4;
-        localR[idx] = cnt > 0 ? sr / cnt : data[pi];
-        localG[idx] = cnt > 0 ? sg / cnt : data[pi + 1];
-        localB[idx] = cnt > 0 ? sb / cnt : data[pi + 2];
-      }
-    }
-  }
 
   let opaqueCount = 0;
   let darkBgCount = 0;
@@ -1852,8 +1893,10 @@ export function enhanceBalloonPixels(
     }
   }
   const isDarkBox = opaqueCount > 20 && darkBgCount > opaqueCount * 0.55;
-  const inkLow = isDarkBox ? 24 : 72;
-  const inkHigh = isDarkBox ? 172 : 212;
+  const inkLow = isDarkBox ? 22 : 55;
+  const inkHigh = isDarkBox ? 185 : 232;
+  const span = inkHigh - inkLow;
+
   for (let p = 0; p < total; p += 1) {
     const i = p * 4;
     if (out[i + 3] === 0) continue;
@@ -1862,30 +1905,28 @@ export function enhanceBalloonPixels(
     const b = data[i + 2];
     const max = Math.max(r, g, b);
     const min = Math.min(r, g, b);
-    if (max - min <= 64) {
-      const rawLum = 0.299 * r + 0.587 * g + 0.114 * b;
-      const meanLum = localR && localG && localB
-        ? 0.299 * localR[p] + 0.587 * localG[p] + 0.114 * localB[p]
-        : rawLum;
-      const luminance = rawLum + (rawLum - meanLum) * 0.65;
-      let t = (luminance - inkLow) / (inkHigh - inkLow);
+    if (max - min <= 58) {
+      const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+      let t = (lum - inkLow) / span;
       t = Math.min(1, Math.max(0, t));
-      t = t * t * (3 - 2 * t);
-      const value = isDarkBox ? Math.round(12 + t * 243) : Math.round(t * 255);
-      out[i] = value;
-      out[i + 1] = value;
-      out[i + 2] = value;
+      if (isDarkBox) {
+        t = Math.pow(t, 0.72);
+        const value = Math.round(12 + t * 243);
+        out[i] = value;
+        out[i + 1] = value;
+        out[i + 2] = value;
+      } else {
+        // Gamma 1.75: reforça hastes cinzas finas (110..200) para preto
+        // legível mantendo anti-aliasing suave e fundo >=232 branco puro.
+        t = Math.pow(t, 1.75);
+        const value = Math.round(t * 255);
+        out[i] = value;
+        out[i + 1] = value;
+        out[i + 2] = value;
+      }
     } else {
-      const mr = localR ? localR[p] : r;
-      const mg = localG ? localG[p] : g;
-      const mb = localB ? localB[p] : b;
-      const channels = [
-        r + (r - mr) * 0.55,
-        g + (g - mg) * 0.55,
-        b + (b - mb) * 0.55,
-      ];
       for (let channel = 0; channel < 3; channel += 1) {
-        out[i + channel] = Math.round((channels[channel] - 128) * 1.14 + 128);
+        out[i + channel] = Math.round((data[i + channel] - 128) * 1.12 + 128);
       }
     }
   }
@@ -1909,12 +1950,26 @@ export interface BalloonCropGrow {
 }
 
 export function initialBalloonCropGrow(balloon: HqBalloon): BalloonCropGrow {
-  return {
-    left: Math.max(balloon.w * 0.3, 0.03),
-    right: Math.max(balloon.w * 0.3, 0.03),
-    top: Math.max(balloon.h * 0.6, 0.04),
-    bottom: Math.max(balloon.h * 0.6, 0.04),
-  };
+  let left = Math.max(balloon.w * 0.3, 0.03);
+  let right = Math.max(balloon.w * 0.3, 0.03);
+  let top = Math.max(balloon.h * 0.6, 0.04);
+  let bottom = Math.max(balloon.h * 0.6, 0.04);
+  // Inclui o centro dos balões vizinhos imediatos (`peers`) no recorte
+  // inicial pra o Meyer Watershed sempre enxergar ambos os centros e cortar
+  // milimetricamente no gargalo entre eles (sem invadir o vizinho).
+  const peers = balloon.clip?.peers;
+  if (peers && peers.length > 0) {
+    const cx = balloon.x + balloon.w / 2;
+    const cy = balloon.y + balloon.h / 2;
+    for (const peer of peers) {
+      if (Math.hypot(peer.x - cx, peer.y - cy) > 0.2) continue;
+      if (peer.x < balloon.x) left = Math.max(left, balloon.x - peer.x + 0.025);
+      if (peer.x > balloon.x + balloon.w) right = Math.max(right, peer.x - (balloon.x + balloon.w) + 0.025);
+      if (peer.y < balloon.y) top = Math.max(top, balloon.y - peer.y + 0.025);
+      if (peer.y > balloon.y + balloon.h) bottom = Math.max(bottom, peer.y - (balloon.y + balloon.h) + 0.025);
+    }
+  }
+  return { left, right, top, bottom };
 }
 
 export function balloonCropRect(balloon: HqBalloon, grow: BalloonCropGrow): BalloonCropRect {
@@ -1943,9 +1998,9 @@ export function balloonMaskCropTouch(
 }
 
 /**
- * Contorno preto contínuo e anti-serrilhado por campo de distância
- * Euclidiano (chamfer 1 / 1.4142): curva redonda limpa em volta de todo
- * o balão e pontinha, sem degraus quadrados nem halo de fundo.
+ * Contorno preto fino, contínuo e anti-serrilhado por campo de distância
+ * Euclidiano: traço limpo de quadrinho em volta do balão e da pontinha,
+ * sem borda grossa tremida nem degraus quadrados.
  */
 export function paintBalloonOutline(
   data: Uint8ClampedArray,
@@ -1956,7 +2011,7 @@ export function paintBalloonOutline(
   const out = new Uint8ClampedArray(data);
   if (width < 8 || height < 8 || data.length < width * height * 4) return out;
   const total = width * height;
-  const radius = outlineWidth ?? Math.min(4.5, Math.max(2.2, Math.min(width, height) * 0.0075));
+  const radius = outlineWidth ?? Math.min(2.8, Math.max(1.8, Math.min(width, height) * 0.0046));
 
   const shape = new Uint8Array(total);
   const outside = new Uint8Array(total);
@@ -1965,8 +2020,6 @@ export function paintBalloonOutline(
     else outside[i] = 1;
   }
 
-  // distOut[i] = distância Euclidiana até o pixel mais próximo de `shape`
-  // distIn[i]  = distância Euclidiana até o pixel mais próximo de `outside`
   const distOut = chamferDistance(outside, width, height);
   const distIn = chamferDistance(shape, width, height);
 
@@ -1990,13 +2043,13 @@ export function paintBalloonOutline(
       }
     } else {
       const d = distIn[i];
-      if (d <= 1.25) {
+      if (d <= 1.1) {
         out[p] = 0;
         out[p + 1] = 0;
         out[p + 2] = 0;
         out[p + 3] = 255;
-      } else if (d < 2.25) {
-        const t = (d - 1.25) / 1.0;
+      } else if (d < 2.1) {
+        const t = (d - 1.1) / 1.0;
         out[p] = Math.round(data[p] * t);
         out[p + 1] = Math.round(data[p + 1] * t);
         out[p + 2] = Math.round(data[p + 2] * t);

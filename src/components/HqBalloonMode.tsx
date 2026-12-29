@@ -10,6 +10,7 @@ import {
   paintBalloonOutline,
   sharpenBalloonPixels,
   smoothBalloonAlpha,
+  upscaleBalloonBicubic,
   type BalloonClip,
   type BalloonCropRect,
   type BalloonShapeMask,
@@ -160,48 +161,41 @@ function extractBalloonShape(src: string, balloon: HqBalloon): Promise<BalloonSh
     }
     nativeContext.putImageData(nativePixels, 0, 0);
 
-    // Amplia em passos de até 2x (teto 4.5x pro balão pequeno não
-    // super-inflar borrão nem travar celular; mantém referência 2200).
-    const maxScale = mask.width < 150 ? 4.2 : 4.8;
+    // Amplia com Catmull-Rom bicúbico real em passos de até 2x (evita o
+    // bilinear borrado do Android WebView e evita sharpen intermediário
+    // que esburacava letras finas de 1px em páginas duplas).
+    const maxScale = mask.width < 160 ? 4.2 : 4.5;
     const upscale = Math.min(maxScale, Math.max(1, 2200 / mask.width, 1), Math.max(1, 2200 / mask.height));
-    let current: HTMLCanvasElement = native;
+    let curData = new Uint8ClampedArray(nativePixels.data);
+    let curW = mask.width;
+    let curH = mask.height;
     let remaining = upscale;
-    let stepIndex = 0;
     while (remaining > 1.01) {
       const stepScale = Math.min(2, remaining);
-      const next = document.createElement("canvas");
-      next.width = Math.round(current.width * stepScale);
-      next.height = Math.round(current.height * stepScale);
-      const nextContext = next.getContext("2d", { willReadFrequently: true });
-      if (!nextContext) return null;
-      nextContext.imageSmoothingEnabled = true;
-      nextContext.imageSmoothingQuality = "high";
-      nextContext.drawImage(current, 0, 0, next.width, next.height);
-      // Nitidez leve no 1º passo preserva o miolo aberto das letras
-      // pequenas (A, P, R, O) antes do próximo passo de ampliação.
-      if (stepIndex === 0 && remaining / stepScale > 1.05) {
-        const mid = nextContext.getImageData(0, 0, next.width, next.height);
-        mid.data.set(sharpenBalloonPixels(mid.data, next.width, next.height, 0.35));
-        nextContext.putImageData(mid, 0, 0);
-      }
-      current = next;
+      const nextW = Math.max(1, Math.round(curW * stepScale));
+      const nextH = Math.max(1, Math.round(curH * stepScale));
+      curData = upscaleBalloonBicubic(curData, curW, curH, nextW, nextH);
+      curW = nextW;
+      curH = nextH;
       remaining /= stepScale;
-      stepIndex += 1;
     }
 
-    const outlinePad = Math.min(12, Math.max(5, Math.round(Math.min(current.width, current.height) * 0.015)));
+    const outlinePad = Math.min(18, Math.max(10, Math.round(upscale * 3)));
     const output = document.createElement("canvas");
-    output.width = current.width + outlinePad * 2;
-    output.height = current.height + outlinePad * 2;
+    output.width = curW + outlinePad * 2;
+    output.height = curH + outlinePad * 2;
     const outputContext = output.getContext("2d", { willReadFrequently: true });
     if (!outputContext) return null;
-    outputContext.drawImage(current, outlinePad, outlinePad);
-    const shaped = outputContext.getImageData(0, 0, output.width, output.height);
-    // Suaviza a silhueta alfa ampliada (elimina escadinha de pixels da
-    // fonte), refaz a tinta com contraste local e desenha contorno liso.
-    shaped.data.set(smoothBalloonAlpha(shaped.data, output.width, output.height, upscale * 1.05));
+    const shaped = outputContext.createImageData(output.width, output.height);
+    for (let y = 0; y < curH; y += 1) {
+      const srcOff = y * curW * 4;
+      const dstOff = ((y + outlinePad) * output.width + outlinePad) * 4;
+      shaped.data.set(curData.subarray(srcOff, srcOff + curW * 4), dstOff);
+    }
+    // Silhueta lisa + reforço assimétrico de tinta + nitidez final leve + contorno fino.
+    shaped.data.set(smoothBalloonAlpha(shaped.data, output.width, output.height, upscale * 1.45));
     shaped.data.set(enhanceBalloonPixels(shaped.data, output.width, output.height));
-    shaped.data.set(sharpenBalloonPixels(shaped.data, output.width, output.height, 0.28));
+    shaped.data.set(sharpenBalloonPixels(shaped.data, output.width, output.height, 0.18));
     shaped.data.set(paintBalloonOutline(shaped.data, output.width, output.height));
     outputContext.putImageData(shaped, 0, 0);
     return { dataUrl: output.toDataURL("image/png"), width: output.width, height: output.height };

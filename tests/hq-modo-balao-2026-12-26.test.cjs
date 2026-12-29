@@ -737,6 +737,22 @@ test('regressão 2026-12-28: texto colorido entra, cluster 2D não guilhotina ba
 
   const component = read('src/components/HqBalloonMode.tsx');
   assert.match(component, /smoothBalloonAlpha\(shaped\.data/, 'silhueta suavizada antes do contorno');
+  assert.match(component, /upscaleBalloonBicubic\(/, 'ampliação bicúbica Catmull-Rom real no WebView');
   assert.match(component, /proportionalWidthPct/, 'balão curto mantém escala proporcional sem estourar 90% da tela');
+
+  // Bicúbico Catmull-Rom preserva borda limpa e alfa sem NaN/explosão.
+  const src2 = new Uint8ClampedArray(16 * 16 * 4);
+  for (let y = 0; y < 16; y += 1) {
+    for (let x = 0; x < 16; x += 1) {
+      const i = (y * 16 + x) * 4;
+      const v = x < 8 ? 250 : 30;
+      src2[i] = v; src2[i + 1] = v; src2[i + 2] = v; src2[i + 3] = 255;
+    }
+  }
+  const up = balloon.upscaleBalloonBicubic(src2, 16, 16, 48, 48);
+  assert.equal(up.length, 48 * 48 * 4);
+  assert.ok(up[(24 * 48 + 4) * 4] >= 245, 'lado claro preservado');
+  assert.ok(up[(24 * 48 + 44) * 4] <= 35, 'lado escuro preservado');
+  assert.equal(up[(24 * 48 + 24) * 4 + 3], 255, 'alfa preservado');
 });
 
