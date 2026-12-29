@@ -373,10 +373,11 @@ test('detecção: página do Near 2026-12-27 — 13 balões, amarelos e vermelho
   assert.equal(found.length, 8, `sem duplicata nem fantasma: ${found.length}`);
   const lobes = found.filter((b) => b.clip);
   assert.ok(lobes.length >= 2, 'lóbulos ligados do cluster com clip pro zoom');
-  // Clip persiste no storage e chave é v4 (re-scan da página).
-  assert.match(balloon.BALLOON_STORAGE_PREFIX, /:v4:$/, 'storage v4 força re-scan (lista de 21 da v3 morre)');
+  // Clip persiste no storage e chave é v5 (re-scan limpo com watershed 2D e ordem por quadros).
+  assert.match(balloon.BALLOON_STORAGE_PREFIX, /:v5:$/, 'storage v5 força re-scan com watershed 2D');
   const stored = balloon.parseStoredBalloons(JSON.stringify(lobes));
   assert.ok(stored[0].clip && stored[0].clip.y1 > stored[0].clip.y0, 'clip sobrevive ao storage');
+  assert.ok(stored[0].clip.target && stored[0].clip.peers.length >= 1, 'sementes 2D sobrevivem ao storage');
 });
 
 test('zoom: contorno preto na forma, realce de texto e máscara de caixa colorida', async () => {
@@ -610,3 +611,132 @@ test('formas falsas (print 2026-12-27 p.7): balão largo não fatia, brilho sem 
   assert.equal(alphaAt(10,10),0,'calha fora da forma');
   assert.ok(mask.width < MW*0.6 && mask.height < MH*0.6, 'forma é o balão, não o recorte');
 });
+
+test('regressão 2026-12-28: texto colorido entra, cluster 2D não guilhotina balão largo e leitura respeita quadros', async () => {
+  const balloon = await loadBalloon();
+  const W = 900;
+  const H = 1300;
+  const data = new Uint8ClampedArray(W * H * 4);
+  const set = (x, y, r, g, b) => {
+    if (x < 0 || y < 0 || x >= W || y >= H) return;
+    const i = (y * W + x) * 4;
+    data[i] = r; data[i + 1] = g; data[i + 2] = b; data[i + 3] = 255;
+  };
+  // Margem branca externa + calhas pretas dividindo:
+  // - Quadro superior esquerdo (x: 36..540, y: 36..780)
+  // - Quadro superior direito  (x: 556..864, y: 36..780)
+  // - Quadro inferior largo    (x: 36..864, y: 796..1264)
+  for (let y = 0; y < H; y += 1) {
+    for (let x = 0; x < W; x += 1) {
+      if (x < 34 || x > W - 35 || y < 34 || y > H - 35) set(x, y, 250, 250, 250);
+      else if ((y >= 780 && y <= 796) || (y < 780 && x >= 540 && x <= 556)) set(x, y, 12, 12, 14);
+      else set(x, y, 62, 102, 162);
+    }
+  }
+  const drawGlyphRow = (x0, x1, y0, r, g, b) => {
+    for (let x = x0; x <= x1 - 4; x += 8) {
+      for (let dy = 0; dy < 7; dy += 1) {
+        for (let dx = 0; dx < 4; dx += 1) set(x + dx, y0 + dy, r, g, b);
+      }
+    }
+  };
+  const ellipse = (cx, cy, rx, ry, ink = [20, 20, 20]) => {
+    for (let y = cy - ry - 3; y <= cy + ry + 3; y += 1) {
+      for (let x = cx - rx - 3; x <= cx + rx + 3; x += 1) {
+        const outer = ((x - cx) / (rx + 3)) ** 2 + ((y - cy) / (ry + 3)) ** 2;
+        const inner = ((x - cx) / rx) ** 2 + ((y - cy) / ry) ** 2;
+        if (outer <= 1 && inner > 1) set(x, y, 10, 10, 10);
+        else if (inner <= 1) set(x, y, 252, 252, 250);
+      }
+    }
+    drawGlyphRow(Math.round(cx - rx * 0.62), Math.round(cx + rx * 0.62), cy - 8, ink[0], ink[1], ink[2]);
+    drawGlyphRow(Math.round(cx - rx * 0.52), Math.round(cx + rx * 0.52), cy + 4, ink[0], ink[1], ink[2]);
+  };
+
+  // Quadro esquerdo: balão no topo (y=150) e cluster largo+pequeno mais abaixo (y=460 + y=555).
+  ellipse(240, 150, 95, 42);
+  // Balão largo conectado a sub-lóbulo menor abaixo-direita (caso p.7 #4/#5 que antes cortava na vertical!).
+  ellipse(260, 460, 145, 48);
+  ellipse(315, 548, 56, 30);
+  for (let y = 502; y <= 525; y += 1) {
+    for (let x = 295; x <= 318; x += 1) set(x, y, 252, 252, 250);
+  }
+
+  // Quadro direito: balão mais alto que o 2º do quadro esquerdo (y=120 vs y=460),
+  // mas DEVE vir depois de todos os balões do quadro esquerdo!
+  ellipse(710, 120, 95, 42);
+
+  // Quadro inferior: caixa branca com borda vermelha e TEXTO VERMELHO (caso p.6 demônio!),
+  // mais caixa amarela com TEXTO MARROM (caso p.5!).
+  for (let y = 860; y <= 936; y += 1) {
+    for (let x = 480; x <= 820; x += 1) {
+      const edge = x < 484 || x > 816 || y < 864 || y > 932;
+      if (edge) set(x, y, 160, 50, 65);
+      else set(x, y, 254, 249, 248);
+    }
+  }
+  drawGlyphRow(510, 790, 885, 163, 32, 48);
+  drawGlyphRow(520, 770, 902, 163, 32, 48);
+
+  for (let y = 980; y <= 1046; y += 1) {
+    for (let x = 90; x <= 340; x += 1) {
+      const edge = x < 94 || x > 336 || y < 984 || y > 1042;
+      if (edge) set(x, y, 165, 95, 15);
+      else set(x, y, 252, 210, 12);
+    }
+  }
+  drawGlyphRow(115, 315, 1002, 143, 75, 0);
+  drawGlyphRow(125, 305, 1018, 143, 75, 0);
+
+  const found = balloon.detectBalloonsFromPixels(data, W, H, false);
+  assert.equal(found.length, 6, `todos os 6 balões/caixas mapeados: ${JSON.stringify(found.map((b) => [b.id, Math.round(b.x * W), Math.round(b.y * H), Math.round(b.w * W)]))}`);
+
+  // Ordem por quadros: os 3 do quadro esquerdo vêm ANTES do balão do quadro direito (x ~ 710),
+  // mesmo o balão do quadro direito estando em y=120 (acima de y=460 do quadro esquerdo).
+  const centersX = found.map((b) => (b.x + b.w / 2) * W);
+  assert.ok(centersX[0] < 500 && centersX[1] < 500 && centersX[2] < 500, `quadro esquerdo lido inteiro primeiro: ${centersX}`);
+  assert.ok(centersX[3] > 560, `quadro direito vem logo após o esquerdo: ${centersX}`);
+
+  // O balão largo (rx=145 -> largura ~290px) não foi partido ao meio na vertical!
+  const wideLobe = found[1];
+  assert.ok(wideLobe.w * W >= 275, `balão largo inteiro sem corte vertical: largura=${Math.round(wideLobe.w * W)}px`);
+
+  // Extrai a máscara do balão largo com as sementes 2D e garante que as pontas esquerda/direita permanecem visíveis.
+  const rect = balloon.balloonCropRect(wideLobe, balloon.initialBalloonCropGrow(wideLobe));
+  const cw = Math.round((rect.x1 - rect.x0) * W);
+  const ch = Math.round((rect.y1 - rect.y0) * H);
+  const crop = new Uint8ClampedArray(cw * ch * 4);
+  for (let y = 0; y < ch; y += 1) {
+    for (let x = 0; x < cw; x += 1) {
+      const si = ((Math.round(rect.y0 * H) + y) * W + (Math.round(rect.x0 * W) + x)) * 4;
+      const di = (y * cw + x) * 4;
+      crop[di] = data[si]; crop[di + 1] = data[si + 1]; crop[di + 2] = data[si + 2]; crop[di + 3] = 255;
+    }
+  }
+  const mapSeed = (s) => ({
+    x: ((s.x - rect.x0) / (rect.x1 - rect.x0)) * cw,
+    y: ((s.y - rect.y0) / (rect.y1 - rect.y0)) * ch,
+    r: (s.r / (rect.x1 - rect.x0)) * cw,
+  });
+  const clip = {
+    x0: 0, y0: 0, x1: cw, y1: ch,
+    target: mapSeed(wideLobe.clip.target),
+    peers: wideLobe.clip.peers.map(mapSeed),
+  };
+  const mask = balloon.balloonMaskFromPixels(crop, cw, ch, clip);
+  assert.ok(mask && mask.width >= 275, `máscara 2D preserva toda a largura do balão (${mask && mask.width}px)`);
+
+  // Silhueta suavizada + escala proporcional no componente.
+  const alphaTest = new Uint8ClampedArray(40 * 40 * 4);
+  for (let y = 10; y < 30; y += 1) {
+    for (let x = 10; x < 30; x += 1) alphaTest[(y * 40 + x) * 4 + 3] = 255;
+  }
+  const smoothed = balloon.smoothBalloonAlpha(alphaTest, 40, 40, 2);
+  assert.equal(smoothed[(20 * 40 + 20) * 4 + 3], 255, 'centro permanece opaco após suavização');
+  assert.ok(smoothed[(10 * 40 + 20) * 4 + 3] > 60 && smoothed[(10 * 40 + 20) * 4 + 3] < 245, 'borda suavizada com alfa intermediário');
+
+  const component = read('src/components/HqBalloonMode.tsx');
+  assert.match(component, /smoothBalloonAlpha\(shaped\.data/, 'silhueta suavizada antes do contorno');
+  assert.match(component, /proportionalWidthPct/, 'balão curto mantém escala proporcional sem estourar 90% da tela');
+});
+

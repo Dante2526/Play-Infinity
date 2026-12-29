@@ -1,6 +1,20 @@
 import React from "react";
 import { ChevronLeft, ChevronRight, X } from "lucide-react";
-import { balloonCropRect, balloonMaskCropTouch, balloonMaskFromPixels, balloonTapZone, enhanceBalloonPixels, initialBalloonCropGrow, paintBalloonOutline, sharpenBalloonPixels, type BalloonCropRect, type BalloonShapeMask, type HqBalloon } from "../services/hqBalloonMode";
+import {
+  balloonCropRect,
+  balloonMaskCropTouch,
+  balloonMaskFromPixels,
+  balloonTapZone,
+  enhanceBalloonPixels,
+  initialBalloonCropGrow,
+  paintBalloonOutline,
+  sharpenBalloonPixels,
+  smoothBalloonAlpha,
+  type BalloonClip,
+  type BalloonCropRect,
+  type BalloonShapeMask,
+  type HqBalloon,
+} from "../services/hqBalloonMode";
 
 interface BalloonShapeImage {
   dataUrl: string;
@@ -15,13 +29,17 @@ function balloonShapeKey(src: string, balloon: HqBalloon): string {
   const box = [balloon.x, balloon.y, balloon.w, balloon.h]
     .map((value) => value.toFixed(4))
     .join(",");
-  return `${src}|${box}`;
+  const target = balloon.clip?.target
+    ? `|${balloon.clip.target.x.toFixed(4)},${balloon.clip.target.y.toFixed(4)}`
+    : "";
+  return `${src}|${box}${target}`;
 }
 
 /**
  * Extrai só o balão em si da página: recorta em volta da caixa,
- * segmenta a forma (interior + contorno + pontinha) e devolve um
- * PNG transparente fora dela. Null = não deu pra segmentar.
+ * segmenta a forma (interior + contorno + pontinha, isolando o lóbulo
+ * por watershed geodésico 2D se parte de cluster) e devolve um PNG
+ * com silhueta suavizada e texto nítido. Null = não deu pra segmentar.
  */
 function extractBalloonShape(src: string, balloon: HqBalloon): Promise<BalloonShapeImage | null> {
   const key = balloonShapeKey(src, balloon);
@@ -36,24 +54,20 @@ function extractBalloonShape(src: string, balloon: HqBalloon): Promise<BalloonSh
       image.src = src;
     });
     if (!image.naturalWidth || !image.naturalHeight) return null;
-    // Recorte em volta da caixa que CRESCE até a forma caber
-    // inteira: a pontinha passa bem da caixa do lóbulo e a folga
-    // fixa antiga cortava a pontinha reta (print do Near). Se a
-    // máscara encostar na borda do recorte, dobra a folga daquele
-    // lado e segmenta de novo, até caber ou acabar a página.
+
     const grow = initialBalloonCropGrow(balloon);
     let canvas: HTMLCanvasElement | null = null;
     let mask: BalloonShapeMask | null = null;
     let rect: BalloonCropRect = balloonCropRect(balloon, grow);
     for (let attempt = 0; attempt < 6; attempt += 1) {
       rect = balloonCropRect(balloon, grow);
+      const rectW = rect.x1 - rect.x0;
+      const rectH = rect.y1 - rect.y0;
       const sourceX = rect.x0 * image.naturalWidth;
       const sourceY = rect.y0 * image.naturalHeight;
-      const sourceW = (rect.x1 - rect.x0) * image.naturalWidth;
-      const sourceH = (rect.y1 - rect.y0) * image.naturalHeight;
+      const sourceW = rectW * image.naturalWidth;
+      const sourceH = rectH * image.naturalHeight;
       if (sourceW < 24 || sourceH < 16) return null;
-      // Resolução nativa da fonte, sem reduzir: reduzir aqui é
-      // jogar fora pixel que o zoom precisa pra ler.
       const scale = Math.min(1, 2600 / sourceW, 2600 / sourceH);
       const width = Math.max(24, Math.round(sourceW * scale));
       const height = Math.max(16, Math.round(sourceH * scale));
@@ -66,28 +80,33 @@ function extractBalloonShape(src: string, balloon: HqBalloon): Promise<BalloonSh
       context.imageSmoothingQuality = "high";
       context.drawImage(image, sourceX, sourceY, sourceW, sourceH, 0, 0, width, height);
       const pixels = context.getImageData(0, 0, width, height);
-      // Lóbulo de cluster: clip da página vira clip do recorte.
-      const clip = balloon.clip
+      // Converte clip + sementes geodésicas 2D da página pro recorte atual.
+      const mapSeed = (s: { x: number; y: number; r: number }) => ({
+        x: ((s.x - rect.x0) / rectW) * width,
+        y: ((s.y - rect.y0) / rectH) * height,
+        r: (s.r / rectW) * width,
+      });
+      const clip: BalloonClip | null = balloon.clip
         ? {
-            x0: ((balloon.clip.x0 - rect.x0) / (rect.x1 - rect.x0)) * width,
-            y0: ((balloon.clip.y0 - rect.y0) / (rect.y1 - rect.y0)) * height,
-            x1: ((balloon.clip.x1 - rect.x0) / (rect.x1 - rect.x0)) * width,
-            y1: ((balloon.clip.y1 - rect.y0) / (rect.y1 - rect.y0)) * height,
+            x0: ((balloon.clip.x0 - rect.x0) / rectW) * width,
+            y0: ((balloon.clip.y0 - rect.y0) / rectH) * height,
+            x1: ((balloon.clip.x1 - rect.x0) / rectW) * width,
+            y1: ((balloon.clip.y1 - rect.y0) / rectH) * height,
+            ...(balloon.clip.target && balloon.clip.peers
+              ? {
+                  target: mapSeed(balloon.clip.target),
+                  peers: balloon.clip.peers.map(mapSeed),
+                }
+              : {}),
           }
         : null;
       const attemptMask = balloonMaskFromPixels(pixels.data, width, height, clip);
-      // Recorte maior pode perder a forma (fundo conectado):
-      // fica com a última forma boa em vez de desistir.
       if (!attemptMask) break;
       canvas = attemptCanvas;
       mask = attemptMask;
       const touch = balloonMaskCropTouch(attemptMask, width, height, rect, balloon.clip);
-      // Forma cobrindo quase o recorte todo é fundo, não pontinha:
-      // crescer mais só traria mais fundo.
       const coversCrop = attemptMask.width * attemptMask.height > width * height * 0.92;
       const touchSides = [touch.left, touch.right, touch.top, touch.bottom].filter(Boolean).length;
-      // Encostar em 3+ lados é rede de calha/margem, não pontinha:
-      // crescer só traz mais fundo e a forma vira o quadro.
       if (coversCrop || touchSides >= 3 || touchSides === 0) break;
       if (touch.left) grow.left = grow.left * 2.2 + 0.02;
       if (touch.right) grow.right = grow.right * 2.2 + 0.02;
@@ -95,8 +114,10 @@ function extractBalloonShape(src: string, balloon: HqBalloon): Promise<BalloonSh
       if (touch.bottom) grow.bottom = grow.bottom * 2.2 + 0.02;
     }
     if (!canvas || !mask) return null;
-    // Forma na resolução nativa com alfa aplicado, sem realce
-    // ainda: realce na nativa engrossa o borrão da fonte.
+
+    // Estima cor média do papel do balão pra preencher o RGB dos pixels
+    // transparentes externos: evita halo escuro da interpolação com alfa
+    // pré-multiplicado do <canvas> durante a ampliação.
     const native = document.createElement("canvas");
     native.width = mask.width;
     native.height = mask.height;
@@ -104,31 +125,71 @@ function extractBalloonShape(src: string, balloon: HqBalloon): Promise<BalloonSh
     if (!nativeContext) return null;
     nativeContext.drawImage(canvas, mask.x, mask.y, mask.width, mask.height, 0, 0, mask.width, mask.height);
     const nativePixels = nativeContext.getImageData(0, 0, mask.width, mask.height);
+    let fillR = 250;
+    let fillG = 250;
+    let fillB = 248;
+    let fillCount = 0;
+    let sumR = 0;
+    let sumG = 0;
+    let sumB = 0;
+    for (let i = 0; i < mask.alpha.length; i += 1) {
+      if (mask.alpha[i] >= 240) {
+        const r = nativePixels.data[i * 4];
+        const g = nativePixels.data[i * 4 + 1];
+        const b = nativePixels.data[i * 4 + 2];
+        if (0.299 * r + 0.587 * g + 0.114 * b >= 165) {
+          sumR += r;
+          sumG += g;
+          sumB += b;
+          fillCount += 1;
+        }
+      }
+    }
+    if (fillCount > 0) {
+      fillR = Math.round(sumR / fillCount);
+      fillG = Math.round(sumG / fillCount);
+      fillB = Math.round(sumB / fillCount);
+    }
     for (let i = 0; i < mask.alpha.length; i += 1) {
       nativePixels.data[i * 4 + 3] = Math.round((nativePixels.data[i * 4 + 3] * mask.alpha[i]) / 255);
+      if (nativePixels.data[i * 4 + 3] === 0) {
+        nativePixels.data[i * 4] = fillR;
+        nativePixels.data[i * 4 + 1] = fillG;
+        nativePixels.data[i * 4 + 2] = fillB;
+      }
     }
     nativeContext.putImageData(nativePixels, 0, 0);
-    // Amplia em passos de até 2x com suavização de alta qualidade
-    // até ~2200px de largura (teto 6x e de altura, pra pontinha
-    // longa não virar canvas gigante): um salto só borra o texto.
-    const upscale = Math.min(6, Math.max(1, 2200 / mask.width, 1), Math.max(1, 2600 / mask.height));
+
+    // Amplia em passos de até 2x (teto 4.5x pro balão pequeno não
+    // super-inflar borrão nem travar celular; mantém referência 2200).
+    const maxScale = mask.width < 150 ? 4.2 : 4.8;
+    const upscale = Math.min(maxScale, Math.max(1, 2200 / mask.width, 1), Math.max(1, 2200 / mask.height));
     let current: HTMLCanvasElement = native;
     let remaining = upscale;
+    let stepIndex = 0;
     while (remaining > 1.01) {
       const stepScale = Math.min(2, remaining);
       const next = document.createElement("canvas");
       next.width = Math.round(current.width * stepScale);
       next.height = Math.round(current.height * stepScale);
-      const nextContext = next.getContext("2d");
+      const nextContext = next.getContext("2d", { willReadFrequently: true });
       if (!nextContext) return null;
       nextContext.imageSmoothingEnabled = true;
       nextContext.imageSmoothingQuality = "high";
       nextContext.drawImage(current, 0, 0, next.width, next.height);
+      // Nitidez leve no 1º passo preserva o miolo aberto das letras
+      // pequenas (A, P, R, O) antes do próximo passo de ampliação.
+      if (stepIndex === 0 && remaining / stepScale > 1.05) {
+        const mid = nextContext.getImageData(0, 0, next.width, next.height);
+        mid.data.set(sharpenBalloonPixels(mid.data, next.width, next.height, 0.35));
+        nextContext.putImageData(mid, 0, 0);
+      }
       current = next;
       remaining /= stepScale;
+      stepIndex += 1;
     }
-    // Respiro em volta pro contorno preto não cortar na borda.
-    const outlinePad = Math.min(10, Math.max(4, Math.round(Math.min(current.width, current.height) * 0.012)));
+
+    const outlinePad = Math.min(12, Math.max(5, Math.round(Math.min(current.width, current.height) * 0.015)));
     const output = document.createElement("canvas");
     output.width = current.width + outlinePad * 2;
     output.height = current.height + outlinePad * 2;
@@ -136,17 +197,16 @@ function extractBalloonShape(src: string, balloon: HqBalloon): Promise<BalloonSh
     if (!outputContext) return null;
     outputContext.drawImage(current, outlinePad, outlinePad);
     const shaped = outputContext.getImageData(0, 0, output.width, output.height);
-    // Tinta refeita na resolução final: fundo limpo, letra preta
-    // com borda curta e nítida. É aqui que a leitura ganha —
-    // realce na nativa só engrossava o borrão da fonte.
+    // Suaviza a silhueta alfa ampliada (elimina escadinha de pixels da
+    // fonte), refaz a tinta com contraste local e desenha contorno liso.
+    shaped.data.set(smoothBalloonAlpha(shaped.data, output.width, output.height, upscale * 1.05));
     shaped.data.set(enhanceBalloonPixels(shaped.data, output.width, output.height));
-    shaped.data.set(sharpenBalloonPixels(shaped.data, output.width, output.height, 0.3));
-    // Contorno preto seguindo o layout do balão (pedido do Near).
+    shaped.data.set(sharpenBalloonPixels(shaped.data, output.width, output.height, 0.28));
     shaped.data.set(paintBalloonOutline(shaped.data, output.width, output.height));
     outputContext.putImageData(shaped, 0, 0);
     return { dataUrl: output.toDataURL("image/png"), width: output.width, height: output.height };
   })().catch(() => null);
-  if (balloonShapeCache.size >= 16) {
+  if (balloonShapeCache.size >= 20) {
     const oldest = balloonShapeCache.keys().next().value;
     if (oldest) balloonShapeCache.delete(oldest);
   }
@@ -155,19 +215,21 @@ function extractBalloonShape(src: string, balloon: HqBalloon): Promise<BalloonSh
 }
 
 /**
- * Balão ampliado: só a forma do balão (branco, contorno preto e
+ * Balão ampliado: só a forma do balão (interior, contorno liso e
  * pontinha) com fundo transparente — nunca o recorte retangular
- * da página (pedido do Near). Enquanto segmenta ou se falhar,
- * elipse recortada, também sem retângulo.
+ * da página. Balões curtos (1-2 palavras) mantêm escala proporcional
+ * pra fonte ficar uniforme e nítida sem estourar a tela inteira.
  */
 export function BalloonCrop({
   src,
   balloon,
   className = "",
+  proportional = false,
 }: {
   src: string;
   balloon: HqBalloon;
   className?: string;
+  proportional?: boolean;
 }) {
   const shapeKey = balloonShapeKey(src, balloon);
   const [ready, setReady] = React.useState<{ key: string; shape: BalloonShapeImage | null } | null>(null);
@@ -176,11 +238,19 @@ export function BalloonCrop({
     void extractBalloonShape(src, balloon).then((result) => {
       if (alive) setReady({ key: shapeKey, shape: result });
     });
-    return () => { alive = false; };
+    return () => {
+      alive = false;
+    };
   }, [src, balloon, shapeKey]);
-  // Forma de outro balão nunca pisca no lugar do atual.
+
   const shape = ready?.key === shapeKey ? ready.shape : null;
   const failed = ready?.key === shapeKey && ready.shape === null;
+
+  // Escala proporcional no foco: balão pequeno (w ~ 0.10) amplia ~3.5x
+  // até ~56% da tela em vez de esticar 90px pra 90% da tela inteira.
+  const proportionalWidthPct = proportional
+    ? Math.round(Math.min(90, Math.max(54, balloon.w * 290)))
+    : undefined;
 
   if (shape) {
     return (
@@ -190,16 +260,20 @@ export function BalloonCrop({
         draggable={false}
         aria-hidden="true"
         className={`select-none object-contain drop-shadow-[0_18px_28px_rgba(0,0,0,0.55)] ${className}`}
-        style={{ aspectRatio: `${shape.width} / ${shape.height}` }}
+        style={{
+          aspectRatio: `${shape.width} / ${shape.height}`,
+          ...(proportionalWidthPct ? { width: `${proportionalWidthPct}%` } : {}),
+        }}
       />
     );
   }
   return (
     <div
-      className={`relative overflow-hidden bg-white [border-radius:50%] ${className}`}
+      className={`relative overflow-hidden bg-white [border-radius:50%] ring-2 ring-black ${className}`}
       style={{
-        aspectRatio: `${Math.max(0.2, balloon.w)} / ${Math.max(0.08, balloon.h * 1.5)}`,
+        aspectRatio: `${Math.max(0.12, balloon.w)} / ${Math.max(0.06, balloon.h * 1.35)}`,
         opacity: failed ? 1 : 0.001,
+        ...(proportionalWidthPct ? { width: `${proportionalWidthPct}%` } : {}),
       }}
       aria-hidden="true"
     >
@@ -210,10 +284,10 @@ export function BalloonCrop({
         referrerPolicy="no-referrer"
         className="absolute max-w-none select-none"
         style={{
-          width: `${100 / balloon.w}%`,
-          height: `${100 / balloon.h}%`,
-          left: `${(-balloon.x / balloon.w) * 100}%`,
-          top: `${(-balloon.y / balloon.h) * 100}%`,
+          width: `${100 / (balloon.w * 1.18)}%`,
+          height: `${100 / (balloon.h * 1.24)}%`,
+          left: `${(-(balloon.x - balloon.w * 0.09) / (balloon.w * 1.18)) * 100}%`,
+          top: `${(-(balloon.y - balloon.h * 0.12) / (balloon.h * 1.24)) * 100}%`,
           objectFit: "fill",
         }}
       />
@@ -245,14 +319,10 @@ export function HqBalloonFocus({
   const balloon = balloons[index];
   return (
     <div
-      // Fundo da revista nítido, sem desfoque (pedido do Near): só um
-      // véu leve pra o balão destacar, a página continua visível atrás.
       className="absolute inset-0 z-30 flex flex-col items-center justify-center gap-3 bg-black/45 px-3 py-20"
       role="dialog"
       aria-label={balloon ? `Balão ${index + 1} de ${balloons.length}` : "Modo balão"}
       onClick={(event) => {
-        // Sem botões no zoom (pedido do Near): esquerda volta,
-        // meio fecha o balão e direita avança.
         const zone = balloonTapZone(event.clientX, window.innerWidth);
         if (zone === "left") onPrev();
         else if (zone === "right") onNext();
@@ -261,13 +331,10 @@ export function HqBalloonFocus({
     >
       {balloon ? (
         <>
-          {/* Só o balão em si, na forma dele, sem moldura nem fundo
-              da página (Near: não é o recorte da página). */}
-          {/* Um pouco menor que antes (Near): 90% da largura e teto
-              de altura menor, sem perder a leitura. */}
           <BalloonCrop
             src={src}
             balloon={balloon}
+            proportional
             className="max-h-[56dvh] w-[90%] max-w-2xl"
           />
           <p className="text-sm font-black text-white drop-shadow-[0_1px_6px_rgba(0,0,0,0.95)]" aria-live="polite">
