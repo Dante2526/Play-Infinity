@@ -49,11 +49,12 @@ test('batch: evidência de presença lista todos os servidores e áudio honesto'
     srv_anidigital: { listed: true, audioPriority: 1 },
   };
   const evidence = batch.evidenceFromPresence(presence);
-  assert.deepEqual(evidence.servers, ['srv_byse', 'srv_mixdrop', 'srv_saimo_hls', 'srv_vidara', 'srv_lulu', 'srv_vip', 'srv_anidigital']);
+  // srv_lulu presente na entrada mas fora da lista: servidor removido.
+  assert.deepEqual(evidence.servers, ['srv_byse', 'srv_mixdrop', 'srv_saimo_hls', 'srv_vidara', 'srv_vip', 'srv_anidigital']);
   assert.equal(evidence.audio, 'dub'); // dub vence sub/desconhecido
 
   // Só legendado conhecido -> sub; só desconhecido -> null (nunca inventa).
-  assert.equal(batch.evidenceFromPresence({ srv_lulu: { listed: true, audioPriority: 2 } }).audio, 'sub');
+  assert.equal(batch.evidenceFromPresence({ srv_byse: { listed: true, audioPriority: 2 } }).audio, 'sub');
   assert.equal(batch.evidenceFromPresence({ srv_vidara: { listed: true, audioPriority: 1 } }).audio, null);
   assert.deepEqual(batch.evidenceFromPresence(null), { servers: [], audio: null });
 });

@@ -2024,13 +2024,33 @@ export function markDownloadIncompatible(id: string): void {
  */
 const subtitleAutoRetryAttempted = new Set<string>();
 
+export const DOWNLOAD_EXPIRY_DAYS = 30;
+export const DOWNLOAD_EXPIRY_MS = DOWNLOAD_EXPIRY_DAYS * 24 * 60 * 60 * 1000;
+/** Vencimento automático: 30 dias da data do download. Sem data
+ *  válida (legado) não inventa vencimento nem apaga no escuro. */
+export function downloadExpiresAt(item: { timestamp?: number }): number | null {
+  const ts = Number(item?.timestamp);
+  return Number.isFinite(ts) && ts > 0 ? ts + DOWNLOAD_EXPIRY_MS : null;
+}
+export function isDownloadExpired(item: { timestamp?: number }, now = Date.now()): boolean {
+  const exp = downloadExpiresAt(item);
+  return exp !== null && now >= exp;
+}
+
 export function reconcileInterruptedDownloads(): DownloadHistoryItem[] {
   try {
     const history = getDownloadHistory();
     const activeIds = [...activeDownloads.values()]
       .filter((d) => d.status === "queued" || d.status === "retrying" || d.status === "starting" || d.status === "downloading")
       .map((d) => d.id);
-    let reconciled = reconcileDownloadItems(history, activeIds, Capacitor.isNativePlatform());
+    // Vencimento automático de 30 dias: apaga arquivo+registro dos
+    // vencidos (ativo/tocando fica p/ próxima varredura).
+    const expiredIds = history
+      .filter((item) => !activeIds.includes(item.id) && isDownloadExpired(item))
+      .map((item) => item.id);
+    const removedExpired = new Set(expiredIds.filter((id) => removeDownloadFromHistory(id, { manual: false })));
+    const aliveHistory = history.filter((item) => !removedExpired.has(item.id));
+    let reconciled = reconcileDownloadItems(aliveHistory, activeIds, Capacitor.isNativePlatform());
     // Item 33: download pronto cuja busca de legenda foi interrompida
     // (pending de app fechado, ou legado sem estado) vira "missing"
     // sinalizado no card — nunca "pronto" mudo sem legenda.
@@ -2045,7 +2065,7 @@ export function reconcileInterruptedDownloads(): DownloadHistoryItem[] {
       }
       return item;
     });
-    const changed = reconciled.some((item, i) => item !== history[i]);
+    const changed = removedExpired.size > 0 || reconciled.length !== history.length || reconciled.some((item, i) => item !== aliveHistory[i]);
     if (changed) {
       safeLocalStorage.setItem(DOWNLOAD_HISTORY_STORAGE_KEY, JSON.stringify(reconciled));
       window.dispatchEvent(new CustomEvent("playinfinity:downloads_updated", { detail: reconciled }));

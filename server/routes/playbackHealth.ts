@@ -9,7 +9,7 @@ import { createPlaybackHealthCache, probeHealthMedia, readHealthPrefix, lookupFa
 import { createSharedFileCache } from '../services/sharedFileCache';
 import { cleanCatalogFileId } from '../utils/encontreiParsing';
 
-const providers = new Set(['srv_streamtape', 'srv_mixdrop', 'srv_watchplay', 'srv_vip','srv_byse', 'srv_saimo', 'srv_saimo_hls', 'srv_saimo_mp4', 'srv_anidigital', 'srv_vidara', 'srv_lulu']);
+const providers = new Set(['srv_streamtape', 'srv_mixdrop', 'srv_watchplay', 'srv_vip','srv_byse', 'srv_saimo', 'srv_saimo_hls', 'srv_saimo_mp4', 'srv_anidigital', 'srv_vidara']);
 const check = createPlaybackHealthCache();
 const router = Router();
 

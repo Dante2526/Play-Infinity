@@ -205,7 +205,8 @@ const STREAM_USER_AGENT =
 
 function parseQuery(req: Request) {
   const rawProvider = String(req.query.provider || "vidara").toLowerCase();
-  const provider: StreamberryProvider = rawProvider === "lulu" ? "lulu" : "vidara";
+  const provider: StreamberryProvider = "vidara"; // Lulu removido 2026-12-29
+  const removedProvider = rawProvider === "lulu";
   const rawType = String(req.query.type || "movie").toLowerCase();
   const type: "movie" | "tv" = rawType === "tv" || rawType === "series" ? "tv" : "movie";
   const id = String(req.query.id || req.query.tmdb_id || "").trim().slice(0, 24);
@@ -220,7 +221,7 @@ function parseQuery(req: Request) {
       : undefined;
   const initialTime = Math.max(0, Math.floor(Number(req.query.t) || 0));
   const force = req.query.refresh === "1" || req.query.force === "1";
-  return { provider, id, type, name, season, episode, initialTime, force };
+  return { provider, removedProvider, id, type, name, season, episode, initialTime, force };
 }
 
 function buildSignedHlsUrl(targetUrl: string, referer?: string): string {
@@ -235,6 +236,7 @@ function buildSignedHlsUrl(targetUrl: string, referer?: string): string {
 streamberryRouter.get("/api/streamberry-lookup", async (req: Request, res: Response) => {
   res.setHeader("Cache-Control", "no-store");
   const params = parseQuery(req);
+  if (params.removedProvider) return res.status(200).json({ available: false, provider: "lulu", reason: "removed" });
   if (!params.name) {
     return res.status(400).json({ available: false, error: "Título obrigatório" });
   }
@@ -281,7 +283,8 @@ streamberryRouter.get("/api/streamberry-proxy-iframe", async (req: Request, res:
   res.setHeader("Content-Type", "text/html; charset=utf-8");
   res.setHeader("Cache-Control", "no-store");
   const params = parseQuery(req);
-  const label = params.provider === "lulu" ? "Lulu HD" : "Vidara HD";
+  const label = "Vidara HD";
+  if (params.removedProvider) return res.status(502).send(buildSilentPlayerErrorPage({ reason: "Lulu removido" }));
   if (!params.name) {
     return res.status(400).send(buildSilentPlayerErrorPage({ reason: `${label}: título ausente` }));
   }
@@ -297,13 +300,6 @@ streamberryRouter.get("/api/streamberry-proxy-iframe", async (req: Request, res:
     return res.status(502).send(buildSilentPlayerErrorPage({ reason: `${label}: erro ao carregar stream` }));
   }
 });
-
-const STREAMBERRY_KEY_CACHE_TTL_MS = 10 * 60 * 1000;
-const streamberryKeyCache = new Map<string, { body: Buffer; ct: string; expiresAt: number }>();
-
-function isStreamberryKeyUrl(url: string): boolean {
-  return /(?:^|\/)[^/]*\.key(\?|$)/i.test(url);
-}
 
 streamberryRouter.get("/api/streamberry-hls", async (req: Request, res: Response) => {
   const targetUrl = String(req.query.u || "");
@@ -330,22 +326,6 @@ streamberryRouter.get("/api/streamberry-hls", async (req: Request, res: Response
     }
   } catch {
     return res.status(400).send("URL inválida");
-  }
-
-  const isKeyRequest = isStreamberryKeyUrl(targetUrl);
-  if (isKeyRequest) {
-    const cachedKey = streamberryKeyCache.get(targetUrl);
-    if (cachedKey && cachedKey.expiresAt > Date.now()) {
-      res.status(200);
-      res.setHeader("Access-Control-Allow-Origin", "*");
-      res.setHeader("Content-Type", cachedKey.ct);
-      const cachedKeyHeaders = proxyMediaCacheHeaders({ status: 200, requestedRange: undefined, publicMaxAge: 300 });
-      res.setHeader("Cache-Control", cachedKeyHeaders.cacheControl);
-      if (cachedKeyHeaders.vary) res.setHeader("Vary", cachedKeyHeaders.vary);
-      res.setHeader("Content-Length", String(cachedKey.body.byteLength));
-      return res.end(cachedKey.body);
-    }
-    if (cachedKey) streamberryKeyCache.delete(targetUrl);
   }
 
   const controller = new AbortController();
@@ -592,57 +572,17 @@ streamberryRouter.get("/api/streamberry-hls", async (req: Request, res: Response
     }
     res.status(framing.status);
     res.setHeader("Access-Control-Allow-Origin", "*");
-    res.setHeader("X-Accel-Buffering", "no");
     const mediaCache = proxyMediaCacheHeaders({ status: framing.status, requestedRange: streamberryUpstreamRangeHeader(targetUrl, clientRange), publicMaxAge: 300 });
     res.setHeader("Cache-Control", mediaCache.cacheControl);
     if (mediaCache.vary) res.setHeader("Vary", mediaCache.vary);
     res.setHeader("Accept-Ranges", "bytes");
     // CDN mascara TS como text/css ou image/* (vira mp2t), mas .m4s/.aac/
     // .vtt mantêm o tipo real pela extensão.
-    const resolvedCt = resolveStreamberrySegmentContentType(finalUrl, ct);
-    res.setHeader("Content-Type", resolvedCt);
+    res.setHeader("Content-Type", resolveStreamberrySegmentContentType(finalUrl, ct));
     if (framing.contentLength !== null) {
       res.setHeader("Content-Length", String(framing.contentLength));
     }
     if (framing.contentRange) res.setHeader("Content-Range", framing.contentRange);
-
-    // Chave AES-128 pequena (16–64 bytes): cacheia em memória por 10 min
-    // para evitar pagar ~2,4s de RTT de novo na retomada/reabertura do Lulu HD.
-    if (isKeyRequest && framing.status === 200 && firstChunk && firstChunk.byteLength <= 64) {
-      const keyChunks: Buffer[] = [firstChunk];
-      let keyLen = firstChunk.byteLength;
-      let keyOverflow = false;
-      for (;;) {
-        const next = await nextChunkWithIdleTimeout(iterator, SEGMENT_IDLE_TIMEOUT_MS, stall);
-        if (next.done) break;
-        const chunk = Buffer.from(next.value as any);
-        keyLen += chunk.byteLength;
-        keyChunks.push(chunk);
-        if (keyLen > 64) { keyOverflow = true; break; }
-      }
-      const keyBuf = Buffer.concat(keyChunks);
-      if (!keyOverflow && framing.expectedBytes !== null && keyBuf.byteLength < framing.expectedBytes) {
-        invalidateStreamberryDeadMedia(404, targetUrl);
-        stall();
-        if (!res.writableEnded) res.destroy();
-        return;
-      }
-      if (!keyOverflow && keyBuf.byteLength > 0) {
-        if (streamberryKeyCache.size >= 200) {
-          const oldest = streamberryKeyCache.keys().next().value;
-          if (oldest !== undefined) streamberryKeyCache.delete(oldest);
-        }
-        streamberryKeyCache.set(targetUrl, { body: keyBuf, ct: resolvedCt, expiresAt: Date.now() + STREAMBERRY_KEY_CACHE_TTL_MS });
-        return res.end(keyBuf);
-      }
-      if (!await writeChunkRespectingBackpressure(res, keyBuf)) { stall(); return; }
-      for (;;) {
-        const next = await nextChunkWithIdleTimeout(iterator, SEGMENT_IDLE_TIMEOUT_MS, stall);
-        if (next.done) break;
-        if (!await writeChunkRespectingBackpressure(res, Buffer.from(next.value as any))) { stall(); return; }
-      }
-      return res.end();
-    }
 
     // Contagem contra o prometido: excedente corta, EOF curto destrói
     // (nunca end() fingindo corpo completo) e derruba a resolução

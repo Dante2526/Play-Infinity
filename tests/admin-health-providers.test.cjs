@@ -168,7 +168,7 @@ async function mockFetch(url, options = {}) {
             : { state: 'available', reason: 'media_verified', audio: 'dub' };
       return new Response(JSON.stringify({ servers: { [server]: verdict } }), { status: 200, headers: { 'content-type': 'application/json' } });
     }
-    if (streamberryLookupBroken && (server === 'srv_lulu' || server === 'srv_vidara')) {
+    if (streamberryLookupBroken && server === 'srv_vidara') {
       return new Response(JSON.stringify({ servers: { [server]: { state: 'unknown', reason: 'upstream_502' } } }), { status: 200, headers: { 'content-type': 'application/json' } });
     }
     return new Response(JSON.stringify({ servers: { [server]: { state: 'available', reason: 'media_verified', audio: 'dub' } } }), { status: 200, headers: { 'content-type': 'application/json' } });
@@ -271,13 +271,12 @@ test('health-check cobre catálogos, servidores de vídeo individuais e APIs com
     'Byse': 'server',
     'VIP Player': 'server',
     'Watchplayer': 'server',
-    'Streamberry (Vidara/Lulu)': 'server',
+    'Streamberry (Vidara)': 'server',
     'TMDB API': 'api',
     // Novos servidores de playback (endpoints de lookup homologados)
     'Saimo (lookup)': 'playback',
     'AnimesDigital (lookup)': 'playback',
     'Vidara HD (lookup)': 'playback',
-    'Lulu HD (lookup)': 'playback',
   };
   assert.deepEqual(results.map(r => r.name).sort(), Object.keys(expected).sort());
   // Verde por categoria: card de catálogo/site fica ONLINE quando o site
@@ -285,9 +284,9 @@ test('health-check cobre catálogos, servidores de vídeo individuais e APIs com
   // idem; servidor de vídeo só com prova de reprodução de título real.
   const provenOnline = new Set([
     'Catálogo Encontrei.me', 'Catálogo Vizer', 'Catálogo Saimo TV', 'Catálogo AnimesDigital', 'Catálogo HQ Now', 'TMDB API',
-    'Saimo (lookup)', 'AnimesDigital (lookup)', 'Vidara HD (lookup)', 'Lulu HD (lookup)',
+    'Saimo (lookup)', 'AnimesDigital (lookup)', 'Vidara HD (lookup)',
     // Servidores individuais provam com título real (Rauls/Duna), não homepage.
-    'MixDrop', 'Streamtape', 'Byse', 'VIP Player', 'Watchplayer', 'Streamberry (Vidara/Lulu)',
+    'MixDrop', 'Streamtape', 'Byse', 'VIP Player', 'Watchplayer', 'Streamberry (Vidara)',
   ]);
   for (const [name, category] of Object.entries(expected)) {
     assert.equal(byName[name].category, category, `${name} deveria ser category=${category}`);
@@ -376,7 +375,7 @@ test('lookup HTTP 200 com available=false é SEM_FONTE no monitor (não OFFLINE 
   try {
     const results = await getResults(true);
     const byName = Object.fromEntries(results.map(r => [r.name, r]));
-    for (const name of ['Saimo (lookup)', 'AnimesDigital (lookup)', 'Vidara HD (lookup)', 'Lulu HD (lookup)']) {
+    for (const name of ['Saimo (lookup)', 'AnimesDigital (lookup)', 'Vidara HD (lookup)']) {
       assert.equal(byName[name].status, 'SEM_FONTE', `${name} sem fonte pro título de teste deveria estar SEM_FONTE`);
       assert.equal(byName[name].statusCode, 200);
       assert.ok(!byName[name].error, `${name} SEM_FONTE não deveria ter error`);
@@ -401,8 +400,10 @@ test('lookup HTTP 200 com available=false é SEM_FONTE no monitor (não OFFLINE 
     assert.ok(!fetchLog.some(u => u.includes('/api/anidigital-lookup') && u.includes('tmdb_id=37854') && u.includes('e=1&')), 'Ani não deveria testar One Piece S1E1 (sem fonte no provedor)');
     assert.ok(fetchLog.some(u => u.includes('/api/anidigital-lookup') && u.includes('tmdb_id=12971')), 'Ani deveria sondar o reserva Dragon Ball Z quando o primário não tem fonte');
     assert.match(byName['AnimesDigital (lookup)'].note, /One Piece Ep\. 324 \/ Dragon Ball Z S1E1/);
-    // Vidara/Lulu testam Rauls S1E1 (fonte real), não o filme 278.
-    for (const provider of ['vidara', 'lulu']) {
+    // Vidara testa Rauls S1E1 (fonte real), não o filme 278.
+    // Lulu foi removido (origem 521): nenhum lookup provider=lulu.
+    assert.ok(!fetchLog.some(u => u.includes('provider=lulu')), 'Lulu removido não é sondado');
+    for (const provider of ['vidara']) {
       assert.ok(
         fetchLog.some(u => u.includes('/api/streamberry-lookup') && u.includes(`provider=${provider}`) && u.includes('id=336108') && u.includes('name=Rauls')),
         `${provider} deveria testar Rauls 336108 S1E1`
@@ -418,29 +419,28 @@ test('lookup Streamberry em erro de verdade (502) é OFFLINE, sem derrubar os de
   try {
     const results = await getResults(true);
     const byName = Object.fromEntries(results.map(r => [r.name, r]));
-    for (const name of ['Vidara HD (lookup)', 'Lulu HD (lookup)']) {
+    for (const name of ['Vidara HD (lookup)']) {
       assert.equal(byName[name].status, 'OFFLINE');
       assert.equal(byName[name].statusCode, 502);
     }
-    assert.equal(byName['Streamberry (Vidara/Lulu)'].status, 'NAO_CONFIRMADO');
-    assert.match(byName['Streamberry (Vidara/Lulu)'].note, /Prova inconclusiva/);
+    assert.equal(byName['Streamberry (Vidara)'].status, 'NAO_CONFIRMADO');
+    assert.match(byName['Streamberry (Vidara)'].note, /Prova inconclusiva/);
     assert.equal(byName['MixDrop'].status, 'ONLINE');
   } finally {
     streamberryLookupBroken = false;
   }
 });
 
-test('probe Vidara/Lulu usa cache do monitor (verde confirmado, sem martelar upstream)', async () => {
+test('probe Vidara usa cache do monitor (verde confirmado, sem martelar upstream)', async () => {
   // Primeira chamada fresh confirma e cacheia; a segunda, sem fresh,
   // responde do cache com a idade na nota e sem novo lookup Streamberry.
   const first = Object.fromEntries((await getResults(true)).map(r => [r.name, r]));
   assert.equal(first['Vidara HD (lookup)'].status, 'ONLINE');
-  assert.equal(first['Lulu HD (lookup)'].status, 'ONLINE');
   const lookupsBefore = fetchLog.filter(u => u.includes('/api/streamberry-lookup')).length;
   const second = Object.fromEntries((await getResults()).map(r => [r.name, r]));
   const lookupsAfter = fetchLog.filter(u => u.includes('/api/streamberry-lookup')).length;
-  assert.equal(lookupsAfter, lookupsBefore, 'segunda abertura não deveria re-sondar Vidara/Lulu');
-  for (const name of ['Vidara HD (lookup)', 'Lulu HD (lookup)']) {
+  assert.equal(lookupsAfter, lookupsBefore, 'segunda abertura não deveria re-sondar Vidara');
+  for (const name of ['Vidara HD (lookup)']) {
     assert.equal(second[name].status, 'ONLINE');
     assert.match(second[name].note, /cache do monitor/);
   }
@@ -514,12 +514,12 @@ test('AnimesDigital: erro no primário NÃO é mascarado pelo título reserva', 
   }
 });
 
-test('Vidara/Lulu: primário sem fonte cai pro reserva Rauls S1E2 comprovado e fica ONLINE', async () => {
+test('Vidara: primário sem fonte cai pro reserva Rauls S1E2 comprovado e fica ONLINE', async () => {
   streamberryLookupMode = 'primary_no_source';
   try {
     const results = await getResults(true);
     const byName = Object.fromEntries(results.map(r => [r.name, r]));
-    for (const name of ['Vidara HD (lookup)', 'Lulu HD (lookup)']) {
+    for (const name of ['Vidara HD (lookup)']) {
       assert.equal(byName[name].status, 'ONLINE', `${name} deveria provar pelo reserva`);
       assert.match(byName[name].note, /Rauls S1E2 dublado com mídia verificada \(título reserva — Rauls S1E1 sem fonte neste probe\)/);
     }
@@ -528,12 +528,12 @@ test('Vidara/Lulu: primário sem fonte cai pro reserva Rauls S1E2 comprovado e f
   }
 });
 
-test('Vidara/Lulu: falha transitória de extração é NAO_CONFIRMADO, nunca SEM_FONTE', async () => {
+test('Vidara: falha transitória de extração é NAO_CONFIRMADO, nunca SEM_FONTE', async () => {
   streamberryLookupMode = 'transient';
   try {
     const results = await getResults(true);
     const byName = Object.fromEntries(results.map(r => [r.name, r]));
-    for (const name of ['Vidara HD (lookup)', 'Lulu HD (lookup)']) {
+    for (const name of ['Vidara HD (lookup)']) {
       assert.equal(byName[name].status, 'NAO_CONFIRMADO', `${name} transitório não é título sem fonte`);
       assert.match(byName[name].note, /falha transitória/);
       assert.match(byName[name].note, /Rauls S1E1 \/ Rauls S1E2/);
@@ -544,13 +544,13 @@ test('Vidara/Lulu: falha transitória de extração é NAO_CONFIRMADO, nunca SEM
   }
 });
 
-test('Vidara/Lulu: 429 é NAO_CONFIRMADO e não sonda o reserva no mesmo provedor', async () => {
+test('Vidara: 429 é NAO_CONFIRMADO e não sonda o reserva no mesmo provedor', async () => {
   streamberryLookupMode = 'rate_limited';
   const reserveBefore = fetchLog.filter(u => u.includes('/api/streamberry-lookup') && u.includes('e=2')).length;
   try {
     const results = await getResults(true);
     const byName = Object.fromEntries(results.map(r => [r.name, r]));
-    for (const name of ['Vidara HD (lookup)', 'Lulu HD (lookup)']) {
+    for (const name of ['Vidara HD (lookup)']) {
       assert.equal(byName[name].status, 'NAO_CONFIRMADO');
       assert.match(byName[name].note, /429/);
     }

@@ -59,14 +59,16 @@ test('application-level JSON redirect to a configured domain is followed and rem
   assert.equal(api.getVizerWorkingDomain(), 'https://www.vizer.city');
   assert.deepEqual(calls, ['https://www.vizer.golf/series/online/', 'https://www.vizer.city/series/online/']);
 });
-test('application-level JSON redirect to an unconfigured domain is detected, never contacted', async () => {
+test('application-level JSON redirect to an unproven candidate is detected, validated and not adopted', async () => {
   const calls = [];
   global.fetch = async raw => { calls.push(raw); return Response.json({ redirect: 'https://www.vizer.example/series/online/', message: '' }); };
   const result = await api.checkVizerHealth();
   assert.equal(result.status, 'OFFLINE');
   assert.equal(result.detectedNewDomain, 'https://www.vizer.example');
-  assert.equal(calls.length, api.VIZER_DOMAINS.length);
-  assert.ok(calls.every(raw => !raw.includes('vizer.example')));
+  // Candidato da família é contactado só pra validação (listagem+busca);
+  // sem prova, não é adotado nem vira preferido.
+  assert.deepEqual(api.getAdoptedVizerDomains(), []);
+  assert.equal(api.getVizerWorkingDomain(), null);
 });
 test('HTTP 200 login, challenge or parked pages do not count as an available catalogue', async () => {
   for (const html of ['<title>Log In</title>' + listing, '<title>Just a moment...</title>' + listing, '<title>Domain for sale</title>']) {
@@ -79,7 +81,7 @@ test('an unrelated redirect is never contacted or remembered', async () => {
   const calls = [];
   global.fetch = async raw => { calls.push(raw); return new Response(null, { status: 302, headers: { location: 'https://unrelated.invalid/private?token=secret' } }); };
   const result = await api.checkVizerHealth();
-  assert.equal(result.status, 'OFFLINE'); assert.match(result.error, /domínio não configurado/);
+  assert.equal(result.status, 'OFFLINE'); assert.match(result.error, /domínio não validado/);
   assert.equal(calls.length, api.VIZER_DOMAINS.length); assert.ok(calls.every(raw => !raw.includes('unrelated')));
   api.rememberVizerDomain('https://unrelated.invalid'); assert.equal(api.getVizerWorkingDomain(), null);
   assert.doesNotMatch(JSON.stringify(result), /secret|private/);
@@ -217,7 +219,7 @@ test('domínio novo detectado não é apagado pelo timeout dos demais', async ()
     const result = await api.checkVizerHealth({ timeoutMs: 300, phaseTimeoutMs: 40 });
     assert.equal(result.status, 'OFFLINE');
     assert.equal(result.detectedNewDomain, 'https://www.vizer.example');
-    assert.match(result.error, /domínio não configurado/);
+    assert.match(result.error, /domínio não validado/);
     assert.equal(result.statusCode, 0);
   } finally { clearInterval(keepAlive); }
 });

@@ -154,14 +154,14 @@ test('reserva: startupOrder mantém listados primeiro e reservas na ordem origin
 });
 
 test('reserva sondada em paralelo: listado dublado unavailable + reserva available seleciona a reserva na abertura',async()=>{
- const reserveInput={...input,keys:['srv_mixdrop','srv_streamtape','srv_vidara','srv_lulu','srv_anidigital']};
+ const reserveInput={...input,keys:['srv_mixdrop','srv_streamtape','srv_vidara','srv_vip','srv_anidigital']};
  const f=fixture(
   {srv_mixdrop:{listed:true,warm:false,audioPriority:0},srv_streamtape:{listed:true,warm:false,audioPriority:0}},
-  {srv_mixdrop:{state:'unavailable'},srv_streamtape:{state:'unavailable'},srv_vidara:{state:'available'},srv_lulu:{state:'available'}}
+  {srv_mixdrop:{state:'unavailable'},srv_streamtape:{state:'unavailable'},srv_vidara:{state:'available'},srv_vip:{state:'available'}}
  );
  const p=await api.preparePlaybackStartup(reserveInput,new AbortController().signal,()=>{},f.fetch);
  const probed=f.calls.slice(1).map(x=>x.searchParams.get('servers'));
- assert.deepEqual(probed,['srv_mixdrop','srv_streamtape','srv_vidara','srv_lulu'],'2 primários + 2 reservas em paralelo; a 3ª reserva não é sondada');
+ assert.deepEqual(probed,['srv_mixdrop','srv_streamtape','srv_vidara','srv_vip'],'2 primários + 2 reservas em paralelo; a 3ª reserva não é sondada');
  assert.equal(p.selected,'srv_vidara','reserva available assume sem esperar watchdog');
  assert.ok(!p.candidates.includes('srv_anidigital'),'reserva NÃO sondada não entra nos candidates/cascata (só via expansão sondada)');
 });
@@ -191,15 +191,15 @@ test('sem reserva: WatchPlay listado é reserva sem slot garantido de probe (reb
 });
 
 test('família Saimo conta como 1 slot de probe: HLS+MP4 não expulsam os recentes',async()=>{
- const saimoInput={...input,keys:['srv_saimo_hls','srv_saimo_mp4','srv_vidara','srv_lulu','srv_mixdrop']};
+ const saimoInput={...input,keys:['srv_saimo_hls','srv_saimo_mp4','srv_vidara','srv_vip','srv_mixdrop']};
  const listedDub={listed:true,warm:true,audioPriority:0};
  const f=fixture(
-  {srv_saimo_hls:listedDub,srv_saimo_mp4:listedDub,srv_vidara:listedDub,srv_lulu:listedDub,srv_mixdrop:listedDub},
-  {srv_saimo_hls:{state:'available'},srv_vidara:{state:'available'},srv_lulu:{state:'available'}}
+  {srv_saimo_hls:listedDub,srv_saimo_mp4:listedDub,srv_vidara:listedDub,srv_vip:listedDub,srv_mixdrop:listedDub},
+  {srv_saimo_hls:{state:'available'},srv_vidara:{state:'available'},srv_vip:{state:'available'}}
  );
  const p=await api.preparePlaybackStartup(saimoInput,new AbortController().signal,()=>{},f.fetch);
  const probed=f.calls.slice(1).map(x=>x.searchParams.get('servers'));
- assert.deepEqual(probed,['srv_saimo_hls','srv_vidara','srv_lulu'],'só 1 variante Saimo sondada; recentes ganham os slots');
+ assert.deepEqual(probed,['srv_saimo_hls','srv_vidara','srv_vip'],'só 1 variante Saimo sondada; recentes ganham os slots');
  assert.ok(p.candidates.includes('srv_saimo_mp4'),'MP4 continua nos candidates pro fallback');
  assert.equal(p.selected,'srv_saimo_hls');
  // Pura: preferência MP4 primeiro sonda MP4, não HLS.
@@ -501,8 +501,8 @@ test('legendado listado é último recurso: só seleciona com dublado indisponí
 });
 
 // --- Item 1: fast-path quente (candidates[0] listado+warm+dublado) ---
-test('fast-path quente: mixdrop/streamtape/vidara/lulu/vip abrem sem probe',async()=>{
- for(const key of ['srv_mixdrop','srv_streamtape','srv_vidara','srv_lulu','srv_vip']){
+test('fast-path quente: mixdrop/streamtape/vidara/vip abrem sem probe',async()=>{
+ for(const key of ['srv_mixdrop','srv_streamtape','srv_vidara','srv_vip']){
   const f=fixture({
    [key]:{listed:true,warm:true,audioPriority:0},
    srv_saimo_mp4:{listed:true,warm:true,audioPriority:0},
@@ -514,6 +514,11 @@ test('fast-path quente: mixdrop/streamtape/vidara/lulu/vip abrem sem probe',asyn
   assert.equal(f.calls.length,1,`${key}: só candidates, nenhum probe`);
   assert.deepEqual(p.candidates,[key,'srv_saimo_mp4'],'listado segue no fallback; reserva sem prova fora');
  }
+ // Lulu removido: mesmo listado+warm+dublado não abre nem é sondado.
+ const f=fixture({srv_lulu:{listed:true,warm:true,audioPriority:0},srv_saimo_mp4:{listed:true,warm:true,audioPriority:0}},{srv_saimo_mp4:{state:'available'}});
+ const p=await api.preparePlaybackStartup({...input,keys:['srv_lulu','srv_saimo_mp4']},new AbortController().signal,()=>{},f.fetch);
+ assert.equal(p.selected,'srv_saimo_mp4','Lulu removido não seleciona');
+ assert.ok(!f.calls.some(x=>x.searchParams.get('servers')==='srv_lulu'),'Lulu removido não é sondado');
 });
 
 test('fast-path quente exige listed+warm+audio0 e exclui saimo/anidigital/watch',async()=>{

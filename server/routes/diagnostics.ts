@@ -56,6 +56,7 @@ const speedtestLimiter = rateLimit({
       });
 
       if (!response.ok) {
+        try { await response.body?.cancel(); } catch {}
         return res.status(response.status).json({
           success: false,
           error: `Erro ao acessar o site: status ${response.status}`,
@@ -312,7 +313,7 @@ const speedtestLimiter = rateLimit({
         signal: controller.signal,
         headers
       });
-      if (!searchRes.ok) { clearTimeout(timeout); return null; }
+      if (!searchRes.ok) { clearTimeout(timeout); try { await searchRes.body?.cancel(); } catch {} return null; }
       const { text: searchHtml } = await readTextWithCap(searchRes, 2 * 1024 * 1024);
       clearTimeout(timeout);
 
@@ -347,7 +348,7 @@ const speedtestLimiter = rateLimit({
           "Referer": "https://animesonlinecc.to/"
         }
       });
-      if (!animePageRes.ok) return null;
+      if (!animePageRes.ok) { try { await animePageRes.body?.cancel(); } catch {} return null; }
       const { text: animeHtml } = await readTextWithCap(animePageRes, 2 * 1024 * 1024);
 
       const epMatches = [...animeHtml.matchAll(/href=["'](https:\/\/animesonlinecc\.to\/episodio\/[^"']+)["']/g)].map(m => m[1]);
@@ -368,7 +369,7 @@ const speedtestLimiter = rateLimit({
           "Referer": targetAnime
         }
       });
-      if (!epPageRes.ok) return null;
+      if (!epPageRes.ok) { try { await epPageRes.body?.cancel(); } catch {} return null; }
       const { text: epHtml } = await readTextWithCap(epPageRes, 2 * 1024 * 1024);
 
       const iframeMatch = epHtml.match(/<iframe[^>]*src=["'](https:\/\/www\.blogger\.com\/video\.g\?token=[^"']+)["']/i);
@@ -585,7 +586,7 @@ const speedtestLimiter = rateLimit({
         headers: VIXSRC_HEADERS,
         signal: controller.signal
       });
-      if (!apiRes.ok) { clearTimeout(timeout); return null; }
+      if (!apiRes.ok) { clearTimeout(timeout); try { await apiRes.body?.cancel(); } catch {} return null; }
       const apiData: any = await readJsonWithCap(apiRes, 1024 * 1024);
       clearTimeout(timeout);
       if (!apiData?.src) return null;
@@ -593,7 +594,7 @@ const speedtestLimiter = rateLimit({
       const embedPageRes = await fetch(BASE_URL + apiData.src, { signal: AbortSignal.timeout(15000),
         headers: { ...VIXSRC_HEADERS, Accept: 'text/html' }
       });
-      if (!embedPageRes.ok) return null;
+      if (!embedPageRes.ok) { try { await embedPageRes.body?.cancel(); } catch {} return null; }
       const { text: html } = await readTextWithCap(embedPageRes, 2 * 1024 * 1024);
 
       const token = html.match(/token["']\s*:\s*["']([^"']+)/)?.[1];

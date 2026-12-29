@@ -66,7 +66,7 @@ test('buildPlayerServers série não-anime: ordem e prioridade originais', () =>
   // Seriesflix/vidsrc (blacklist) fora da lista.
   assert.deepEqual(keysOf(list), [
     'srv_byse', 'srv_saimo_hls', 'srv_saimo_mp4', 'srv_streamtape',
-    'srv_mixdrop', 'srv_vip', 'srv_vidara', 'srv_lulu', 'srv_watchplay',
+    'srv_mixdrop', 'srv_vip', 'srv_vidara', 'srv_watchplay', // Lulu removido 2026-12-29 (origem 521)
   ]);
   assert.equal(byKey(list, 'srv_streamtape').internalOnly, true);
   assert.equal(byKey(list, 'srv_byse').internalOnly, undefined);
@@ -105,7 +105,7 @@ test('buildPlayerServers filme: sem Seriesflix, ordem original', () => {
   const list = buildPlayerServers(baseOptions({ isSeries: false }).options);
   assert.deepEqual(keysOf(list), [
     'srv_byse', 'srv_saimo_hls', 'srv_saimo_mp4', 'srv_streamtape',
-    'srv_mixdrop', 'srv_vip', 'srv_vidara', 'srv_lulu', 'srv_watchplay',
+    'srv_mixdrop', 'srv_vip', 'srv_vidara', 'srv_watchplay', // Lulu removido 2026-12-29 (origem 521)
   ]);
   // Filme: v2 sanitizado (consistente com o probe), não mais v1 direto.
   const watchMovie = byKey(list, 'srv_watchplay').buildUrl('12345');

@@ -69,7 +69,7 @@ export interface BatchConfirmedItem {
 /** Servidores conhecidos do seletor (mesmas chaves dos hints de presença). */
 export const BATCH_SERVER_KEYS = [
   "srv_byse", "srv_mixdrop", "srv_streamtape", "srv_saimo", "srv_saimo_hls",
-  "srv_saimo_mp4", "srv_vidara", "srv_lulu", "srv_vip", "srv_watchplay",
+  "srv_saimo_mp4", "srv_vidara", "srv_vip", "srv_watchplay",
   "srv_anidigital",
 ] as const;
 

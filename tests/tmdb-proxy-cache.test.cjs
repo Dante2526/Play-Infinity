@@ -299,16 +299,19 @@ test('Google TMDB: refresh em background tem teto de concorrência sem consumir 
       fetchedAt: Date.now() - 16 * 60 * 1000,
     });
   }
-  upstreamDelayMs = 150;
+  // Delay generoso: o teto é de concorrência, não de total na janela —
+  // com upstream rápido e a suíte cheia, as 8 requisições se espalham,
+  // um slot libera e um 4º refresh entra legitimamente (flake v186).
+  upstreamDelayMs = 600;
   upstreamBody = { page: 1, results: [{ id: 2, title: 'Novo' }] };
   await Promise.all(keys.map(key => fetch(`${base}/api/tmdb/${key}`).then(r => r.json())));
   assert.ok(upstreamCalls.length <= 3, `no máximo 3 refresh simultâneos (foram ${upstreamCalls.length})`);
-  await new Promise(resolve => setTimeout(resolve, 300));
+  await new Promise(resolve => setTimeout(resolve, 800));
   const firstBatch = upstreamCalls.length;
   await Promise.all(keys.map(key => fetch(`${base}/api/tmdb/${key}`).then(r => r.json())));
   assert.ok(upstreamCalls.length - firstBatch <= 3, 'segunda leva também respeita o teto');
   assert.ok(upstreamCalls.length > firstBatch, 'quem ficou de fora não consumiu throttle e tenta depois');
-  await new Promise(resolve => setTimeout(resolve, 300));
+  await new Promise(resolve => setTimeout(resolve, 800));
 });
 
 

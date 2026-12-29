@@ -329,7 +329,7 @@ export function buildPlayerServers({
 
   const streamberryTitle = title?.split(/\s*-\s*(?:T\d|Temporada|\d+ª\s*Temp)/i)[0].trim() || '';
 
-  // ── Streamberry: Vidara HD & Lulu HD (HLS 1080p • Skin Netflix • Sem Anúncios; áudio vem da evidência) ──
+  // ── Streamberry: Vidara HD (Lulu removido 2026-12-29, origem fora do ar) (HLS 1080p • Skin Netflix • Sem Anúncios; áudio vem da evidência) ──
   if (streamberryTitle.length >= 2 && !isAnimeMedia) {
     const makeStreamberryBuilder = (provider: 'vidara' | 'lulu') => (id: string, s?: number, e?: number) => {
       const epS = s ?? season ?? 1;
@@ -358,14 +358,6 @@ export function buildPlayerServers({
         badge: 'Vidara 1080p • Sem Anúncios',
         buildUrl: makeStreamberryBuilder('vidara'),
         isMatch: (u: string) => u.includes('/api/streamberry-proxy-iframe') && u.includes('provider=vidara'),
-      },
-      {
-        key: 'srv_lulu',
-        label: 'Lulu HD',
-        name: 'Lulu',
-        badge: 'Lulu 1080p • Sem Anúncios',
-        buildUrl: makeStreamberryBuilder('lulu'),
-        isMatch: (u: string) => u.includes('/api/streamberry-proxy-iframe') && u.includes('provider=lulu'),
       }
     );
   }

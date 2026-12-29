@@ -62,7 +62,8 @@ test('Sentinela: Vizer é warning de descoberta, Encontrei vazio é erro', () =>
   assert.match(src, /system:encontrei_catalog_empty/);
   assert.match(src, /Catálogo primário Encontrei está vazio/);
   assert.doesNotMatch(src, /level: isDomainChange \? "error"/);
-  assert.match(src, /só descoberta de estreia\/episódio fundo/);
+  assert.match(src, /só descoberta/);
+  assert.match(src, /validação automática/);
 });
 
 test('painel: card do Vizer declara papel de descoberta', () => {

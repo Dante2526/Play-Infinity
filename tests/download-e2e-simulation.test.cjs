@@ -248,7 +248,7 @@ test('estado honesto: retrying é espera própria, sem fila/Reproduzir falso', (
   const page = read('src/pages/DownloadsPage.tsx');
   assert.match(page, /d\.status === "retrying" \? d\.speed/,
     'badge diz a espera real, não "Aguardando na fila"');
-  assert.match(page, /item\.hasOfflineBlob \? "Reproduzir" : "Assistir online"/,
+  assert.match(page, /title=\{item\.hasOfflineBlob \? "Assistir offline" : "Assistir \(a cópia offline ainda não está pronta\)"\}/,
     'sem blob offline o botão não promete cópia pronta');
   assert.match(page, /waiting=\{itemActiveDownload\.status === "queued" \|\| itemActiveDownload\.status === "retrying"/,
     'barra sabe que está esperando, não transferindo');

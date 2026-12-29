@@ -2,7 +2,7 @@
  * Hints listed/dub sem rede nova (itens 1/2): presença registrada a partir de
  * evidência já paga (discovery Streamberry, probe de health) alimenta
  * getPlaybackCataloguePresence; AnimesDigital via payload do SQLite;
- * Vidara/Lulu extraídos dos players da discovery; transitório de lookup
+ * Vidara extraído dos players da discovery (Lulu removido); transitório de lookup
  * vira unknown, nunca unavailable.
  */
 const { test, before } = require('node:test');
@@ -29,17 +29,20 @@ before(async () => {
   api = compiled.exports;
 });
 
-test('presença registrada vira hint listed (Lulu/Watch/VIP via probe) sem rede', () => {
+test('presença registrada vira hint listed (Vidara/Watch via probe) sem rede', () => {
+  api.recordPlaybackPresence(990001, 1, 2, 'srv_vidara', { audioPriority: 0, warm: true });
   api.recordPlaybackPresence(990001, 1, 2, 'srv_lulu', { audioPriority: 0, warm: true });
   api.recordPlaybackPresence(990001, 1, 2, 'srv_watchplay', { audioPriority: 0 });
   const hints = api.getPlaybackCataloguePresence(990001, 1, 2);
-  assert.equal(hints.srv_lulu.listed, true);
-  assert.equal(hints.srv_lulu.audioPriority, 0, 'dublado PT-BR');
-  assert.equal(hints.srv_lulu.warm, true, 'mídia verificada por probe é warm de verdade');
+  assert.equal(hints.srv_vidara.listed, true);
+  assert.equal(hints.srv_vidara.audioPriority, 0, 'dublado PT-BR');
+  assert.equal(hints.srv_vidara.warm, true, 'mídia verificada por probe é warm de verdade');
   assert.equal(hints.srv_watchplay.listed, true);
   assert.equal(hints.srv_watchplay.warm, false, 'presença sem mídia verificada não é warm');
   // Outro episódio não herda a presença.
-  assert.equal(api.getPlaybackCataloguePresence(990001, 1, 3).srv_lulu, undefined);
+  assert.equal(api.getPlaybackCataloguePresence(990001, 1, 3).srv_vidara, undefined);
+  // Lulu removido: presença nunca registra, mesmo com evidência quente.
+  assert.equal(hints.srv_lulu, undefined);
   // Chave fora da allowlist/blacklist nunca registra.
   api.recordPlaybackPresence(990001, 1, 2, 'srv_superflix', { audioPriority: 0 });
   assert.equal(api.getPlaybackCataloguePresence(990001, 1, 2).srv_superflix, undefined);
@@ -66,7 +69,7 @@ test('presença registrada não sobrescreve fileIds de catálogo e só melhora �
   assert.equal(api.getPlaybackCataloguePresence(990003).srv_mixdrop.audioPriority, 0);
 });
 
-test('Vidara/Lulu extraídos dos players da discovery Streamberry (dub>unknown>leg)', () => {
+test('Vidara extraído dos players da discovery Streamberry (dub>unknown>leg); Lulu ignorado', () => {
   const hints = api.streamberryPresenceHints([
     { serverName: 'Vidara', embedUrl: 'https://czzbgnw.com/e/abc', audio: 'leg' },
     { serverName: 'Vidara', embedUrl: 'https://czzbgnw.com/e/def', audio: 'dub' },
@@ -75,8 +78,12 @@ test('Vidara/Lulu extraídos dos players da discovery Streamberry (dub>unknown>l
   ]);
   assert.deepEqual(hints, {
     srv_vidara: { audioPriority: 0 },
-    srv_lulu: { audioPriority: 1 },
-  }, 'desconhecido nunca é rotulado dublado; Byse não entra aqui');
+  }, 'Lulu removido não entra; Byse não entra aqui');
+  // Desconhecido nunca é rotulado dublado (prioridade 1, não 0).
+  assert.deepEqual(
+    api.streamberryPresenceHints([{ serverName: 'Vidara', embedUrl: 'https://czzbgnw.com/e/xyz', audio: 'unknown' }]),
+    { srv_vidara: { audioPriority: 1 } },
+  );
   assert.deepEqual(api.streamberryPresenceHints([]), {});
 });
 

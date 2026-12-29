@@ -2498,10 +2498,10 @@ export async function runSentinelCheck(forcePush = false, skipPush = false, manu
               id: vizerAlertId,
               category: "scraper",
               title: isDomainChange
-                ? `🌐 Vizer mudou de domínio${newDomain ? ` para ${newDomain}` : ""}!`
+                ? `🌐 Vizer redirecionou pra domínio não validado${newDomain ? `: ${newDomain}` : ""}`
                 : "⚠️ Catálogo do Vizer Inacessível!",
               message: isDomainChange
-                ? `O Vizer (só descoberta de estreia/episódio fundo) redirecionou para um novo domínio (${newDomain || "não homologado"}). O catálogo primário Encontrei não é afetado; estreia nova pode demorar a aparecer até atualizar.`
+                ? `O Vizer (só descoberta) redirecionou para ${newDomain || "um domínio novo"}, mas ele não passou na validação automática (listagem+busca) e não foi adotado. Migração válida é adotada sozinha, sem deploy; o catálogo primário Encontrei não é afetado.`
                 : `O Vizer (só descoberta) falhou em ${nextStreak} verificações seguidas (${vizerRes.error || "Offline"}). O catálogo primário Encontrei e o acervo local continuam operando normalmente.`,
               level: "warning",
               actionTab: "health",

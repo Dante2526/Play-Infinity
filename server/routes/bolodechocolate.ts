@@ -212,6 +212,7 @@ router.get("/api/bolodechocolate", async (req, res) => {
     });
 
     if (!upstream.ok) {
+      try { await upstream.body?.cancel(); } catch {}
       return res.status(502).json({ error: `bolodechocolate.fit retornou ${upstream.status}` });
     }
 

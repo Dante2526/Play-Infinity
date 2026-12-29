@@ -945,7 +945,7 @@ export function detectBalloonsFromPixels(
         for (let d = 1; d <= reach && !nearBorder; d += 1) {
           const probes: Array<[number, number]> = [
             [px - d, py], [px + d, py], [px, py - d], [px, py + d],
-            [px - d, py - d], [px + d, py - d], [px - d, py + d], [px - d, py + d],
+            [px - d, py - d], [px + d, py - d], [px - d, py + d], [px + d, py + d],
           ];
           for (const [qx, qy] of probes) {
             if (qx >= 0 && qx < width && qy >= 0 && qy < height && ringMask[qy * width + qx]) {

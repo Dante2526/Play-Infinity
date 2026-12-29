@@ -190,13 +190,13 @@ export function orderStartupCandidates(
   });
 }
 
-const PROBEABLE_SERVERS = ['srv_byse', 'srv_streamtape', 'srv_mixdrop', 'srv_watchplay', 'srv_vip', 'srv_saimo', 'srv_saimo_hls', 'srv_saimo_mp4', 'srv_anidigital', 'srv_vidara', 'srv_lulu'];
+const PROBEABLE_SERVERS = ['srv_byse', 'srv_streamtape', 'srv_mixdrop', 'srv_watchplay', 'srv_vip', 'srv_saimo', 'srv_saimo_hls', 'srv_saimo_mp4', 'srv_anidigital', 'srv_vidara'];
 // Recentes/sem catálogo clássico: quem os hints novos listam e que antes só
 // entravam como reserva — precisam de slot de probe garantido na abertura.
 // WatchPlay fora dos recentes: reserva não tem slot garantido de probe
 // na abertura (entra pela ordem da reserva, por último, se sobrar vaga
 // — ou pela expansão sondada do modal quando os elegíveis esgotam).
-const RECENT_SERVERS = new Set(['srv_anidigital', 'srv_vidara', 'srv_lulu', 'srv_vip']);
+const RECENT_SERVERS = new Set(['srv_anidigital', 'srv_vidara', 'srv_vip']);
 
 /**
  * Quem é sondado na abertura (máx. 4 em paralelo, mesmo deadline):
@@ -502,7 +502,7 @@ export async function preparePlaybackStartup(
   // dublado quente (dublado confirmado vence legendado de continuidade,
   // e no mesmo áudio a ordem já pôs a continuidade na frente).
   const FAST_WARM_DUBBED_KEYS = new Set([
-    'srv_mixdrop', 'srv_streamtape', 'srv_vidara', 'srv_lulu', 'srv_vip',
+    'srv_mixdrop', 'srv_streamtape', 'srv_vidara', 'srv_vip',
   ]);
   const fastWarmKey = candidates[0];
   if (

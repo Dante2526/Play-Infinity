@@ -263,6 +263,7 @@ async function tryFetchTracksFromOpenSubtitlesV3(
       headers: { "User-Agent": "Mozilla/5.0 (compatible; PlayInfinity/1.0)" },
     });
     if (!listRes.ok) {
+      try { await listRes.body?.cancel(); } catch {}
       if (state) state.transientFailure = true;
       return [];
     }
@@ -295,6 +296,7 @@ async function tryFetchTracksFromOpenSubtitlesV3(
             (!u.port || u.port === "443"),
         });
         if (!subRes.ok) {
+          try { await subRes.body?.cancel(); } catch {}
           if (state) state.transientFailure = true;
           continue;
         }
@@ -351,6 +353,7 @@ async function tryFetchSubtitleFromResult(
       validateUrl: (u) => u.protocol === "https:" && /(^|\.)subtitlecat\.com$/i.test(u.hostname),
     });
     if (!detailRes.ok) {
+      try { await detailRes.body?.cancel(); } catch {}
       if (state) state.transientFailure = true;
       return null;
     }
@@ -376,6 +379,7 @@ async function tryFetchSubtitleFromResult(
         validateUrl: (u) => u.protocol === "https:" && !u.username && !u.password,
       });
       if (!srtRes.ok) {
+        try { await srtRes.body?.cancel(); } catch {}
         if (state) state.transientFailure = true;
         continue;
       }
@@ -535,7 +539,7 @@ subtitlesRouter.get("/api/subtitles", subtitleLookupLimiter, async (req, res) =>
         const tmdbTimeout = subtitleStageTimeoutMs(lookupDeadlineAt, 4000);
         if (!tmdbTimeout) throw new Error("deadline");
         const tmdbRes = await fetch(tmdbUrl, { signal: AbortSignal.timeout(tmdbTimeout) });
-        if (!tmdbRes.ok) throw new Error(`TMDB failed: ${tmdbRes.status}`);
+        if (!tmdbRes.ok) { try { await tmdbRes.body?.cancel(); } catch {} throw new Error(`TMDB failed: ${tmdbRes.status}`); }
         const { text: tmdbText, exceeded: tmdbExceeded } = await readTextWithCap(tmdbRes, 1024 * 1024);
         if (tmdbExceeded) throw new Error("TMDB response too large");
         tmdbData = JSON.parse(tmdbText);
@@ -583,6 +587,7 @@ subtitlesRouter.get("/api/subtitles", subtitleLookupLimiter, async (req, res) =>
             validateUrl: (u) => u.protocol === "https:" && /(^|\.)subtitlecat\.com$/i.test(u.hostname),
           }).catch(() => null);
           if (!searchRes || !searchRes.ok) {
+            try { await searchRes?.body?.cancel(); } catch {}
             upstreamState.transientFailure = true;
             continue;
           }
@@ -844,6 +849,7 @@ subtitlesRouter.post(
       });
 
       if (!upstream.ok) {
+        try { await upstream.body?.cancel(); } catch {}
         return res.status(502).json({ success: false, alternatives: [], error: `Upstream ${upstream.status}` });
       }
 

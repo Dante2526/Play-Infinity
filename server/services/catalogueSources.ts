@@ -274,7 +274,7 @@ function setLiveDiscovered(key: string, servers: Record<string,string>, serverAu
  * anterior resolveu/verificou o título. Negativo/expirado = sem hint
  * (ausência de hint nunca é prova de ausência de conteúdo).
  */
-const PRESENCE_SERVER_KEYS = new Set(['srv_byse', 'srv_streamtape', 'srv_mixdrop', 'srv_watchplay', 'srv_vip', 'srv_saimo', 'srv_saimo_hls', 'srv_saimo_mp4', 'srv_anidigital', 'srv_vidara', 'srv_lulu']);
+const PRESENCE_SERVER_KEYS = new Set(['srv_byse', 'srv_streamtape', 'srv_mixdrop', 'srv_watchplay', 'srv_vip', 'srv_saimo', 'srv_saimo_hls', 'srv_saimo_mp4', 'srv_anidigital', 'srv_vidara']);
 interface RecordedPresence { audioPriority: number; warmUntil: number; expires: number; at: number }
 // Achatado título:servidor (`movie:<id>:srv_vip`) e compartilhado entre
 // workers: evidência paga num worker lista no outro sem probe novo. Valor
@@ -342,7 +342,7 @@ export function clearPlaybackPresence(id: number, season: number | undefined, ep
 export function streamberryPresenceHints(players: StreamberryPlayerEntry[]): Record<string, { audioPriority: number }> {
   const hints: Record<string, { audioPriority: number }> = {};
   for (const player of players || []) {
-    const key = isVidaraEmbedUrl(player.embedUrl) ? 'srv_vidara' : isLuluEmbedUrl(player.embedUrl) ? 'srv_lulu' : null;
+    const key = isVidaraEmbedUrl(player.embedUrl) ? 'srv_vidara' : null; // Lulu removido
     if (!key || isServerBlacklisted(player.embedUrl)) continue;
     // PT-BR primeiro: dublado 0, desconhecido 1 (nunca rotulado dublado), legendado 2.
     const audioPriority = player.audio === 'dub' ? 0 : player.audio === 'leg' ? 2 : 1;
@@ -592,7 +592,7 @@ export function getPlaybackCataloguePresence(id: number, season?: number, episod
           mergePeek(serverKey, hint.audioPriority, false);
         }
       }
-      for (const [provider, serverKey] of [["vidara", "srv_vidara"], ["lulu", "srv_lulu"]] as const) {
+      for (const [provider, serverKey] of [["vidara", "srv_vidara"]] as const) {
         const sbStream = peekStreamberryStream({ id, type, season, episode, name: cleanName, provider });
         if (sbStream) mergePeek(serverKey, sbStream.audio === "dub" ? 0 : sbStream.audio === "leg" && !sbStream.audioUnknown ? 2 : 1, true);
       }

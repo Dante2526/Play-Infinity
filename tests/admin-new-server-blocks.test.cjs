@@ -7,7 +7,8 @@ async function load(entry,fixture=false){const out=await esbuild.build({entryPoi
 test('admin renders independent Saimo variants and AnimesDigital controls',async()=>{
  const {ServerBlocksAdmin}=await load('src/components/ServerBlocksAdmin.tsx',true);
  const html=renderToStaticMarkup(React.createElement(ServerBlocksAdmin));
- for(const label of ['Saimo Play HD','Saimo Turbo','AnimesDigital','Vidara HD','Lulu HD'])assert.ok(html.includes(label),label+' must be selectable');
+ for(const label of ['Saimo Play HD','Saimo Turbo','AnimesDigital','Vidara HD'])assert.ok(html.includes(label),label+' must be selectable');
+ assert.ok(!html.includes('Lulu HD'),'Lulu removido não é selecionável');
 });
 test('POST validation accepts new player keys while still rejecting unknown keys',async()=>{
  const previous=process.env.NODE_ENV;process.env.NODE_ENV='test';
@@ -15,7 +16,7 @@ test('POST validation accepts new player keys while still rejecting unknown keys
  const app=express();app.use(express.json());app.use(router);const server=app.listen(0,'127.0.0.1');await new Promise(r=>server.once('listening',r));
  try{for(const key of ['srv_saimo_hls','srv_saimo_mp4','srv_anidigital','srv_vidara','srv_lulu','srv_vizer','srv_unknown']){
   const r=await fetch(`http://127.0.0.1:${server.address().port}/api/admin/server-blocks`,{method:'POST',headers:{'Content-Type':'application/json','x-admin-token':'system-seed'},body:JSON.stringify({tmdbId:1,serverKey:key,contentType:'invalid'})});
-  assert.equal(r.status,400);const d=await r.json();assert.match(d.error,['srv_unknown','srv_vizer'].includes(key)?/serverKey inválido/:/contentType/);
+  assert.equal(r.status,400);const d=await r.json();assert.match(d.error,['srv_unknown','srv_vizer','srv_lulu'].includes(key)?/serverKey inválido/:/contentType/);
  }}finally{server.closeAllConnections();await new Promise(r=>server.close(r));if(previous===undefined)delete process.env.NODE_ENV;else process.env.NODE_ENV=previous;}
 });
 

@@ -484,7 +484,7 @@ adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
       proof: { serverKey: "srv_byse", titles: [RAULS, RAULS_E2] } },
     { name: "VIP Player", url: "https://myembed.biz", type: "html", category: "server", proof: { serverKey: "srv_vip", titles: [DUNA, BREAKING] } },
     { name: "Watchplayer", url: "https://v2.watchplay.shop", type: "html", category: "server", proof: { serverKey: "srv_watchplay", titles: [DUNA, BREAKING] } },
-    { name: "Streamberry (Vidara/Lulu)", url: "https://streamberry.com.br", type: "html", category: "server", proof: { serverKey: "srv_lulu", titles: [RAULS, RAULS_E2] } },
+    { name: "Streamberry (Vidara)", url: "https://streamberry.com.br", type: "html", category: "server", proof: { serverKey: "srv_vidara", titles: [RAULS, RAULS_E2] } },
     { name: "TMDB API", url: `https://api.themoviedb.org/3/configuration?api_key=${tmdbApiKey}`, type: "json", category: "api" }
   ];
 
@@ -555,17 +555,6 @@ adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
         { url: `${baseUrl}/api/streamberry-lookup?provider=vidara&type=tv&id=336108&name=Rauls&s=1&e=2`, proofLabel: "Rauls S1E2", health: { id: 336108, type: "tv", name: "Rauls", s: 1, e: 2 } },
       ],
     },
-    {
-      name: "Lulu HD (lookup)",
-      url: `${baseUrl}/api/streamberry-lookup?provider=lulu&type=tv&id=336108&name=Rauls&s=1&e=1`,
-      category: "playback",
-      serverKey: "srv_lulu",
-      proofLabel: "Rauls S1E1",
-      health: { id: 336108, type: "tv", name: "Rauls", s: 1, e: 1 },
-      fallbacks: [
-        { url: `${baseUrl}/api/streamberry-lookup?provider=lulu&type=tv&id=336108&name=Rauls&s=1&e=2`, proofLabel: "Rauls S1E2", health: { id: 336108, type: "tv", name: "Rauls", s: 1, e: 2 } },
-      ],
-    },
   ];
 
   // Encontrei, Vizer, Saimo e AnimesDigital usam validação dedicada (cookie de
@@ -584,7 +573,7 @@ adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
   // confirmado, nunca presumido.
   const playbackResults = await Promise.all(
     playbackTargets.map(async (target) => {
-      const cacheable = target.serverKey === "srv_vidara" || target.serverKey === "srv_lulu";
+      const cacheable = target.serverKey === "srv_vidara";
       if (cacheable && !freshProbe) {
         const hit = playbackProbeCache.get(target.serverKey);
         if (hit) {

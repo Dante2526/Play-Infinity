@@ -919,7 +919,6 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
       { key: "srv_watchplay", label: "WatchPlayer" },
       { key: "srv_vip", label: "VIP Player" },
       { key: "srv_vidara", label: "Vidara HD" },
-      { key: "srv_lulu", label: "Lulu HD" },
     ];
   }, [serversList, serversLoading]);
 

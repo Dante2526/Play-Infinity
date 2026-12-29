@@ -38,7 +38,8 @@ import {
   retryOfflineSubtitle,
   retainOfflineBlobUrl,
   ActiveDownload,
-  DownloadHistoryItem
+  DownloadHistoryItem,
+  downloadExpiresAt
 } from "../services/downloadService";
 import { CatalogItem } from "../utils/mediaUtils";
 import { OnPlayHandler } from "../types";
@@ -47,12 +48,10 @@ import { useDownloadPlanGate } from "../components/PlusDownloadGate";
 import { useKidsProfile } from "../hooks/useKidsProfile";
 import { isDownloadVisibleToProfile, readActiveProfileId, readActiveProfileKind } from "../services/profileScope";
 import {
-  addToTravelQueue,
   downloadTravelItemNow,
   getOfflinePrefs,
   getTravelQueue,
   getTravelWarnings,
-  isInTravelQueue,
   OfflinePrefs,
   removeFromTravelQueue,
   renewTravelItem,
@@ -127,33 +126,6 @@ export function DownloadsPage({
     setOfflinePrefsState(setOfflinePrefs({ [key]: !offlinePrefs[key] } as Partial<OfflinePrefs>));
   };
 
-  const handleToggleTravel = (item: DownloadHistoryItem) => {
-    if (!visibleToMe(item.profileId)) return;
-    // Fila de outro perfil com o mesmo id não é mexida daqui.
-    const queued = travelQueue.find(q => q.id === item.id);
-    if (queued && !visibleToMe(queued.profileId)) return;
-    if (isInTravelQueue(item.id)) {
-      removeFromTravelQueue(item.id);
-    } else {
-      addToTravelQueue({
-        tmdbId: item.tmdbId,
-        title: item.title,
-        type: item.type,
-        season: item.season,
-        episode: item.episode,
-        posterUrl: item.posterUrl,
-        backdropUrl: item.backdropUrl,
-        quality: item.quality,
-        profileId: item.profileId,
-        isAnime: item.isAnime,
-        audio: item.audio,
-        certification: item.certification,
-        adult: item.adult
-      });
-    }
-    setTravelQueue(getTravelQueue());
-    setTravelWarnings(getTravelWarnings());
-  };
 
   // Abertura: registro sem blob e sem download ativo (app morto no
   // meio) vira interrompido/externo — nunca "Preparando..." eterno.
@@ -611,7 +583,7 @@ export function DownloadsPage({
               <div>
                 <span className="font-semibold text-neutral-200 block text-sm">Modo viagem</span>
                 <span className="text-xs text-neutral-400 block mt-0.5">
-                  Toque em “Viagem” num download para ele entrar na fila offline com validade. Vencendo, avisamos e renovamos quando online.
+                  Todo download vence automaticamente em 30 dias e é apagado do aparelho. A data de vencimento fica no card.
                 </span>
               </div>
             </div>
@@ -881,6 +853,16 @@ export function DownloadsPage({
                         <p className="text-[11px] text-neutral-400 font-mono mt-0.5 truncate">
                           {item.fileName}
                         </p>
+                        {downloadExpiresAt(item) !== null && (() => {
+                          const expiresAt = downloadExpiresAt(item)!;
+                          const daysLeft = Math.ceil((expiresAt - Date.now()) / 86400000);
+                          return (
+                            <p className={`text-[11px] mt-0.5 flex items-center gap-1 ${daysLeft <= 3 ? "text-amber-400" : "text-neutral-500"}`}>
+                              <Clock className="w-3 h-3" />
+                              {daysLeft <= 0 ? "Vence hoje" : daysLeft === 1 ? "Vence amanhã" : `Vence em ${daysLeft} dias`} · {formatDate(expiresAt)}
+                            </p>
+                          );
+                        })()}
                       </div>
                     </div>
 
@@ -890,26 +872,12 @@ export function DownloadsPage({
                       <button
                         onClick={() => handlePlay(item)}
                         className="min-w-0 px-3 py-2.5 sm:px-4 sm:py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white border border-emerald-400/40 text-xs font-bold transition-all flex items-center justify-center gap-1.5 cursor-pointer active:scale-95 shadow-lg shadow-emerald-600/20"
-                        title={item.hasOfflineBlob ? "Reproduzir offline" : "Assistir online (a cópia offline ainda não está pronta)"}
+                        title={item.hasOfflineBlob ? "Assistir offline" : "Assistir (a cópia offline ainda não está pronta)"}
                       >
                         <Play className="w-3.5 h-3.5" />
-                        <span>{item.hasOfflineBlob ? "Reproduzir" : "Assistir online"}</span>
+                        <span>Assistir</span>
                       </button>
 
-                      {/* Modo viagem (7): fila offline com validade */}
-                      <button
-                        onClick={() => handleToggleTravel(item)}
-                        className={`min-w-0 px-3 py-2.5 sm:px-4 sm:py-2 rounded-xl border text-xs font-bold transition-all flex items-center justify-center gap-1.5 cursor-pointer active:scale-95 ${
-                          visibleTravelQueue.some(q => q.id === item.id)
-                            ? "bg-sky-600/25 text-sky-300 border-sky-500/40"
-                            : "bg-white/5 hover:bg-sky-600/20 text-neutral-300 hover:text-sky-300 border-white/10"
-                        }`}
-                        title={visibleTravelQueue.some(q => q.id === item.id) ? "Tirar do modo viagem" : "Adicionar ao modo viagem (offline com validade)"}
-                        aria-pressed={visibleTravelQueue.some(q => q.id === item.id)}
-                      >
-                        <Plane className="w-3.5 h-3.5" />
-                        <span>Viagem</span>
-                      </button>
 
                       {item.hasOfflineBlob && item.subtitleState === "missing" && (
                         <button

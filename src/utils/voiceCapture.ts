@@ -678,7 +678,16 @@ function startWebAudioCapture(
         muteGain.gain.value = 1e-9; // silêncio sem congelar o grafo (propagatesSilence)
 
         processor = await createVoiceWorkletNode(ctx, bufferSize, processAudioFrame);
-        if (settled) return;
+        if (settled) {
+          // Cancelou durante a criação do worklet: releaseCapture já rodou
+          // antes de processor existir — encerrar o nó/porta aqui, senão
+          // AudioWorkletNode/MessagePort vazam (mesmo padrão do player).
+          try { if (processor?.port) processor.port.postMessage({ type: 'stop' }); } catch {}
+          try { if (processor?.port) processor.port.onmessage = null; } catch {}
+          try { processor?.port?.close?.(); } catch {}
+          try { processor?.disconnect?.(); } catch {}
+          return;
+        }
         if (!processor) {
           const legacy = ctx.createScriptProcessor(bufferSize, 1, 1);
           legacy.onaudioprocess = (e: AudioProcessingEvent) => {

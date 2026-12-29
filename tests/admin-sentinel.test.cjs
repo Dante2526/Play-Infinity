@@ -102,7 +102,8 @@ describe("Admin Sentinel & Guardião Byte Tests", () => {
     const sentinelContent = fs.readFileSync(sentinelFile, "utf-8");
     assert.match(sentinelContent, /checkVizerHealth/, "Sentinela deve invocar checkVizerHealth");
     assert.match(sentinelContent, /scraper:vizer_domain/, "Sentinela deve gerar alerta scraper:vizer_domain");
-    assert.match(sentinelContent, /Vizer mudou de domínio/, "Mensagem deve alertar sobre mudança de domínio do Vizer");
+    assert.match(sentinelContent, /domínio não validado/, "Alerta só quando o domínio novo não passa na validação automática");
+    assert.match(vizerContent, /adoptVizerDomain/, "Migração válida é adotada automaticamente, sem deploy");
   });
 
   test("9. Reteste de confirmação anti-falso-positivo e delay de boot de 45s", () => {
