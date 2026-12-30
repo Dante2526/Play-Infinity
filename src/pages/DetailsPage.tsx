@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef } from "react";
 import { createPortal } from "react-dom";
 import { AnimatePresence } from "motion/react";
+import { mapSourceEpisodeToTmdb } from "../utils/tmdbSourceSeasonMapping";
 import {
   Play,
   Bookmark,
@@ -1832,12 +1833,15 @@ export function DetailsPage({
       || getAudioHint(Number(details?.tmdbId || effectiveTmdbId), details?.mediaType === 'series' ? 'tv' : 'movie') === 'sub';
     setCastSubtitle({ url: null, wanted: subtitleWanted });
     if (subtitleWanted && details?.tmdbId) {
+      const mappedSub = details.mediaType === 'series'
+        ? mapSourceEpisodeToTmdb(Number(details.tmdbId), details.season || 1, details.episode || 1)
+        : null;
       const params = new URLSearchParams({
         tmdb: String(details.tmdbId),
         type: details.mediaType === 'series' ? 'tv' : 'movie',
         lang: 'pt-BR',
-        ...(details.mediaType === 'series'
-          ? { season: String(details.season || 1), episode: String(details.episode || 1) }
+        ...(mappedSub
+          ? { season: String(mappedSub.season), episode: String(mappedSub.episode) }
           : {}),
       });
       void fetch(`${getApiBaseUrl()}/api/subtitles?${params.toString()}`)

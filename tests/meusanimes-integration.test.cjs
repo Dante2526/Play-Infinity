@@ -362,3 +362,18 @@ test('resolveMeusAnimesStream mantém legendado quando dublado não saiu e promo
   }
 });
 
+test('busca de legendas (/api/subtitles) mapeia temporadas divididas via mapSourceEpisodeToTmdb (player, pré-busca, Cast e download)', () => {
+  const files = [
+    'src/hooks/useSubtitleLookup.ts',
+    'src/pages/DetailsPage.tsx',
+    'src/services/downloadService.ts',
+  ];
+  for (const rel of files) {
+    const src = fs.readFileSync(path.join(root, rel), 'utf8');
+    assert.ok(src.includes('mapSourceEpisodeToTmdb'), `${rel} deve mapear temporada/episódio via mapSourceEpisodeToTmdb antes de /api/subtitles`);
+  }
+  const hookSrc = fs.readFileSync(path.join(root, 'src/hooks/useSubtitleLookup.ts'), 'utf8');
+  assert.ok((hookSrc.match(/mapSourceEpisodeToTmdb\(/g) || []).length >= 2, 'useSubtitleLookup deve mapear tanto na pré-busca quanto no lookup principal');
+});
+
+

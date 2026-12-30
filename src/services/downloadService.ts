@@ -7,6 +7,7 @@ import { safeLocalStorage } from "../utils/safeStorage";
 import { saveBlob, getBlob, deleteBlob, clearAllBlobs, getStorageEstimate, listBlobIds } from "./offlineStorage";
 import { canPlayDownloadOffline, extractTmdbCertification, offlineEpisodeIndexForSeries, PROFILE_SWITCHED_EVENT, readActiveProfileId, readActiveProfileKind } from "./profileScope";
 import { normalizeSubtitleAlternative, pickPreferredSubtitleAlternativeIndex, subtitleOffsetStorageKey, subtitleVersionSuffix, type SubtitleAlternative } from "../utils/subtitleSync";
+import { mapSourceEpisodeToTmdb } from "../utils/tmdbSourceSeasonMapping";
 import { CLIENT_LOOKUP_DEADLINE_MS } from "./playbackRecovery";
 import { getDetails } from "./tmdb";
 import { auth } from "./firebase";
@@ -3460,12 +3461,15 @@ async function saveOfflineSubtitleFor(
       }
     }
     const apiBase = getApiBaseUrl() || ORACLE_PROXY_BASE;
+    const mappedSub = meta.type === "series"
+      ? mapSourceEpisodeToTmdb(Number(meta.tmdbId), meta.season || 1, meta.episode || 1)
+      : null;
     const params = new URLSearchParams({
       tmdb: String(meta.tmdbId),
       type: meta.type === "series" ? "tv" : "movie",
       lang: "pt-BR",
-      ...(meta.type === "series"
-        ? { season: String(meta.season || 1), episode: String(meta.episode || 1) }
+      ...(mappedSub
+        ? { season: String(mappedSub.season), episode: String(mappedSub.episode) }
         : {}),
     });
     const timeoutSignal = (ms: number) => {

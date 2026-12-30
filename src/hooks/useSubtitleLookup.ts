@@ -9,6 +9,7 @@ import {
   resolveProtectedSubtitleIndex,
   type SubtitleAlternative,
 } from "../utils/subtitleSync";
+import { mapSourceEpisodeToTmdb } from "../utils/tmdbSourceSeasonMapping";
 
 // Busca de legenda PT-BR do backend (alternativas, retry manual e status).
 // Extraído de VideoPlayerModal.tsx (Fase 2 da refatoração, sem mudança de comportamento).
@@ -70,12 +71,13 @@ async function fetchSubtitleLookup(
   signal?: AbortSignal,
 ): Promise<SubtitleLookupResult | null> {
   const apiBase = getApiBaseUrl();
+  const mapped = mapSourceEpisodeToTmdb(tmdbId, season, episode);
   const params = new URLSearchParams({
     tmdb: String(tmdbId),
     type: "tv",
     lang: "pt-BR",
-    season: String(season),
-    episode: String(episode),
+    season: String(mapped.season),
+    episode: String(mapped.episode),
   });
   const res = await fetch(`${apiBase}/api/subtitles?${params}`, { signal });
   if (!res.ok) return null;
@@ -253,11 +255,12 @@ export function useSubtitleLookup({ isOpen, tmdbId, effectiveMovieId, resolvedId
 
     const apiBase = getApiBaseUrl();
     const type = isSeries ? "tv" : "movie";
+    const mappedSub = isSeries ? mapSourceEpisodeToTmdb(targetTmdbId, season, episode) : null;
     const params = new URLSearchParams({
       tmdb: String(targetTmdbId),
       type,
       lang: "pt-BR",
-      ...(isSeries ? { season: String(season), episode: String(episode) } : {}),
+      ...(mappedSub ? { season: String(mappedSub.season), episode: String(mappedSub.episode) } : {}),
       ...(forceRefresh ? { refresh: "1" } : {})
     });
 
