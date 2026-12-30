@@ -4,6 +4,7 @@ import { isServerBlacklisted } from "../../src/data/serverBlacklist";
 import { readTextWithCap, EMBED_HTML_SANDBOX_CSP } from "../utils/httpSecurity";
 import { isPrivateOrLocalHost, isPrivateOrLocalIp } from "../utils/helpers";
 import { deriveWatchRequestOrigin } from "./watchHlsProxy";
+import { isAntiCopyBlockPage } from "./playerErrorPage";
 
 /**
  * Hosts mortos, que retornam erro (403/404/502), caem em telas brancas com anúncio
@@ -506,6 +507,31 @@ const SANITIZER_JS = [
 "  if (document.readyState === 'loading') {",
 "    document.addEventListener('DOMContentLoaded', function () { scan(); });",
 "  } else { scan(); }",
+"  /* 7) Tela azul anti-cópia do host do embed (cliente em TV, 2026-12-29):",
+"        o host recusa exibir fora do site dele e mostra o aviso em vez do",
+"        player. Nasce via JS no aparelho (referer opaco/sandbox/TV), então",
+"        o probe do servidor não vê — quem detecta é este scan do texto",
+"        renderizado. Detectou: esconde a tela e avisa o pai (Live troca de",
+"        servidor) em vez de deixar o aviso azul na frente do cliente. */",
+"  try {",
+"    var antiCopyRe = /copies videos without permission|open it on the original website|in a regular browser/i;",
+"    var antiCopyReported = false;",
+"    var antiCopyTries = 0;",
+"    var antiCopyTimer = setInterval(function () {",
+"      antiCopyTries++;",
+"      if (antiCopyReported || antiCopyTries > 60) { clearInterval(antiCopyTimer); return; }",
+"      var txt = '';",
+"      try { txt = (document.body && (document.body.innerText || document.body.textContent)) || ''; } catch (e) {}",
+"      if (!antiCopyRe.test(txt)) return;",
+"      antiCopyReported = true;",
+"      clearInterval(antiCopyTimer);",
+"      try { document.documentElement.style.setProperty('visibility', 'hidden', 'important'); } catch (e) {}",
+"      try { document.documentElement.style.setProperty('background', '#000', 'important'); } catch (e) {}",
+"      var msg = { type: 'EMBED_ANTI_COPY_BLOCK', reason: 'anti_copy_block' };",
+"      try { if (window.top && window.top !== window) window.top.postMessage(msg, '*'); } catch (e) {}",
+"      try { if (window.parent && window.parent !== window) window.parent.postMessage(msg, '*'); } catch (e) {}",
+"    }, 500);",
+"  } catch (_) {}",
 "})();",
 ].join("\n");
 
@@ -1049,7 +1075,9 @@ export async function probeEmbedPlayer(url: string, proxyOrigin?: string): Promi
     }
   } catch {}
   // Detecção de alvos quebrados / telas brancas de anúncio embutidas em iframes
-  const isBrokenTarget = /dadinhodetapioca\.fun|localhost70\.xyz|s25-cloudfront-net\.lat\/stream\/[^\s"'<>]+\/error\.txt/i.test(targetSnippet);
+  const isBrokenTarget = /dadinhodetapioca\.fun|localhost70\.xyz|s25-cloudfront-net\.lat\/stream\/[^\s"'<>]+\/error\.txt/i.test(targetSnippet)
+    // Tela azul anti-cópia já no HTML cru: fonte morta pra nós, não player.
+    || isAntiCopyBlockPage(targetSnippet);
   const hasPlayer = !isBrokenTarget && PLAYER_RE.test(targetSnippet);
   const probeBytes = Buffer.byteLength(targetSnippet, "utf-8");
   // vivo: NÃO caiu no stub de fallback E NÃO é alvo quebrado E (tem player OU HTML cru grande

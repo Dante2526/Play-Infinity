@@ -23,6 +23,25 @@
  *    modal deduplica por servidor (fallbackAttempts) e o frame é descartado
  *    assim que a troca commita.
  */
+/**
+ * Tela azul anti-cópia de embed de terceiro (relato de cliente em TV,
+ * 2026-12-29): "This website copies videos without permission / To watch
+ * this video, open it on the original website in a regular browser."
+ * É o host do embed recusando a exibição fora do site dele (referer
+ * vazio/opaco, sandbox, navegador de TV/WebView). Não é conteúdo nosso
+ * nem erro do cliente: quem detecta trata a fonte como morta e cai pra
+ * outro servidor, em vez de deixar a tela azul na frente do cliente.
+ * A detecção roda no HTML cru (probe) e no texto renderizado (watchdog
+ * dentro do wrapper/sanitizador), porque a tela costuma nascer via JS
+ * no aparelho — o fetch do servidor com UA de desktop vê player normal.
+ */
+export const ANTI_COPY_BLOCK_RE =
+  /copies videos without permission|open it on the original website|in a regular browser/i;
+
+export function isAntiCopyBlockPage(text: string | null | undefined): boolean {
+  return !!text && ANTI_COPY_BLOCK_RE.test(text);
+}
+
 export type PlayerErrorExhaustedKey =
   | "streamtapeExhausted"
   | "byseExhausted"

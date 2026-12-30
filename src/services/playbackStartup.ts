@@ -966,7 +966,7 @@ export function isSoleProvenFamily(
   health: ServerHealthMap,
   hints: Record<string, CatalogueHint> = {},
 ): boolean {
-  const proven = (k: string) => health[k]?.state === 'available' || hints[k]?.listed === true;
+  const proven = (k: string) => health[k]?.state === 'available' || (hints[k]?.listed === true && health[k]?.state !== 'unavailable');
   return proven(selectedKey) && !candidates.some(k =>
     k !== selectedKey && startupServerFamily(k) !== startupServerFamily(selectedKey) &&
     !attempted.has(k) && proven(k));
@@ -987,7 +987,7 @@ export function startupMediaLimit(key: string, hasAlternative: boolean, prepared
   // reserva sem prova terminava em erro com a fonte boa. 20s cobre a
   // seleção inteira + primeiro frame; BYSE/MixDrop solo já têm tetos
   // próprios maiores abaixo.
-  if (soleProven && key !== 'srv_byse' && key !== 'srv_mixdrop') return 20000;
+  if (soleProven && key !== 'srv_byse' && key !== 'srv_mixdrop') return key.startsWith('srv_saimo') ? 28000 : 20000;
   if (key === 'srv_streamtape') return !hasAlternative && !prepared ? 20000 : 14000;
   // WatchPlay é reserva: teto alinhado ao providerTimeout histórico do
   // modal (10s), não os 12s genéricos — inconclusivo sem fonte não
@@ -1065,7 +1065,7 @@ export function startupNoMetadataLimit(
   // julga é o teto de mídia: sem-metadados acompanha (MixDrop solo 18s,
   // BYSE frio mantém o orçamento frio abaixo).
   if (opts.soleProven && !(selectedKey === 'srv_byse' && opts.coldByse)) {
-    return selectedKey === 'srv_mixdrop' ? 18000 : 20000;
+    return selectedKey === 'srv_mixdrop' ? 18000 : selectedKey.startsWith('srv_saimo') ? 28000 : 20000;
   }
   // Atual warm (mídia verificada recente nos hints) com outra listada
   // por tentar: sem metadados em 8s perde a vez — warm não é seleção
@@ -1107,7 +1107,7 @@ export function startupNoMetadataLimit(
     // Verificada e única família listada: 15s (seleção fria ~11s no
     // T7E25/E26); com outra família listada, mantém 10,5s.
     const otherListed = candidates.some(
-      k => k !== selectedKey && startupServerFamily(k) !== startupServerFamily(selectedKey) && !attempted.has(k) && opts.hints?.[k]?.listed,
+      k => k !== selectedKey && startupServerFamily(k) !== startupServerFamily(selectedKey) && !attempted.has(k) && opts.hints?.[k]?.listed && freshHealth[k]?.state !== 'unavailable',
     );
     return opts.hints?.[selectedKey]?.listed && !otherListed ? 15000 : 10500;
   }
@@ -1118,7 +1118,7 @@ export function startupNoMetadataLimit(
   // metadados; listada com outra listada por tentar mantém 10,5s.
   if (opts.hints?.[selectedKey]?.listed) {
     const otherListed = candidates.some(
-      k => k !== selectedKey && startupServerFamily(k) !== startupServerFamily(selectedKey) && !attempted.has(k) && opts.hints?.[k]?.listed,
+      k => k !== selectedKey && startupServerFamily(k) !== startupServerFamily(selectedKey) && !attempted.has(k) && opts.hints?.[k]?.listed && freshHealth[k]?.state !== 'unavailable',
     );
     return otherListed ? 10500 : 15000;
   }
@@ -1161,11 +1161,23 @@ export function provenSourceRetryKey(
   // iframe declarou exhausted DEFINITIVO (cópias distintas esgotadas
   // sem transitório) — retomar esse ciclo só repete a seleção morta e
   // rouba a única retomada de outra fonte provada.
+  // Única família listada (T7E25: só Saimo MP4, warm=false e health
+  // unknown porque o probe da abertura corta em 4s contra seleção de
+  // ~9,5s): listado frio não é prova de mídia, mas é a ÚNICA fonte do
+  // catálogo — sem retomada, um erro transitório do stream no aparelho
+  // terminava em "Indisponível" sem segunda seleção. Com outra família
+  // listada/available, mantém a exigência de prova (available/warm).
+  const soleListedFamily = (k: string) => hints?.[k]?.listed === true &&
+    !candidates.some(other => other !== k &&
+      startupServerFamily(other) !== startupServerFamily(k) &&
+      ((hints?.[other]?.listed === true && rawHealth[other]?.state !== 'unavailable' && !exhaustedDefinitive?.has(other)) || rawHealth[other]?.state === 'available'));
   return candidates.find(k =>
     attempted.has(k) && !alreadyRetried.has(k) &&
     rawHealth[k]?.state !== 'unavailable' &&
     !exhaustedDefinitive?.has(k) &&
-    (rawHealth[k]?.state === 'available' || (hints?.[k]?.listed === true && hints[k].warm === true)));
+    (rawHealth[k]?.state === 'available' ||
+      (hints?.[k]?.listed === true && hints[k].warm === true) ||
+      soleListedFamily(k)));
 }
 
 /**
@@ -1191,8 +1203,7 @@ export function shouldSkipInconclusiveTailToProvenRetry(
   return !candidates.some(k =>
     k !== provenKey && !attempted.has(k) &&
     (freshHealth[k]?.state === 'available' ||
-      (hints?.[k]?.listed === true && hints[k].warm === true &&
-        freshHealth[k]?.state !== 'unavailable')));
+      (hints?.[k]?.listed === true && freshHealth[k]?.state !== 'unavailable')));
 }
 
 export type PlaybackStartedStatus = {

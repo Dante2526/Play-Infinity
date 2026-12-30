@@ -912,6 +912,28 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
     }
   }, [isEmbedStream, channel.id, selectedServerIndex]);
 
+  // Tela azul anti-cópia do host do embed (cliente em TV, 2026-12-29):
+  // o sanitizador do proxy detecta o aviso renderizado dentro do iframe
+  // (ou de filho reescrito) e avisa por postMessage. Fonte morta pra nós:
+  // marca dead e troca de servidor em vez de deixar o aviso na tela.
+  useEffect(() => {
+    if (!isEmbedStream) return;
+    const onMessage = (event: MessageEvent) => {
+      if (!event.data || event.data.type !== 'EMBED_ANTI_COPY_BLOCK') return;
+      // Filho aninhado posta pro top: source não é o iframe direto.
+      // Aceita só com embed ativo; o pior caso de um post forjado é
+      // trocar de servidor, nunca executar nada.
+      if (failedServersRef.current.has(selectedServerIndex)) return;
+      setEmbedStatus((prev) => ({ ...prev, [selectedServerIndex]: 'dead' }));
+      if (servers.length > 1) {
+        showServerNotice(`Servidor ${selectedServerIndex + 1} sem sinal — mudando para o próximo disponível...`, 8000, true);
+      }
+      switchToNextServerRef.current('tela anti-cópia do embed');
+    };
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
+  }, [isEmbedStream, selectedServerIndex, servers.length, showServerNotice]);
+
   useEmbedProbe({
     channelId: channel.id,
     servers,

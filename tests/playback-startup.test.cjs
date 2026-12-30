@@ -260,7 +260,7 @@ test('sem metadados: alternativa verificada encurta a cascata (6s/8s), sem ela m
  assert.equal(api.startupNoMetadataLimit('srv_saimo_mp4',cand,new Set(),{srv_saimo_mp4:{state:'unknown'}},{hints:soleHints}),15000,'única listada ganha 15s sem metadados');
  assert.equal(api.startupNoMetadataLimit('srv_saimo_mp4',cand,new Set(),{},{hints:{...soleHints,srv_vidara:{listed:true,warm:true}}}),8000,'atual warm com outra listada perde a vez em 8s');
  assert.equal(api.startupNoMetadataLimit('srv_saimo_mp4',cand,new Set(),{},{hints:{srv_saimo_mp4:{listed:true,warm:false,audioPriority:0},srv_vidara:{listed:true,warm:true}}}),10500,'listada fria com outra listada mantém 10,5s');
- assert.equal(api.startupMediaLimit('srv_saimo_mp4',true,true,true),20000,'única provada: teto de mídia 20s');
+ assert.equal(api.startupMediaLimit('srv_saimo_mp4',true,true,true),28000,'Saimo único provado: teto de mídia 28s cobre 2 seleções (Carbon)');
  assert.equal(api.startupMediaLimit('srv_saimo_mp4',true,true,false),12000,'com alternativa real mantém 12s');
  // Log Harry Potter 2026-12-25: retomada provada única (StreamTape,
  // resume t=1845) cortava sem-metadados em 10,5s apesar do teto de
@@ -298,8 +298,9 @@ test('fonte provada tentada ganha uma retomada antes do erro final',()=>{
  assert.equal(api.provenSourceRetryKey(cand,new Set(['srv_anidigital']),health,new Set()),undefined,'provada não tentada não é retomada');
  assert.equal(api.provenSourceRetryKey(cand,attempted,{srv_saimo_mp4:{state:'unknown'}},new Set()),undefined,'sem prova, sem retomada');
  assert.equal(api.provenSourceRetryKey(cand,attempted,{srv_saimo_mp4:{state:'unknown'}},new Set(),{srv_saimo_mp4:{listed:true,warm:true}}),'srv_saimo_mp4','listado quente retoma mesmo com probe unknown');
- assert.equal(api.provenSourceRetryKey(cand,attempted,{srv_saimo_mp4:{state:'unknown'}},new Set(),{srv_saimo_mp4:{listed:true}}),undefined,'warm ausente equivale a frio: sem retomada por catálogo');
- assert.equal(api.provenSourceRetryKey(cand,attempted,{srv_saimo_mp4:{state:'unknown'}},new Set(),{srv_saimo_mp4:{listed:true,warm:false}}),undefined,'listado frio não retoma por catálogo');
+ assert.equal(api.provenSourceRetryKey(cand,attempted,{srv_saimo_mp4:{state:'unknown'}},new Set(),{srv_saimo_mp4:{listed:true}}),'srv_saimo_mp4','única família listada retoma mesmo fria (Hora de Aventura T7E25)');
+ assert.equal(api.provenSourceRetryKey(cand,attempted,{srv_saimo_mp4:{state:'unknown'}},new Set(),{srv_saimo_mp4:{listed:true,warm:false}}),'srv_saimo_mp4','listado frio de família única retoma uma vez');
+ assert.equal(api.provenSourceRetryKey(cand,attempted,{srv_saimo_mp4:{state:'unknown'}},new Set(),{srv_saimo_mp4:{listed:true,warm:false},srv_mixdrop:{listed:true,warm:false}}),undefined,'outra família listada: frio não retoma por catálogo');
 });
 
 test('retomada provada é UMA total: 4 listados falhando não viram 2ª cascata',()=>{

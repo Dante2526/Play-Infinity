@@ -1257,9 +1257,16 @@ export function handleSaimoProxyIframe(req: Request, res: Response): void | Resp
         if (hls) return;
         /* 1 retry nativo na posição antes da troca de família/fatal:
            URL assinada expirada (pausa longa) não é fonte morta. */
-        if (nativeActive && !nativeRenewedOnce && (v.currentTime > 0 || initialSeek > 0)) {
+        /* Erro já no início (posição 0, sem metadados): seleção fria
+           que devolve 502/reset transitório não é fonte morta — uma
+           recarga com seleção fresca antes do fatal. Sem isto, título
+           só-MP4 (triedHls já nasce true) morria no 1º soluço e a
+           cascata terminava em Indisponível (T7E25, 2026-12-29). */
+        var errCode = v.error && v.error.code;
+        var formatError = errCode === 3 || errCode === 4;
+        if (nativeActive && !nativeRenewedOnce && !(formatError && !triedHls && window.Hls && window.Hls.isSupported())) {
           nativeRenewedOnce = true;
-          reloadNativeAtPosition();
+          setTimeout(reloadNativeAtPosition, 800);
           return;
         }
         /* Fonte direta falhou: o servidor pode ter caído num HLS (todas as
@@ -1307,7 +1314,7 @@ export function handleSaimoProxyIframe(req: Request, res: Response): void | Resp
         }
         if (v._piErrorWhileOffline && v.error) {
           v._piErrorWhileOffline = false;
-          if (nativeActive && !hls && !nativeRenewedOnce && (v.currentTime > 0 || initialSeek > 0)) {
+          if (nativeActive && !hls && !nativeRenewedOnce) {
             nativeRenewedOnce = true;
             reloadNativeAtPosition();
             return;

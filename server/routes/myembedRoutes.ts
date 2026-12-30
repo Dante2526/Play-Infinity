@@ -16,6 +16,7 @@ import {
   vipPlayerflixHtmlBreaker,
 } from "../services/vipCircuitBreaker";
 import { classifyVipLang } from "../services/playbackHealth";
+import { isAntiCopyBlockPage } from "../services/playerErrorPage";
 
 // Extraído de videoScrapers.ts (Fase 3 da refatoração, sem mudança de
 // comportamento): handler movido verbatim, incluindo arquivo de blocks
@@ -1100,7 +1101,8 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
           lower.includes("acesso protegido por sessão segura") ||
           lower.includes("embedmovies.org") ||
           lower.includes("embedmovies") ||
-          lower.includes("superflixapi")
+          lower.includes("superflixapi") ||
+          isAntiCopyBlockPage(lower)
         ) {
           return true;
         }
@@ -1258,8 +1260,19 @@ const VIP_ROUTE_DEADLINE_MS = 18000;
             vipWatchdogLastTick = vipNow;
             var textContent = document.body ? (document.body.innerText || "") : "";
             var isFakeBrand = textContent.includes("embedmovies.org") || textContent.includes("embedmovies");
+            var isAntiCopyBlock = /copies videos without permission|open it on the original website|in a regular browser/i.test(textContent);
             var v = (window.artInstance && window.artInstance.video) ? window.artInstance.video : document.querySelector('video');
             var isPlaying = v && !v.paused && (v.currentTime > 0 || (v.readyState && v.readyState >= 2));
+
+            if (isAntiCopyBlock && !isPlaying) {
+              clearInterval(vipStreamWatchdog);
+              console.warn('[Play Infinity VIP] Tela azul anti-cópia do embed detectada. Emitindo VIP_UNAVAILABLE.');
+              try { document.documentElement.style.setProperty('visibility', 'hidden', 'important'); } catch(e) {}
+              try {
+                window.parent.postMessage({ type: "VIP_UNAVAILABLE", reason: "anti_copy_block", vipExhausted: true, playerFrameUrl: window.location.href }, "*");
+              } catch(e) {}
+              return;
+            }
 
             if (isFakeBrand) {
               clearInterval(vipStreamWatchdog);
