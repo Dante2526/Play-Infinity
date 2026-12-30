@@ -49,7 +49,7 @@ const SAFE_PATTERNS = [
   /^firestore\.rules$/,
   /^firebase\.json$/,
   /^ecosystem\.config\.cjs$/,
-  /^\.github\/workflows\/(main|smoke-post-deploy|sync-drive)\.yml$/,
+  /^\.github\/workflows\/(main|smoke-post-deploy|sync-drive|sync-meusanimes-sqlite)\.yml$/,
   /^scripts\//, // exceto generate-tv-banner, capturado acima
   /\.md$/,
   /^\.nvmrc$/,
