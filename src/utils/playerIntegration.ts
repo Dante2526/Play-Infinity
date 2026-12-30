@@ -32,6 +32,8 @@ export function isExternalIframePlayer(activeIframeUrl: string, urlInput = ""): 
       activeLower.includes("/api/saimo-stream") ||
       activeLower.includes("/api/anidigital-proxy-iframe") ||
       activeLower.includes("/api/anidigital-stream") ||
+      activeLower.includes("/api/meusanimes-proxy-iframe") ||
+      activeLower.includes("/api/meusanimes-stream") ||
       activeLower.includes("/api/streamtape-proxy-iframe") ||
       activeLower.includes("/api/streamtape-stream") ||
       activeLower.includes("/api/streamberry-proxy-iframe");

@@ -144,7 +144,10 @@ async function mockFetch(url, options = {}) {
   if (href.includes('/api/anidigital-lookup') && href.includes('tmdb_id=37854') && !anidigitalPrimaryAvailable) {
     return new Response(JSON.stringify({ available: false, dub: true, leg: false }), { status: 200, headers: { 'content-type': 'application/json' } });
   }
-  if (href.includes('/api/saimo-lookup') || href.includes('/api/anidigital-lookup') || href.includes('/api/streamberry-lookup')) {
+  if (href.startsWith('https://serv01.meusdoramas.club/dashboard.php')) {
+    return new Response(JSON.stringify({ totalPosts: '4755', totalEpisodes: '92076', last5Posts: [] }), { status: 200, headers: { 'content-type': 'application/json' } });
+  }
+  if (href.includes('/api/saimo-lookup') || href.includes('/api/anidigital-lookup') || href.includes('/api/meusanimes-lookup') || href.includes('/api/streamberry-lookup')) {
     return new Response(
       JSON.stringify(lookupAvailable
         ? { available: true, dub: true, leg: false, streamUrl: '/api/fixture-stream.m3u8' }
@@ -258,6 +261,7 @@ test('health-check cobre catálogos, servidores de vídeo individuais e APIs com
     'Catálogo Vizer': 'catalog',
     'Catálogo Saimo TV': 'catalog',
     'Catálogo AnimesDigital': 'catalog',
+    'Catálogo MeusAnimes': 'catalog',
     'Catálogo HQ Now': 'catalog',
     'Fonte Jon': 'catalog',
     'Fonte Kami Sama': 'catalog',
@@ -276,6 +280,7 @@ test('health-check cobre catálogos, servidores de vídeo individuais e APIs com
     // Novos servidores de playback (endpoints de lookup homologados)
     'Saimo (lookup)': 'playback',
     'AnimesDigital (lookup)': 'playback',
+    'MeusAnimes (lookup)': 'playback',
     'Vidara HD (lookup)': 'playback',
   };
   assert.deepEqual(results.map(r => r.name).sort(), Object.keys(expected).sort());
@@ -283,8 +288,8 @@ test('health-check cobre catálogos, servidores de vídeo individuais e APIs com
   // responde ok (Encontrei/Vizer/Saimo/AnimesDigital), API+chave (TMDB)
   // idem; servidor de vídeo só com prova de reprodução de título real.
   const provenOnline = new Set([
-    'Catálogo Encontrei.me', 'Catálogo Vizer', 'Catálogo Saimo TV', 'Catálogo AnimesDigital', 'Catálogo HQ Now', 'TMDB API',
-    'Saimo (lookup)', 'AnimesDigital (lookup)', 'Vidara HD (lookup)',
+    'Catálogo Encontrei.me', 'Catálogo Vizer', 'Catálogo Saimo TV', 'Catálogo AnimesDigital', 'Catálogo MeusAnimes', 'Catálogo HQ Now', 'TMDB API',
+    'Saimo (lookup)', 'AnimesDigital (lookup)', 'MeusAnimes (lookup)', 'Vidara HD (lookup)',
     // Servidores individuais provam com título real (Rauls/Duna), não homepage.
     'MixDrop', 'Streamtape', 'Byse', 'VIP Player', 'Watchplayer', 'Streamberry (Vidara)',
   ]);

@@ -62,6 +62,7 @@ import { resolveEncontreiEpisode, resolveEncontreiMovie, ENC_BASE, ENC_UA, once,
 export { resolveEncontreiEpisode, resolveEncontreiMovie, getEncontreiResolverStatus } from "../services/encontreiResolver";
 import { getByseSources, getPlaybackCataloguePresence } from "../services/catalogueSources";
 import { getAnidigitalStore } from "../services/anidigitalSqliteStore";
+import { getMeusAnimesStore } from "../services/meusanimesSqliteStore";
 import {
   PlayableProbeCache, getProbeCacheKey, normalizeBatchItems, evidenceFromPresence,
   evidenceFromCatalogEntry, evidenceFromSaimoEntry, mergeEvidence, mapWithConcurrency,
@@ -553,6 +554,8 @@ router.all("/api/check-playable-batch", async (req, res) => {
           if (saimoStore && seasonListed(saimoStore.seriesSeasonsIndex)) inIndex = true;
           const anidigitalStore = getAnidigitalStore();
           if (anidigitalStore && seasonListed(anidigitalStore.seriesSeasonsIndex)) inIndex = true;
+          const meusanimesStore = getMeusAnimesStore();
+          if (meusanimesStore && seasonListed(meusanimesStore.seriesSeasonsIndex)) inIndex = true;
         } catch { /* store indisponível */ }
       }
       return { inIndex, ...mergeEvidence(...parts) };

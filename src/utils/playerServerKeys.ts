@@ -10,20 +10,18 @@ export const isSaimoServerKey = (key: string | null | undefined): boolean =>
 // AnimesDigital: catálogo de anime FHD por HLS direto da CDN
 // (SRV que sempre usa a skin Netflix — wrapper próprio com protocolo WATCHPLAY).
 export const isAnidigitalServerKey = (key: string | null | undefined): boolean => key === 'srv_anidigital';
+export const isMeusAnimesServerKey = (key: string | null | undefined): boolean => key === 'srv_meusanimes';
 export const isSkinSupportedServerKey = (key: string | null | undefined): boolean =>
   key === 'srv_watchplay' || key === 'srv_vip' || key === 'srv_mixdrop' ||
-  key === 'srv_streamtape' || key === 'srv_byse' || key === 'srv_vidara' || key === 'srv_lulu' || isSaimoServerKey(key) || isAnidigitalServerKey(key);
+  key === 'srv_streamtape' || key === 'srv_byse' || key === 'srv_vidara' || key === 'srv_lulu' || isSaimoServerKey(key) || isAnidigitalServerKey(key) || isMeusAnimesServerKey(key);
 
 // Quem HONRA o ?t=<segundos> da URL do iframe (wrapper lê req.query.t e
 // faz o seek inicial sozinho): MixDrop, StreamTape, Byse, Vidara/Lulu
-// (Streamberry), Saimo, AnimesDigital, WatchPlayer e VIP (wrappers
-// watchplayerRoutes/myembedRoutes passaram a ler req.query.t e posicionar
-// na carga — bateria Drive 2026-12-16, item 11). Servidor novo só entra
-// aqui com wrapper que lê t.
+// (Streamberry), Saimo, AnimesDigital, MeusAnimes, WatchPlayer e VIP.
 export const serverHonorsResumeTimeParam = (key: string | null | undefined): boolean =>
   key === 'srv_mixdrop' || key === 'srv_streamtape' || key === 'srv_byse' ||
   key === 'srv_vidara' || key === 'srv_lulu' || key === 'srv_watchplay' || key === 'srv_vip' ||
-  isSaimoServerKey(key) || isAnidigitalServerKey(key);
+  isSaimoServerKey(key) || isAnidigitalServerKey(key) || isMeusAnimesServerKey(key);
 
 // A URL já carrega a retomada de verdade? Só se o servidor honra t E o
 // t da URL está perto do alvo (corte proporcional longe pede SEEK

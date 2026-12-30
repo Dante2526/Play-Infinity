@@ -9,6 +9,7 @@ import { getEncontreiResolverStatus } from "../services/encontreiResolver";
 import { getVizerCatalogStatus, getEncontreiCatalogStatus } from "../services/catalogueSources";
 import { getSaimoCatalogStatus } from "../services/saimoSqliteStore";
 import { getAnidigitalCatalogStatus, isAnidigitalSqliteAvailable, getAnidigitalSqliteLoadError, findAnidigitalDb } from "../services/anidigitalSqliteStore";
+import { getMeusAnimesCatalogStatus, isMeusAnimesSqliteAvailable, getMeusAnimesSqliteLoadError, findMeusAnimesDb } from "../services/meusanimesSqliteStore";
 import { checkVizerHealth } from "../services/vizerDomains";
 import { getSentinelStatusShared, requestSentinelCheck, dismissSentinelAlerts, setSentinelPruneConfig, restorePrunedChannel, pruneConfirmedChannelsNow, registerAdminPushToken, sendPushToAdmins } from "../services/adminSentinel";
 import { isDelinquentUser } from "../services/dunningWatcher";
@@ -461,6 +462,67 @@ adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
     }
   };
 
+  /**
+   * Catálogo MeusAnimes / MeusDoramas (animes dublado/legendado via Blogger MP4):
+   * - Site + API via https://serv01.meusdoramas.club
+   * - Stats do catálogo SQLite local (data/meusanimes-catalog.db), com fallback
+   *   automático pro modo live quando o .db ainda não está presente.
+   */
+  const checkMeusAnimes = async () => {
+    const catalog = getMeusAnimesCatalogStatus();
+    let note: string | undefined;
+    if (!isMeusAnimesSqliteAvailable()) {
+      note = `Catálogo SQLite local inativo (${getMeusAnimesSqliteLoadError() || "node:sqlite indisponível"}) — lookup via modo live.`;
+    } else if (!findMeusAnimesDb()) {
+      note = "meusanimes-catalog.db não encontrado no servidor — lookup via modo live.";
+    } else if (!catalog.episodes && !catalog.movies) {
+      note = "Catálogo SQLite local vazio — lookup via modo live.";
+    }
+    const start = Date.now();
+    try {
+      const response = await fetch("https://serv01.meusdoramas.club/dashboard.php", {
+        signal: AbortSignal.timeout(8000),
+        headers: {
+          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
+        },
+        redirect: "follow",
+      });
+      const latency = Date.now() - start;
+      const statusCode = response.status;
+      const speedKbps = await measureDownloadSpeed(response);
+      const online = statusCode >= 200 && statusCode < 400;
+      return {
+        name: "Catálogo MeusAnimes",
+        url: "https://meusanimes.blog",
+        category: "catalog" as const,
+        status: (online ? "ONLINE" : "OFFLINE") as "ONLINE" | "OFFLINE",
+        latencyMs: latency,
+        statusCode,
+        catalog,
+        ...(online || note
+          ? { note: [online ? "Site no ar — reprodução é provada no card de vídeo/lookup." : null, note].filter(Boolean).join(" ") }
+          : {}),
+        ...(speedKbps ? { speedKbps } : {}),
+        ...(online ? {} : { error: `HTTP ${statusCode}` }),
+      };
+    } catch (error: any) {
+      const timeout = isProbeTimeout(error);
+      return {
+        name: "Catálogo MeusAnimes",
+        url: "https://meusanimes.blog",
+        category: "catalog" as const,
+        status: (timeout ? "NAO_CONFIRMADO" : "OFFLINE") as "NAO_CONFIRMADO" | "OFFLINE",
+        latencyMs: null,
+        statusCode: 0,
+        catalog,
+        ...(timeout || note
+          ? { note: [timeout ? "Timeout ao consultar o site — resultado inconclusivo neste probe; re-sonda automática." : null, note].filter(Boolean).join(" ") }
+          : {}),
+        ...(timeout ? {} : { error: error?.message || "fetch falhou" }),
+      };
+    }
+  };
+
 
   // Prova de reprodução por servidor: título real que o provedor devolve,
   // verificado via /api/playback-health (lookup + prefixo de mídia) — verde
@@ -547,6 +609,17 @@ adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
       health: { id: 37854, type: "tv", name: "One Piece", s: 1, e: 324 },
       fallbacks: [
         { url: `${baseUrl}/api/anidigital-lookup?type=tv&tmdb_id=12971&s=1&e=1&name=Dragon%20Ball%20Z`, proofLabel: "Dragon Ball Z S1E1", health: { id: 12971, type: "tv", name: "Dragon Ball Z", s: 1, e: 1 } },
+      ],
+    },
+    {
+      name: "MeusAnimes (lookup)",
+      url: `${baseUrl}/api/meusanimes-lookup?type=tv&tmdb_id=73223&s=2&e=1&name=Black%20Clover`,
+      category: "playback",
+      serverKey: "srv_meusanimes",
+      proofLabel: "Black Clover T2E1",
+      health: { id: 73223, type: "tv", name: "Black Clover", s: 2, e: 1 },
+      fallbacks: [
+        { url: `${baseUrl}/api/meusanimes-lookup?type=tv&tmdb_id=37854&s=1&e=1&name=One%20Piece`, proofLabel: "One Piece S1E1", health: { id: 37854, type: "tv", name: "One Piece", s: 1, e: 1 } },
       ],
     },
     // Streamberry Vidara/Lulu: Rauls (TMDB 336108) S1E1 — título do
@@ -854,11 +927,12 @@ adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
     return last;
   };
 
-  const [encontreiResult, vizerResult, saimoResult, anidigitalResult, hqResult, hqProvidersResult, ...staticResults] = await Promise.all([
+  const [encontreiResult, vizerResult, saimoResult, anidigitalResult, meusanimesResult, hqResult, hqProvidersResult, ...staticResults] = await Promise.all([
     checkEncontrei(),
     checkVizer(),
     checkSaimo(),
     checkAnidigital(),
+    checkMeusAnimes(),
     // HQ Now: probe GraphQL leve/cacheado — ONLINE só com resposta
     // válida, timeout NAO_CONFIRMADO, erro OFFLINE com causa.
     // Desligado pelo painel (Controle HQ Now) não sonda nem fica
@@ -1050,7 +1124,23 @@ adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
     };
   })();
 
-  const results = [encontreiResult, vizerResult, finalSaimoResult, finalAnidigitalResult, hqResult, ...hqProvidersResult, ...staticResults, ...playbackResults];
+  const meusanimesPlayback = playbackResults.find((p) => p.serverKey === "srv_meusanimes");
+  const finalMeusAnimesResult = (() => {
+    if (meusanimesResult.status !== "ONLINE" || meusanimesPlayback?.status !== "ONLINE") {
+      return meusanimesResult;
+    }
+    const prevNote = (meusanimesResult as any).note as string | undefined;
+    const hasSqliteWarning = Boolean(prevNote && /modo live/i.test(prevNote));
+    return {
+      ...meusanimesResult,
+      note: [
+        "Site no ar. Prova de reprodução confirmada pelo lookup MeusAnimes.",
+        hasSqliteWarning ? prevNote!.replace(/^Site no ar[^.]*\.\s*/, "") : null,
+      ].filter(Boolean).join(" "),
+    };
+  })();
+
+  const results = [encontreiResult, vizerResult, finalSaimoResult, finalAnidigitalResult, finalMeusAnimesResult, hqResult, ...hqProvidersResult, ...staticResults, ...playbackResults];
   res.json({ success: true, timestamp: Date.now(), results });
 });
 

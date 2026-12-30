@@ -40,6 +40,7 @@ import { ensureEncontreiFreshContent, resolveEncontreiEpisode, resolveEncontreiM
 import { ensureVizerFreshContent, resolveVizerEpisode, resolveVizerMovie, _tmdbToVizerMovieIdMap } from "./vizerResolver";
 import { getSaimoStore } from "./saimoSqliteStore";
 import { getAnidigitalStore } from "./anidigitalSqliteStore";
+import { getMeusAnimesStore } from "./meusanimesSqliteStore";
 
 // ---------------------------------------------------------------------------
 // Caminhos runtime (fora do bundle; data/ já é o dir de estado na VPS)
@@ -386,6 +387,13 @@ export function collectAvailableIds(): {
     if (anidigital) {
       for (const id of indexIds(anidigital.movieIndex)) movieIds.add(id);
       for (const id of indexIds(anidigital.seriesSeasonsIndex)) seriesIds.add(id);
+    }
+  } catch { /* idem */ }
+  try {
+    const meusanimes = getMeusAnimesStore();
+    if (meusanimes) {
+      for (const id of indexIds(meusanimes.movieIndex)) movieIds.add(id);
+      for (const id of indexIds(meusanimes.seriesSeasonsIndex)) seriesIds.add(id);
     }
   } catch { /* idem */ }
   for (const m of overlay.movies) movieIds.add(m.tmdb_id);

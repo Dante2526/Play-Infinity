@@ -522,6 +522,7 @@ process.on("uncaughtException", (err) => {
     "/streamtape-resolve",
     "/saimo-lookup",
     "/anidigital-lookup",
+    "/meusanimes-lookup",
     "/extract-player",
     "/admin/player-diagnostics",
     "/find-cast-source",
@@ -547,6 +548,7 @@ process.on("uncaughtException", (err) => {
       req.path.startsWith("/saimo-hls-segment") ||
       req.path.startsWith("/anidigital-stream") ||
       req.path.startsWith("/anidigital-segment") ||
+      req.path.startsWith("/meusanimes-stream") ||
       req.path.startsWith("/streamberry-hls") ||
       req.path.startsWith("/md-proxy") ||
       req.path.startsWith("/byse-stream") ||
@@ -617,6 +619,7 @@ import byseRouter from "./server/routes/byseRoutes";
 import streamtapeRouter from "./server/routes/streamtapeRoutes";
 import { saimoRouter } from "./server/routes/saimoRoutes";
 import { anidigitalRouter } from "./server/routes/anidigitalRoutes";
+import { meusanimesRouter } from "./server/routes/meusanimesRoutes";
 import { streamberryRouter } from "./server/routes/streamberryRoutes";
 
 import { adminOpsRouter } from "./server/routes/adminOps";
@@ -641,6 +644,7 @@ app.use(streamtapeRouter);
 
 app.use(saimoRouter);
 app.use(anidigitalRouter);
+app.use(meusanimesRouter);
 app.use(streamberryRouter);
 app.use(serverBlocksRouter);
 app.use("/api/admin", adminOpsRouter);

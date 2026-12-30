@@ -9,7 +9,7 @@ import { createPlaybackHealthCache, probeHealthMedia, readHealthPrefix, lookupFa
 import { createSharedFileCache } from '../services/sharedFileCache';
 import { cleanCatalogFileId } from '../utils/encontreiParsing';
 
-const providers = new Set(['srv_streamtape', 'srv_mixdrop', 'srv_watchplay', 'srv_vip','srv_byse', 'srv_saimo', 'srv_saimo_hls', 'srv_saimo_mp4', 'srv_anidigital', 'srv_vidara']);
+const providers = new Set(['srv_streamtape', 'srv_mixdrop', 'srv_watchplay', 'srv_vip','srv_byse', 'srv_saimo', 'srv_saimo_hls', 'srv_saimo_mp4', 'srv_anidigital', 'srv_meusanimes', 'srv_vidara']);
 const check = createPlaybackHealthCache();
 const router = Router();
 
@@ -304,6 +304,28 @@ router.get('/api/playback-health' , async (req, res) => {
       recordLookupPresence(key, audio);
       const result = await probeHealthMedia(origin + lookup.streamUrl, signal);
       return { ...result, audio, ...(result.state === 'available' ? { iframeUrl: `/api/anidigital-proxy-iframe?${anidigitalParams}` } : {}) };
+    }
+    if (key === 'srv_meusanimes') {
+      const cleanName = name.split(/\s*-\s*(?:T\d|Temporada|\d+ª\s*Temp)/i)[0].trim();
+      const maParams = new URLSearchParams({ name: cleanName || name, type, audio: 'dub' });
+      if (/^[1-9]\d{0,9}$/.test(id)) {
+        maParams.set('tmdb_id', id);
+      }
+      if (type === 'tv') {
+        maParams.set('s', String(season));
+        maParams.set('e', String(episode));
+      }
+      let lookup;
+      try { lookup = await json(origin + '/api/meusanimes-lookup?' + maParams, signal); }
+      catch (error: any) { return lookupFailureHealth(error?.status); }
+      if (!lookup?.available || !lookup.streamUrl) {
+        if (lookup?.reason === 'transient') return { state: 'unknown', reason: 'transient_lookup' };
+        return lookupAbsentHealth(key, 'not_in_meusanimes_catalog');
+      }
+      const audio: PlaybackHealthAudio = lookup.dub ? 'dub' : lookup.leg ? 'leg' : 'unknown';
+      recordLookupPresence(key, audio);
+      const result = await probeHealthMedia(origin + lookup.streamUrl, signal);
+      return { ...result, audio, ...(result.state === 'available' ? { iframeUrl: `/api/meusanimes-proxy-iframe?${maParams}` } : {}) };
     }
     if (key === 'srv_vidara' || key === 'srv_lulu') {
       const cleanName = name.split(/\s*-\s*(?:T\d|Temporada|\d+ª\s*Temp)/i)[0].trim();

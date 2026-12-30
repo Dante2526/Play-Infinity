@@ -81,6 +81,7 @@ export function shouldSkipDetailsPrewarm(input: DetailsPrewarmGateInput): boolea
 const CANONICAL_KEYS = [
   'srv_byse',
   'srv_anidigital',
+  'srv_meusanimes',
   'srv_saimo_hls',
   'srv_saimo_mp4',
   'srv_saimo',
@@ -98,6 +99,7 @@ const PROVIDER_BY_KEY: Record<string, NextEpisodePrewarmProvider> = {
   srv_vidara: 'vidara',
   srv_lulu: 'lulu',
   srv_anidigital: 'anidigital',
+  srv_meusanimes: 'meusanimes',
 };
 
 export type DetailsPrewarmAction =
@@ -116,7 +118,7 @@ export function chooseDetailsPrewarmAction(
   opts: { isAnime?: boolean } = {},
 ): DetailsPrewarmAction | null {
   const keys = CANONICAL_KEYS.filter(
-    (key) => opts.isAnime || key !== 'srv_anidigital',
+    (key) => opts.isAnime || (key !== 'srv_anidigital' && key !== 'srv_meusanimes'),
   );
   const ordered = startupOrder(keys, hints);
   const primaryKey = ordered.find((key) => hints[key]?.listed === true);

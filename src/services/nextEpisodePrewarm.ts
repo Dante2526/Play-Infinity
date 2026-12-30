@@ -17,7 +17,8 @@ export type NextEpisodePrewarmProvider =
   | 'streamtape'
   | 'vidara'
   | 'lulu'
-  | 'anidigital';
+  | 'anidigital'
+  | 'meusanimes';
 
 export type NextEpisodePrewarmPriority = 'background' | 'low' | 'high';
 export type NextEpisodePrewarmResult = 'warmed' | 'discarded' | 'aborted' | 'failed';
@@ -44,6 +45,7 @@ export function prewarmProviderForServerKey(
     case 'srv_vidara': return 'vidara';
     case 'srv_lulu': return 'lulu';
     case 'srv_anidigital': return 'anidigital';
+    case 'srv_meusanimes': return 'meusanimes';
     default: return null;
   }
 }
@@ -56,6 +58,7 @@ const WARMED_TTL_MS: Record<NextEpisodePrewarmProvider, number> = {
   vidara: 60 * 60 * 1000,
   lulu: 60 * 60 * 1000,
   anidigital: 60 * 60 * 1000,
+  meusanimes: 60 * 60 * 1000,
 };
 
 const PRIORITY_RANK: Record<NextEpisodePrewarmPriority, number> = {
@@ -138,6 +141,19 @@ export function buildNextEpisodePrewarmUrl(input: NextEpisodePrewarmInput): stri
         aniParams.set('e', String(input.episode));
       }
       return `/api/anidigital-lookup?${aniParams.toString()}`;
+    }
+    case 'meusanimes': {
+      const maParams = new URLSearchParams({
+        name,
+        type: isMovie ? 'movie' : 'tv',
+        tmdb_id: String(input.id),
+        audio: 'dub',
+      });
+      if (!isMovie) {
+        maParams.set('s', String(input.season));
+        maParams.set('e', String(input.episode));
+      }
+      return `/api/meusanimes-lookup?${maParams.toString()}`;
     }
   }
 }

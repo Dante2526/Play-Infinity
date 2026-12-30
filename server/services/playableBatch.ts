@@ -70,7 +70,7 @@ export interface BatchConfirmedItem {
 export const BATCH_SERVER_KEYS = [
   "srv_byse", "srv_mixdrop", "srv_streamtape", "srv_saimo", "srv_saimo_hls",
   "srv_saimo_mp4", "srv_vidara", "srv_vip", "srv_watchplay",
-  "srv_anidigital",
+  "srv_anidigital", "srv_meusanimes",
 ] as const;
 
 const ENTRY_SERVER_MAP: Record<string, string> = {

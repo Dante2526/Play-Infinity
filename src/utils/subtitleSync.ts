@@ -129,7 +129,7 @@ export function serverProvidesOwnSubtitle(ctx: ServerSubtitleContext): boolean {
     return true;
   }
   const key = String(ctx.serverKey || "").trim().toLowerCase();
-  if ((key === "srv_anidigital" || key === "srv_consumet") && audio !== "dub" && audio !== "dublado") {
+  if ((key === "srv_anidigital" || key === "srv_meusanimes" || key === "srv_consumet") && audio !== "dub" && audio !== "dublado") {
     return true;
   }
   // Saimo só com legendado confirmado (acima): multi-áudio desconhecido

@@ -48,6 +48,8 @@ const PROFILES: Record<string, ResumeProfile> = {
   srv_lulu: { longPauseMs: 240_000, renewalCooldownMs: 240_000, resumeDeadlineMs: 7_000, strategy: "resolve" },
   // AnimesDigital: token de busca 45min, resolução cacheada 6h.
   srv_anidigital: { longPauseMs: 300_000, renewalCooldownMs: 300_000, resumeDeadlineMs: 7_000, strategy: "resolve" },
+  // MeusAnimes: SQLite/live + Blogger MP4 com renovação sob demanda.
+  srv_meusanimes: { longPauseMs: 240_000, renewalCooldownMs: 240_000, resumeDeadlineMs: 7_000, strategy: "resolve" },
   // Embed externo sanitizado: sem endpoint leve; só watchdog + fallback.
   srv_watchplay: { longPauseMs: 120_000, renewalCooldownMs: 0, resumeDeadlineMs: 6_000, strategy: "none" },
   srv_vip: { longPauseMs: 120_000, renewalCooldownMs: 0, resumeDeadlineMs: 6_000, strategy: "none" },
@@ -165,6 +167,19 @@ export function buildRenewalUrl(serverKey: string, identity: ResumeIdentity): st
         ani.set("e", String(identity.episode || 1));
       }
       return `/api/anidigital-lookup?${ani}`;
+    }
+    case "srv_meusanimes": {
+      const ma = new URLSearchParams({
+        name,
+        type: identity.type,
+        tmdb_id: String(identity.id),
+        audio: identity.audio === "leg" ? "leg" : "dub",
+      });
+      if (tv) {
+        ma.set("s", String(identity.season || 1));
+        ma.set("e", String(identity.episode || 1));
+      }
+      return `/api/meusanimes-lookup?${ma}`;
     }
     case "srv_saimo_hls":
     case "srv_saimo_mp4":

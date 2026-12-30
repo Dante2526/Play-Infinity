@@ -2045,7 +2045,7 @@ export function VideoPlayerModal({
   useEffect(() => {
     const provider = prewarmProviderForServerKey(selectedServerKey);
     if (!isOpen || !isSeries || error || !activeIframeUrl) return;
-    if (isAnimeMedia && provider !== 'anidigital') return;
+    if (isAnimeMedia && provider !== 'anidigital' && provider !== 'meusanimes') return;
     const targetId = Number(effectiveMovieId || tmdbId || resolvedId);
     if (!Number.isInteger(targetId) || targetId < 1) return;
     // Próximo DISPONÍVEL (temporada com buraco: E3 -> E5, não o E4 ausente;
@@ -2263,7 +2263,7 @@ export function VideoPlayerModal({
     if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
     if (getOfflineEpisodeIndex(targetId)[target.season]?.includes(target.episode)) return;
     const provider = prewarmProviderForServerKey(selectedServerKey);
-    if (isAnimeMedia && provider !== 'anidigital') return;
+    if (isAnimeMedia && provider !== 'anidigital' && provider !== 'meusanimes') return;
     const cleanName = title ? title.split(/\s*-\s*(?:T\d|Temporada|\d+ª\s*Temp)/i)[0].trim() : '';
     if (provider) {
       void triggerNextEpisodePrewarm({ provider, id: targetId, season: target.season, episode: target.episode, name: cleanName, priority: 'high' });
@@ -5912,6 +5912,8 @@ export function VideoPlayerModal({
       cleanUrl.startsWith("/api/saimo-proxy-iframe") ||
       cleanUrl.startsWith("/api/anidigital-proxy-iframe") ||
       cleanUrl.startsWith("/api/anidigital-stream") ||
+      cleanUrl.startsWith("/api/meusanimes-proxy-iframe") ||
+      cleanUrl.startsWith("/api/meusanimes-stream") ||
       cleanUrl.startsWith("/api/streamberry-proxy-iframe") ||
       cleanUrl.includes("watchplay.shop") ||
       cleanUrl.includes("myembed.biz") ||

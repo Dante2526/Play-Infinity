@@ -33,11 +33,13 @@ data/encontrei-catalog.db
 data/vizer-catalog.db
 data/saimo-catalog.db
 data/anidigital-catalog.db
+data/meusanimes-catalog.db
 data/test-saimo.db
 public/data/encontrei-catalog.db
 public/data/vizer-catalog.db
 public/data/saimo-catalog.db
 public/data/anidigital-catalog.db
+public/data/meusanimes-catalog.db
 data/saimo-catalog.db
 data/test-saimo.db
 
@@ -53,11 +55,14 @@ data/streamtape-resolve-cache.json
 data/streamberry-resolve-cache.json
 data/anidigital-resolve-cache.json
 data/anidigital-dead-urls.json
+data/meusanimes-resolve-cache.json
+data/meusanimes-dead-urls.json
 data/saimo-mp4-pins.json
 data/saimo-failed-urls.json
 # Identity-by-url: a CHAVE é a URL de mídia assinada — nunca commitar.
 data/streamberry-identity-by-url.json
 data/anidigital-identity-by-url.json
+data/meusanimes-identity-by-url.json
 # Caches compartilhados de evidência (liveDiscovered/presença/discovery/checks).
 data/live-discovered-cache.json
 data/recorded-presence-cache.json

@@ -208,7 +208,7 @@ export function parsePlayableBatch(
 const LOOKUP_SOURCE_KEYS = [
   'byse', 'mixdrop', 'mixdrop_encontrei', 'mixdrop_vizer', 'streamtape',
   'doodstream', 'saimo', 'vidara', 'lulu', 'lulustream', 'vip', 'myembed',
-  'watchplay', 'watchplayer', 'anidigital', 'ani', 'filemoon', 'voe',
+  'watchplay', 'watchplayer', 'anidigital', 'meusanimes', 'ani', 'filemoon', 'voe',
   'streamwish', 'vidhide', 'rpmshare', 'upns', 'player',
 ] as const;
 

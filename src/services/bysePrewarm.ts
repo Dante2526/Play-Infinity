@@ -243,7 +243,7 @@ function candidateFromItem(item: LooseItem, historyItems: LooseItem[]): BysePrew
   if (!item) return null;
   // Só títulos com chance real de Byse: filme/série (nunca live/anime) com tmdbId.
   if (item.type === 'live' || item.isLive || item.type === 'anime' || item.isAnime) return null;
-  if (item.category === 'animes' || item.serverKey === 'srv_anidigital') return null;
+  if (item.category === 'animes' || item.serverKey === 'srv_anidigital' || item.serverKey === 'srv_meusanimes') return null;
   const rawType = item.mediaType || item.type;
   const isSeries = rawType === 'series' || rawType === 'tv';
   if (!isSeries && rawType !== 'movie') return null;
@@ -259,7 +259,7 @@ function candidateFromItem(item: LooseItem, historyItems: LooseItem[]): BysePrew
   const saved = historyItems.find(
     (h) => h && Number(h.tmdbId || h.id) === tmdbId && ((h.mediaType || h.type) === 'series' || h.type === 'tv'),
   );
-  if (saved?.isAnime || saved?.serverKey === 'srv_anidigital') return null;
+  if (saved?.isAnime || saved?.serverKey === 'srv_anidigital' || saved?.serverKey === 'srv_meusanimes') return null;
   const season = Math.max(1, Number(saved?.season) || 1);
   const episode = Math.max(1, Number(saved?.episodeNumber ?? saved?.episode) || 1);
   return { id: tmdbId, type: 'tv', season, episode, name, key: prewarmKey(true, tmdbId, season, episode) };

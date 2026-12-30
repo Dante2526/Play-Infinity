@@ -22,6 +22,7 @@ export const PLAY_TELEMETRY_SERVERS: Record<string, string> = {
   srv_saimo_hls: "Saimo Play",
   srv_saimo_mp4: "Saimo Turbo",
   srv_anidigital: "AnimesDigital",
+  srv_meusanimes: "MeusAnimes",
   srv_vidara: "Vidara",
   srv_lulu: "Lulu",
 };

@@ -9,6 +9,8 @@ import { isServerBlacklisted } from "../../src/data/serverBlacklist";
 import { extractStreamberryCatalogIds, fetchStreamberryPlayers, isLuluEmbedUrl, isVidaraEmbedUrl, peekStreamberryPlayers, peekStreamberryStream, type StreamberryPlayerEntry } from "./streamberryResolver";
 import { peekVipMovieCheck, peekVipSeasonCheck, peekWatchPlayerMovieCheck } from "./playbackChecks";
 import { getAnidigitalStore } from "./anidigitalSqliteStore";
+import { getMeusAnimesStore } from "./meusanimesSqliteStore";
+import { peekMeusAnimesCache } from "./meusanimesResolver";
 import {
   loadCatalogs,
   getEncontreiMovieIndex,
@@ -293,7 +295,7 @@ function setLiveDiscovered(key: string, servers: Record<string,string>, serverAu
  * anterior resolveu/verificou o título. Negativo/expirado = sem hint
  * (ausência de hint nunca é prova de ausência de conteúdo).
  */
-const PRESENCE_SERVER_KEYS = new Set(['srv_byse', 'srv_streamtape', 'srv_mixdrop', 'srv_watchplay', 'srv_vip', 'srv_saimo', 'srv_saimo_hls', 'srv_saimo_mp4', 'srv_anidigital', 'srv_vidara']);
+const PRESENCE_SERVER_KEYS = new Set(['srv_byse', 'srv_streamtape', 'srv_mixdrop', 'srv_watchplay', 'srv_vip', 'srv_saimo', 'srv_saimo_hls', 'srv_saimo_mp4', 'srv_anidigital', 'srv_meusanimes', 'srv_vidara']);
 interface RecordedPresence { audioPriority: number; warmUntil: number; expires: number; at: number }
 // Achatado título:servidor (`movie:<id>:srv_vip`) e compartilhado entre
 // workers: evidência paga num worker lista no outro sem probe novo. Valor
@@ -377,6 +379,15 @@ export function anidigitalPresenceHint(payload: any): { audioPriority: number; w
   const hasLeg = valid(payload?.leg);
   if (!hasDub && !hasLeg) return null;
   // warm: a resolução sai do SQLite local (streamUrl já no payload), sem scrape.
+  return { audioPriority: hasDub ? 0 : 2, warm: true };
+}
+
+/** Hint do payload MeusAnimes (SQLite): dub/leg por episódio/filme, só com URL https não-blacklisted. Pura/testável. */
+export function meusanimesPresenceHint(payload: any): { audioPriority: number; warm: boolean } | null {
+  const valid = (choice: any) => Boolean(choice?.url && /^https:\/\//i.test(String(choice.url)) && !isServerBlacklisted(String(choice.url)));
+  const hasDub = valid(payload?.dub);
+  const hasLeg = valid(payload?.leg);
+  if (!hasDub && !hasLeg) return null;
   return { audioPriority: hasDub ? 0 : 2, warm: true };
 }
 
@@ -606,6 +617,37 @@ export function getPlaybackCataloguePresence(id: number, season?: number, episod
       if (hint) result.srv_anidigital = { audioPriority: hint.audioPriority, listed: true, warm: hint.warm, fileIds: [] };
     }
   } catch { /* store indisponível não derruba os demais hints */ }
+  // MeusAnimes / MeusDoramas via SQLite local (dub/leg por episódio ou filme).
+  // Só leitura de store local — sem fetch no caminho de candidates.
+  try {
+    const meusanimesStore = getMeusAnimesStore();
+    if (meusanimesStore) {
+      let payload: any;
+      if (tv) {
+        payload = meusanimesStore.episodeIndex.get(key);
+        if (!payload && season === 1 && episode! > 1) {
+          const seasons = [...(meusanimesStore.seriesSeasonsIndex.get(id) || [])]
+            .filter((n: number) => Number.isInteger(n) && n >= 1)
+            .sort((a: number, b: number) => a - b);
+          if (seasons.length > 1) {
+            let offset = 0;
+            for (const seasonNum of seasons) {
+              const epsInSeason = meusanimesStore.episodeIndex.seasonEpisodes(id, seasonNum);
+              if (epsInSeason.length > 0 && episode! <= offset + epsInSeason.length) {
+                payload = meusanimesStore.episodeIndex.get(`${id}:${seasonNum}:${epsInSeason[episode! - offset - 1] ?? (episode! - offset)}`);
+                break;
+              }
+              offset += epsInSeason.length;
+            }
+          }
+        }
+      } else {
+        payload = meusanimesStore.movieIndex.get(id) || meusanimesStore.episodeIndex.get(`${id}:1:1`);
+      }
+      const hint = meusanimesPresenceHint(payload);
+      if (hint) result.srv_meusanimes = { audioPriority: hint.audioPriority, listed: true, warm: hint.warm, fileIds: [] };
+    }
+  } catch { /* store indisponível não derruba os demais hints */ }
   // Peeks somente-leitura dos caches dos resolvers/checks (sem rede nova):
   // só evidência positiva fresca lista; stream já resolvido = warm, player/
   // check de presença = listed sem warm. Áudio: dub 0, desconhecido 1, leg 2.
@@ -622,6 +664,8 @@ export function getPlaybackCataloguePresence(id: number, season?: number, episod
     };
     const type = tv ? "tv" as const : "movie" as const;
     const cleanName = String(name || "").trim();
+    const maPeek = peekMeusAnimesCache({ tmdbId: id, name: cleanName, type, season, episode });
+    if (maPeek) mergePeek("srv_meusanimes", maPeek.audioPriority, maPeek.warm);
     if (cleanName) {
       const sbPlayers = peekStreamberryPlayers({ id, type, season, episode, name: cleanName });
       if (sbPlayers) {

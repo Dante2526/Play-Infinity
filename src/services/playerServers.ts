@@ -325,6 +325,34 @@ export function buildPlayerServers({
       },
       isMatch: (u: string) => u.includes('/api/anidigital-proxy-iframe'),
     });
+    // ── MeusAnimes HD: catálogo SQLite + modo live (Blogger MP4 720p) ──
+    // Prioridade PT-BR (dublado primeiro, fallback legendado). Aparece no
+    // modal Áudio + Servidor quando o SQLite ou o probe live confirma mídia.
+    list.splice(2, 0, {
+      key: 'srv_meusanimes',
+      label: 'MeusAnimes HD',
+      name: 'MeusAnimes',
+      badge: 'Anime HD',
+      buildUrl: (id: string, s?: number, e?: number) => {
+        const params = new URLSearchParams({
+          name: anidigitalName,
+          type: isSeries ? 'tv' : 'movie',
+          audio: 'dub',
+          cb: String(Date.now()),
+        });
+        const tid = Number(effectiveMovieId || tmdbId || id);
+        if (Number.isFinite(tid) && tid > 0) params.set('tmdb_id', String(tid));
+        if (isSeries) {
+          params.set('s', String(s ?? season));
+          params.set('e', String(e ?? episode));
+        }
+        if ((s === undefined || s === season) && (e === undefined || e === episode) && lastKnownTimeRef.current > 0) {
+          params.set('t', String(lastKnownTimeRef.current));
+        }
+        return '/api/meusanimes-proxy-iframe?' + params;
+      },
+      isMatch: (u: string) => u.includes('/api/meusanimes-proxy-iframe'),
+    });
   }
 
   const streamberryTitle = title?.split(/\s*-\s*(?:T\d|Temporada|\d+ª\s*Temp)/i)[0].trim() || '';

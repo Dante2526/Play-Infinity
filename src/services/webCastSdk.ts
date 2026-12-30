@@ -146,7 +146,7 @@ export function isDirectCastUrl(url: string): boolean {
   // não sufixo: *-stream também é wrapper, ver acima). O md-proxy é A
   // URL que o cast VOD resolve (format=json) e só passava por acidente
   // quando a query codificada continha ".mp4".
-  if (/^\/api\/(streamberry-hls|anidigital-stream|byse-stream|saimo-stream|streamtape-stream|md-proxy|live-stream-proxy|external-channel|saimo-source|iptv|saimo-hls-segment|anime\/hls-proxy)(\/|$)/.test(path)) return true;
+  if (/^\/api\/(streamberry-hls|anidigital-stream|meusanimes-stream|byse-stream|saimo-stream|streamtape-stream|md-proxy|live-stream-proxy|external-channel|saimo-source|iptv|saimo-hls-segment|anime\/hls-proxy)(\/|$)/.test(path)) return true;
   // CDN com token na query e sem extensão conhecida: aceita se a query
   // denuncia o formato; página embed (watchplay etc.) não tem isso.
   const q = parsed.search.toLowerCase();
@@ -213,7 +213,7 @@ export function classifyCastContentType(url: string): string | null {
       : 'application/x-mpegURL';
   }
   // Proxies de arquivo MP4 do próprio app (topo é o arquivo, não playlist).
-  if (/^\/api\/(md-proxy|streamtape-stream)(\/|$)/.test(path)) return 'video/mp4';
+  if (/^\/api\/(md-proxy|streamtape-stream|meusanimes-stream)(\/|$)/.test(path)) return 'video/mp4';
   if (/\.m3u8$/.test(path)) return 'application/x-mpegURL';
   if (/\.webm$/.test(path)) return 'video/webm';
   if (/\.ts$/.test(path)) return 'video/mp2t';

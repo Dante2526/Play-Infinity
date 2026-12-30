@@ -84,7 +84,11 @@ export const ALLOWED_STREAMING_DOMAINS: string[] = [
   "animesdigital.org",
   "api.anivideo.net",
   "cdn-s01.mywallpaper-4k-image.net",
-  "cdn-sv01.maximaimg.online"
+  "cdn-sv01.maximaimg.online",
+  "meusanimes.blog",
+  "serv01.meusdoramas.club",
+  "www.blogger.com",
+  "googlevideo.com"
 ];
 
 export const ALLOWED_LIVE_STREAMING_DOMAINS: string[] = [
