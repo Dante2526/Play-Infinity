@@ -15,7 +15,7 @@
 
 import type { RawEpisodeSegments, SegmentKind } from "./creditsMarker";
 
-export type ExtraSkipSourceId = "aniskip" | "publicmetadb" | "introhater";
+export type ExtraSkipSourceId = "aniskip" | "publicmetadb" | "introhater" | "introdb";
 
 export interface ExtraSkipSourceResult {
   source: ExtraSkipSourceId;
@@ -107,6 +107,6 @@ export async function fetchExtraSkipSources(
 
   const wanted: ExtraSkipSourceId[] = [];
   if (tmdbId) wanted.push("aniskip", "publicmetadb");
-  if (imdbId) wanted.push("introhater");
+  if (imdbId) wanted.push("introhater", "introdb");
   return Promise.all(wanted.map(fetchSource));
 }

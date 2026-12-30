@@ -103,7 +103,7 @@ test('fetch IntroHater no servidor: URL imdb:s:e, cache, 429 transitório, imdb 
   assert.equal(attempts, 1, '429 não vira ausência definitiva (negativo curto)');
 });
 
-test('cliente extra: só imdb consulta IntroHater; só tmdb não; preview atravessa', async () => {
+test('cliente extra: só imdb consulta IntroHater+IntroDB via servidor; só tmdb não; preview atravessa', async () => {
   const urls = [];
   const fetcher = async (url) => {
     urls.push(String(url));
@@ -112,10 +112,12 @@ test('cliente extra: só imdb consulta IntroHater; só tmdb não; preview atrave
   const onlyImdb = await client.fetchExtraSkipSources(
     { imdbId: 'tt0903747', season: 1, episode: 1 }, { fetcher },
   );
-  assert.deepEqual(onlyImdb.map((r) => r.source), ['introhater']);
+  assert.deepEqual(onlyImdb.map((r) => r.source), ['introhater', 'introdb']);
   assert.deepEqual(onlyImdb[0].segments.preview, { startSec: 2600, endSec: 2660 });
   assert.ok(urls[0].includes('/api/skip-markers/introhater?'), urls[0]);
   assert.ok(urls[0].includes('imdbId=tt0903747'), urls[0]);
+  assert.ok(urls[1].includes('/api/skip-markers/introdb?'), urls[1]);
+  assert.ok(urls[1].includes('imdbId=tt0903747'), urls[1]);
 
   urls.length = 0;
   const onlyTmdb = await client.fetchExtraSkipSources({ tmdbId: 42, season: 1, episode: 1 }, { fetcher });
@@ -163,10 +165,11 @@ test('PublicMetaDB preview entra no parse (botão Pular prévia)', () => {
   assert.ok(segments.some((s) => s.type === 'preview' && s.startMs === 2600000));
 });
 
-test('fiação: rota introhater registrada e cache do consenso v3', () => {
+test('fiação: rotas introhater/introdb registradas e cache do consenso v4', () => {
   const routes = read('server/routes/skipMarkerRoutes.ts');
   assert.ok(routes.includes('/api/skip-markers/introhater'));
+  assert.ok(routes.includes('/api/skip-markers/introdb'));
   const credits = read('src/services/creditsMarker.ts');
-  assert.ok(credits.includes('playinfinity_credits_markers_v3'));
+  assert.ok(credits.includes('playinfinity_credits_markers_v4'), 'v4: consenso v3 foi gravado sem IntroDB (CORS)');
   assert.ok(credits.includes('imdbId: validImdbId(query)'), 'extra recebe imdb p/ IntroHater');
 });

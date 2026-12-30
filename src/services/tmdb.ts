@@ -506,7 +506,7 @@ function scheduleTmdbListRevalidate(url: string): void {
  */
 const getTmdbApiBase = getApiBaseUrl;
 
-async function fetchTmdbRaw<T>(url: string, opts?: { silent?: boolean; cache?: boolean; revalidate?: boolean }): Promise<TmdbFetchOutcome<T>> {
+async function fetchTmdbRaw<T>(url: string, opts?: { silent?: boolean; cache?: boolean; revalidate?: boolean; timeoutMs?: number }): Promise<TmdbFetchOutcome<T>> {
   const now = Date.now();
   const cached = opts?.cache === false ? undefined : _clientTmdbCache.get(url);
   // Revalidação em background ignora o cache de memória fresco: senão
@@ -554,7 +554,7 @@ async function fetchTmdbRaw<T>(url: string, opts?: { silent?: boolean; cache?: b
           controller = new AbortController();
           timeoutId = setTimeout(() => {
             try { controller?.abort(); } catch(e){console.warn("Silenced error:", e);}
-          }, 9000);
+          }, opts?.timeoutMs ?? 9000);
         }
 
         const fetchOptions: RequestInit = {
@@ -630,7 +630,7 @@ async function fetchTmdbRaw<T>(url: string, opts?: { silent?: boolean; cache?: b
         // não deve poluir o console com warning amarelo a cada timeout.
         if (!opts?.silent) {
           if (err?.name === 'AbortError') {
-            console.warn(`[TMDB Service] Requisição abortada por timeout de 9s (${url}). Ativando fallback instantâneo...`);
+            console.warn(`[TMDB Service] Requisição abortada por timeout de ${(opts?.timeoutMs ?? 9000) / 1000}s (${url}). Ativando fallback instantâneo...`);
           } else {
             console.warn(`[TMDB Service] Proxy local inacessível (${err?.message || err}) em ${url}. Ativando fallback...`);
           }
@@ -2273,7 +2273,7 @@ export const getTimelinePreviewImages = async (
         ?? await resolveTmdbSeasonNumber(tmdbId, season as number);
       const tmdbEpisode = (episode as number) + (rangeSeg?.episodeOffset ?? sourceRange?.episodeOffset ?? 0);
       const epUrl = `/api/tmdb/tv/${tmdbId}/season/${tmdbSeason}/episode/${tmdbEpisode}/images`;
-      const epOutcome = await fetchTmdbRaw<any>(epUrl);
+      const epOutcome = await fetchTmdbRaw<any>(epUrl, { silent: true, timeoutMs: 4000 }); // prévia scrub é enfeite: sem warning nem espera de 9s
       if (epOutcome.ok && Array.isArray(epOutcome.data?.stills)) {
         epOutcome.data.stills.forEach((img: any) => pushUnique(img?.file_path));
       }
@@ -2282,7 +2282,7 @@ export const getTimelinePreviewImages = async (
 
     // Filme: backdrops do próprio filme (ilustrativos, sem timestamp).
     const movieUrl = `/api/tmdb/movie/${tmdbId}/images`;
-    const movieOutcome = await fetchTmdbRaw<any>(movieUrl);
+    const movieOutcome = await fetchTmdbRaw<any>(movieUrl, { silent: true, timeoutMs: 4000 });
     if (movieOutcome.ok && Array.isArray(movieOutcome.data?.backdrops)) {
       movieOutcome.data.backdrops.slice(0, 30).forEach((img: any) => pushUnique(img?.file_path));
     }

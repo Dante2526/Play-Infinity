@@ -57,6 +57,27 @@ export function shouldConsultVizerLive(
   return !/dublad/i.test(primary.audio || '');
 }
 
+/**
+ * Cópias do mesmo provedor vindas de fontes distintas (Encontrei x
+ * Vizer) são candidatas DISTINTAS: fileId diferente = arquivo
+ * diferente, e um pode ser placeholder/morto enquanto o outro tem o
+ * episódio (Reacher T1E6). Dedup só por fileId idêntico (mesma cópia
+ * nas duas fontes), mantendo o melhor áudio provado; ordem estável
+ * com dublado primeiro. Nenhuma fonte esconde a outra.
+ */
+export function mergeCatalogueCopies<T extends { fileId: string; source: string; audio: string }>(
+  candidates: Array<T | null | undefined>,
+): T[] {
+  const audioRank = (audio: string) => /dublad/i.test(audio || '') ? 0 : /legendad/i.test(audio || '') ? 2 : 1;
+  const byFileId = new Map<string, T>();
+  for (const candidate of candidates) {
+    if (!candidate?.fileId) continue;
+    const previous = byFileId.get(candidate.fileId);
+    if (!previous || audioRank(candidate.audio) < audioRank(previous.audio)) byFileId.set(candidate.fileId, candidate);
+  }
+  return [...byFileId.values()].sort((a, b) => audioRank(a.audio) - audioRank(b.audio));
+}
+
 /** Read both catalogue copies independently, including StreamTape-only entries.
  * A shared lookup avoids duplicate live scans when viewers start together. */
 const catalogueMediaSourcePending = new Map<string, Promise<Array<{ fileId: string; source: 'encontrei' | 'vizer'; audio: string }>>>();
@@ -119,20 +140,18 @@ async function getCatalogueMediaSources(provider: 'streamtape' | 'mixdrop', id: 
   if (!refresh) {
     const live = getLiveDiscoveredProvider(liveKey, provider);
     if (live) {
-      const audioRank = (audio: string) => /dublad/i.test(audio || '') ? 0 : /legendad/i.test(audio || '') ? 2 : 1;
       const indexSources = (['encontrei', 'vizer'] as const).map(source => {
         const entry = source === 'encontrei'
           ? (tv ? getEncontreiEpisodeIndex().get(epKey) : getEncontreiMovieIndex().get(id))
           : (tv ? getVizerEpisodeIndex().get(epKey) : getVizerMovieIndex().get(id));
         const fileId = cleanCatalogFileId(entry?.servers?.[provider]);
         return fileId ? { fileId, source, audio: entry.server_audio?.[provider] || entry.audio || '' } : null;
-      }).filter((value): value is NonNullable<typeof value> => !!value);
-      const byFileId = new Map<string, { fileId: string; source: 'encontrei' | 'vizer'; audio: string }>();
-      for (const candidate of [{ fileId: live.fileId, source: 'encontrei' as const, audio: live.audio }, ...indexSources, ...(cached && cached.expires > Date.now() ? cached.sources : [])]) {
-        const previous = byFileId.get(candidate.fileId);
-        if (!previous || audioRank(candidate.audio) < audioRank(previous.audio)) byFileId.set(candidate.fileId, candidate);
-      }
-      return [...byFileId.values()].sort((a, b) => audioRank(a.audio) - audioRank(b.audio));
+      });
+      return mergeCatalogueCopies([
+        { fileId: live.fileId, source: 'encontrei' as const, audio: live.audio },
+        ...indexSources,
+        ...(cached && cached.expires > Date.now() ? cached.sources : []),
+      ]);
     }
   }
   if (!refresh && cached && cached.expires > Date.now()) {
@@ -187,7 +206,7 @@ async function getCatalogueMediaSources(provider: 'streamtape' | 'mixdrop', id: 
     if (bestDiscovered) {
       setLiveDiscovered(liveKey, { [provider]: bestDiscovered.fileId }, { [provider]: bestDiscovered.audio });
     }
-    const sources = found.map(({ fileId, source, audio }) => ({ fileId, source, audio }));
+    const sources = mergeCatalogueCopies(found.map(({ fileId, source, audio }) => ({ fileId, source, audio })));
     if (sources.length) {
       if (catalogueMediaSourceCache.size >= 500) catalogueMediaSourceCache.delete(catalogueMediaSourceCache.keys().next().value!);
       catalogueMediaSourceCache.set(key, { expires: Date.now() + 30000, sources });
@@ -370,7 +389,21 @@ export async function getByseSources(id: number, season?: number, episode?: numb
   const cachedLive = !refresh ? getLiveDiscovered(liveKey) : undefined;
   const cachedByse = cleanCatalogFileId(cachedLive?.servers?.byse);
   if (cachedByse) {
-    return [{ fileId: cachedByse, audio: cachedLive?.server_audio?.byse || '', source: 'encontrei' as const }];
+    // A cópia pinada no liveDiscovered NÃO esconde a cópia da outra
+    // fonte: placeholder/morta de um lado cai pra cópia distinta do
+    // outro lado ainda dentro do Byse (pool sonda duração de cada
+    // fileId). Antes retornava só a pinada e o Vizer nem entrava.
+    const indexSources = (['encontrei', 'vizer'] as const).map(source => {
+      const entry = source === 'encontrei'
+        ? (tv ? getEncontreiEpisodeIndex().get(key) : getEncontreiMovieIndex().get(id))
+        : (tv ? getVizerEpisodeIndex().get(key) : getVizerMovieIndex().get(id));
+      const fileId = cleanCatalogFileId(entry?.servers?.byse);
+      return fileId ? { fileId, source, audio: entry.server_audio?.byse || entry.audio || '' } : null;
+    });
+    return mergeCatalogueCopies([
+      { fileId: cachedByse, audio: cachedLive?.server_audio?.byse || '', source: 'encontrei' as const },
+      ...indexSources,
+    ]);
   }
   const runSource = async (source: 'encontrei' | 'vizer', consultLive = true) => {
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -436,7 +469,7 @@ export async function getByseSources(id: number, season?: number, episode?: numb
   const primaryByse = await runSource('encontrei');
   const vizerEntryByse = cleanCatalogFileId((tv ? getVizerEpisodeIndex().get(key) : getVizerMovieIndex().get(id))?.servers?.byse);
   const vizerByse = await runSource('vizer', shouldConsultVizerLive(primaryByse, Boolean(vizerEntryByse), refresh));
-  const found = [primaryByse, vizerByse].filter((x): x is NonNullable<typeof x> => !!x).sort((a,b) => Number(a.audio !== 'Dublado') - Number(b.audio !== 'Dublado'));
+  const found = mergeCatalogueCopies([primaryByse, vizerByse]);
 
   // 3ª fonte live de catálogo (Streamberry, sem cookie, 0.38s da VPS):
   // acionada apenas quando encontrei + vizer não retornaram BYSE e há título informado.

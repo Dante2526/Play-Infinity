@@ -131,16 +131,16 @@ test('parse tolerante: ms, segundos, outro->credits, post-credits ignorado, conf
 
 test('URLs das fontes: TMDB sempre, IMDb quando houver', () => {
   const both = markers.buildMarkerSourceUrls({ tmdbId: 124364, imdbId: 'tt1234567', season: 1, episode: 1, durationSec: D });
-  assert.deepEqual(both.map((s) => s.source), ['theintrodb', 'introdb', 'skipdb']);
+  assert.deepEqual(both.map((s) => s.source), ['theintrodb', 'skipdb'], 'IntroDB saiu das diretas: via servidor (extra)');
   assert.match(both[0].url, /api\.theintrodb\.org\/v4\/media\?tmdb_id=124364&season=1&episode=1&duration_ms=2700000/);
-  assert.match(both[1].url, /api\.introdb\.app\/segments\?imdb_id=tt1234567&season=1&episode=1/);
-  assert.match(both[2].url, /api\.skipdb\.tv\/api\/segments\?imdb_id=tt1234567&season=1&episode=1&duration=2700/);
+  assert.match(both[1].url, /api\.skipdb\.tv\/api\/segments\?imdb_id=tt1234567&season=1&episode=1&duration=2700/);
+  assert.ok(!both.some((s) => s.url.includes('api.introdb.app')), 'IntroDB direto era bloqueado por CORS: só via /api/skip-markers/introdb');
   assert.ok(!both.some((s) => s.url.includes('publicmetadb')), 'PublicMetaDB fora: 401 sem API key + CORS vermelho');
 
   const tmdbOnly = markers.buildMarkerSourceUrls({ tmdbId: 1, season: 2, episode: 3, durationSec: D });
   assert.deepEqual(tmdbOnly.map((s) => s.source), ['theintrodb']);
   const imdbOnly = markers.buildMarkerSourceUrls({ imdbId: 'tt7654321', season: 2, episode: 3, durationSec: D });
-  assert.deepEqual(imdbOnly.map((s) => s.source), ['theintrodb', 'introdb', 'skipdb']);
+  assert.deepEqual(imdbOnly.map((s) => s.source), ['theintrodb', 'skipdb']);
   assert.match(imdbOnly[0].url, /imdb_id=tt7654321/);
   assert.deepEqual(markers.buildMarkerSourceUrls({ season: 1, episode: 1, durationSec: D }), []);
 });

@@ -50,7 +50,7 @@ test('busy admission control has no queue and bounded cache evicts older entries
 test('verifies actual MP4 or HLS bytes, never HTTP 200 login pages or empty video responses', async () => {
   for (const [body, type, expected] of [[mp4, 'video/mp4', 'available'], ['#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000\nvideo.m3u8', 'application/vnd.apple.mpegurl', 'available'], ['<html>Login</html>', 'video/mp4', 'unknown'], ['', 'video/mp4', 'unknown']]) {
     const found = await api.probeHealthMedia('http://fixture', new AbortController().signal, async (_, request) => {
-      assert.equal(request.headers.Range, 'bytes=0-1023'); return new Response(body, { headers: { 'content-type': type } });
+      assert.equal(request.headers.Range, 'bytes=0-1023'); return new Response(body, { status: body === mp4 ? 206 : 200, headers: { 'content-type': type, ...(body === mp4 ? { 'content-range': 'bytes 0-1023/524288000', 'content-length': '1024' } : {}) } });
     });
     assert.equal(found.state, expected);
   }
@@ -115,7 +115,7 @@ test('HTTP batch probes the requested episode, shares catalog lookup and hides s
     if (url.pathname === '/api/md-stream') return Response.json({ videoUrl: base + '/api/md-proxy?url=fixture-signed-secret' });
     if (url.pathname === '/api/streamtape-resolve') return Response.json({ proxyUrl: '/api/streamtape-stream?url=fixture-signed-secret' });
     assert.match(url.pathname, /\/api\/(md-proxy|streamtape-stream)/); assert.equal(options.headers.Range, 'bytes=0-1023');
-    return new Response(mp4, { status: 206 });
+    return new Response(mp4, { status: 206, headers: { 'content-range': 'bytes 0-1023/524288000', 'content-length': '1024' } });
   };
   try {
     const response = await nativeFetch(base + '/api/playback-health?id=213375&type=tv&s=2&e=3&servers=srv_streamtape,srv_mixdrop', { headers: { Host: 'untrusted.invalid' } });
@@ -143,7 +143,7 @@ test('VIP and WatchPlayer probes use exact episode adapters and verify media', a
       return new Response('Unavailable', { status: 404 });
     }
     assert.ok(['/api/live-stream-proxy'].includes(url.pathname));
-    return new Response('#EXTM3U\n#EXTINF:10,\nsegment.ts');
+    return new Response('#EXTM3U\n' + '#EXTINF:10,\nsegment.ts\n'.repeat(300) + '#EXT-X-ENDLIST');
   };
   try {
     const response = await nativeFetch(base + '/api/playback-health?id=77777&type=tv&s=3&e=4&servers=srv_vip,srv_watchplay');
@@ -204,7 +204,7 @@ test('probe available devolve audio e registra presença: candidates lista Vidar
         : Response.json({ available: false, provider: 'vidara', audio: 'leg' });
     }
     if (url.pathname === '/api/streamberry-stream') {
-      return new Response('#EXTM3U\n#EXTINF:10,\nsegment.ts');
+      return new Response('#EXTM3U\n' + '#EXTINF:10,\nsegment.ts\n'.repeat(300) + '#EXT-X-ENDLIST');
     }
     throw new Error('unexpected ' + url.pathname);
   };
@@ -229,6 +229,6 @@ test('cold BYSE startup health never calls its resolver or starts PoW',async()=>
  let calls=0;global.fetch=async()=>{calls++;throw Error('Must not resolve')};const r=await nativeFetch(base+'/api/playback-health?id=84958&type=tv&s=1&e=1&servers=srv_byse&startup=1');const d=await r.json();assert.equal(d.servers.srv_byse.state,'unknown');assert.equal(calls,0);
 });
 test('startup health caps requested providers at two',async()=>{
- const calls=[];global.fetch=async raw=>{calls.push(String(raw));if(String(raw).includes('md-stream'))return Response.json({proxyUrl:'/api/md-proxy?url=fixture'});if(String(raw).includes('streamtape-resolve'))return Response.json({proxyUrl:'/api/streamtape-stream?url=fixture'});return new Response(mp4)};
+ const calls=[];global.fetch=async raw=>{calls.push(String(raw));if(String(raw).includes('md-stream'))return Response.json({proxyUrl:'/api/md-proxy?url=fixture'});if(String(raw).includes('streamtape-resolve'))return Response.json({proxyUrl:'/api/streamtape-stream?url=fixture'});return new Response(mp4,{status:206,headers:{'content-range':'bytes 0-1023/524288000','content-length':'1024'}})};
  const r=await nativeFetch(base+'/api/playback-health?id=999341&type=movie&servers=srv_mixdrop,srv_streamtape,srv_vip&startup=1');const d=await r.json();assert.deepEqual(Object.keys(d.servers),['srv_mixdrop','srv_streamtape']);assert.ok(!calls.some(x=>x.includes('myembed-stream')));
 });

@@ -242,9 +242,9 @@ test('imdb external_ids: query de detalhes TV pede external_ids; propagação at
     /\(!autoSkipIntroEnabled \|\| activeSkipSegment\.kind === "preview"\)/);
 });
 
-test('imdb: com imdb_id as 3 fontes são consultadas; cache sem IMDb não bloqueia', () => {
+test('imdb: com imdb_id as fontes diretas + IntroDB via servidor; cache sem IMDb não bloqueia', () => {
   const withImdb = markers.buildMarkerSourceUrls({ tmdbId: 66732, imdbId: 'tt4574334', season: 1, episode: 1, durationSec: 3300 });
-  assert.deepEqual(withImdb.map((u) => u.source), ['theintrodb', 'introdb', 'skipdb']);
+  assert.deepEqual(withImdb.map((u) => u.source), ['theintrodb', 'skipdb'], 'diretas; IntroDB/IntroHater vão pelo extra via servidor');
   const without = markers.buildMarkerSourceUrls({ tmdbId: 66732, imdbId: null, season: 1, episode: 1, durationSec: 3300 });
   assert.deepEqual(without.map((u) => u.source), ['theintrodb']);
 

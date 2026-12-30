@@ -92,7 +92,7 @@ test('Bug 3: playbackHealth envia tmdb_id e nome higienizado para /api/anidigita
     if (u.pathname === '/api/anidigital-lookup') {
       return Response.json({ available: true, streamUrl: '/api/anidigital-stream?u=ok&sig=abc' });
     }
-    return new Response('#EXTM3U\n#EXTINF:6,\nseg.ts', {
+    return new Response('#EXTM3U\n' + '#EXTINF:6,\nseg.ts\n'.repeat(500) + '#EXT-X-ENDLIST', {
       status: 200,
       headers: { 'content-type': 'application/vnd.apple.mpegurl' },
     });

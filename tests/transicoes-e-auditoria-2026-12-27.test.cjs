@@ -57,7 +57,7 @@ test("auditoria 3: skipMarkerSources marca falha transitória, usa anti-SSRF e r
   assert.deepEqual(r2, { segments: [], transient: false });
 
   const routes = read("server/routes/skipMarkerRoutes.ts");
-  assert.equal((routes.match(/result\.transient \? "no-store" : "public, max-age=3600"/g) || []).length, 3);
+  assert.equal((routes.match(/result\.transient \? "no-store" : "public, max-age=3600"/g) || []).length, 4);
 
   const sourcesSrc = read("server/services/skipMarkerSources.ts");
   assert.match(sourcesSrc, /fetchWithValidatedRedirects/);

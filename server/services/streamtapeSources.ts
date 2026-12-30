@@ -1,5 +1,6 @@
 import { createMediaSourcePool, type PoolProbeResult, type PoolResolveResult } from './mediaSourcePool';
 import { readHealthPrefix } from './playbackHealth';
+import { isPlaceholderMp4Size } from './placeholderMedia';
 export type { CatalogueMediaSource as StreamtapeSource } from './mediaSourcePool';
 export function createStreamtapeSourcePool(options: {
   resolve: (fileId: string, refresh?: boolean) => Promise<PoolResolveResult>;
@@ -11,7 +12,8 @@ export function createStreamtapeSourcePool(options: {
     // 429/5xx da CDN = busy transitório, não fonte morta (não desce áudio).
     if (response.status === 429 || response.status >= 500) { await response.body?.cancel().catch(() => {}); return { busy: true as const }; }
     const bytes = await readHealthPrefix(response, 1024);
-    return response.ok && bytes.length >= 12 && new TextDecoder().decode(bytes.subarray(4, 8)) === 'ftyp';
+    // ftyp sozinho aprova placeholder anti-cópia de ~60s (poucos MB).
+    return response.ok && bytes.length >= 12 && new TextDecoder().decode(bytes.subarray(4, 8)) === 'ftyp' && !isPlaceholderMp4Size(response.headers);
   });
   return createMediaSourcePool({ ...options, probe });
 }

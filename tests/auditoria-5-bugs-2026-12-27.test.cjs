@@ -12,8 +12,8 @@ const read = (rel) => fs.readFileSync(path.join(root, rel), 'utf8');
 test('skipMarkerSources cancela corpo de 404/erro/dataset fora', () => {
   const src = read('server/services/skipMarkerSources.ts');
   assert.match(src, /async function cancelBody/);
-  assert.equal((src.match(/await cancelBody\(res\)/g) || []).length, 7,
-    'dataset + 404/erro das 3 fontes');
+  assert.equal((src.match(/await cancelBody\(res\)/g) || []).length, 9,
+    'dataset + 404/erro das 4 fontes (AniSkip/PublicMetaDB/IntroHater/IntroDB)');
   assert.match(src, /parsed\.version !== 2/, 'índice antigo em disco não serve');
   assert.match(src, /version: 2,/, 'índice novo gravado versionado');
 });

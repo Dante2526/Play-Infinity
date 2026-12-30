@@ -115,7 +115,7 @@ export const CREDITS_MARKER_PARTIAL_TTL_MS = 6 * 60 * 60 * 1000;
 // por até 30d. Entrada v1 vira miss e é repopulada na próxima consulta.
 // v3 (2026-12-27): + IntroHater (agregador) no consenso — entrada v2
 // esconderia a cobertura nova por até 30d.
-const STORAGE_KEY = "playinfinity_credits_markers_v3";
+const STORAGE_KEY = "playinfinity_credits_markers_v4"; // v4: IntroDB via servidor (v3 gravou consenso sem ele por CORS)
 const MAX_STORED_ENTRIES = 300;
 
 import { fetchExtraSkipSources } from "./skipMarkerExtraSources.ts";
@@ -167,10 +167,8 @@ export function buildMarkerSourceUrls(
 
   if (imdbId && season && episode) {
     const base = { imdb_id: imdbId, season: String(season), episode: String(episode) };
-    urls.push({
-      source: "introdb",
-      url: `https://api.introdb.app/segments?${new URLSearchParams(base).toString()}`,
-    });
+    // IntroDB.app via servidor (CORS só p/ introdb.app): ver
+    // skipMarkerExtraSources/fetchExtraSkipSources.
     const skipDbParams = new URLSearchParams(base);
     if (Number.isFinite(query.durationSec) && query.durationSec > 0) {
       skipDbParams.set("duration", String(Math.round(query.durationSec)));

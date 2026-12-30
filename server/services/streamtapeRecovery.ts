@@ -123,7 +123,10 @@ export function createStreamtapeRecovery(video: HTMLVideoElement, options: {
       if (!current()) return;
       if (!data) {
         const context = options.context;
-        if (!context || tried.size >= 3) { fatal(); return; }
+        // Teto alto mas finito: cópias distintas Encontrei/Vizer/Streamberry
+        // podem passar de 3; tried (exclude acumulado) impede repetir
+        // cópia e o pool já sonda todas as restantes a cada resolve.
+        if (!context || tried.size >= 8) { fatal(); return; }
         let url = '/api/streamtape-resolve?id=' + context.id + '&exclude=' + encodeURIComponent(Array.from(tried).join(','));
         if (context.season !== undefined && context.episode !== undefined) url += '&s=' + context.season + '&e=' + context.episode;
         if (context.name) url += '&name=' + encodeURIComponent(context.name);

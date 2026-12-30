@@ -1735,7 +1735,7 @@ export function VideoPlayerModal({
         const mergedHealth=healthRef.current.identity===identity?{...healthRef.current.servers,...health}:health;
         healthRef.current={identity,servers:mergedHealth};setServerHealth({identity,servers:mergedHealth});
         demoteStoredHints(identity,mergedHealth);
-        const plan=startupPlanRef.current;
+    const plan=startupPlanRef.current;
         if(plan?.identity===identity){const url=health.srv_byse?.iframeUrl;if(url?.startsWith('/api/byse-proxy-iframe?'))plan.urls.srv_byse=url;}
       });
     } catch (err) {
@@ -2823,9 +2823,60 @@ export function VideoPlayerModal({
       void handleServerSwitch(manualReturn.fromKey, true);
       return;
     }
+    // Rotação de cópia MixDrop (Encontrei x Vizer): QUALQUER falha da
+    // cópia atual (MSE, watchdog, 502) tenta a cópia distinta da outra
+    // fonte ANTES de sair do servidor — também no plano de startup,
+    // onde antes caía direto pro próximo servidor. O routing guarda
+    // as cópias já tentadas (exclude acumulado, sem repetir nem loop)
+    // e o pool do servidor sonda cada candidata (placeholder incluso).
+    const rotateMixdropCopy = async (): Promise<'rotated'|'exhausted'|'busy'|'cancelled'|'unavailable'> => {
+      if (selectedServerKey !== 'srv_mixdrop' || forceRetrySameServerRef.current || !(effectiveMovieId || tmdbId)) return 'unavailable';
+      const selectionEpoch = serverSelectionEpochRef.current;
+      const next = await mixdropRoutingRef.current.next({ id: (effectiveMovieId || tmdbId)!,
+        season: isSeries ? season : undefined, episode: isSeries ? episode : undefined,
+        name: title?.split(/\s*-\s*(?:T\d|Temporada|\d+ª\s*Temp)/i)[0].trim() });
+      if (selectionEpoch !== serverSelectionEpochRef.current || next.kind === 'cancelled') return 'cancelled';
+      if (next.kind === 'busy') return 'busy';
+      if (next.kind !== 'selected') return 'exhausted';
+      const url = buildBalancedMixdropUrl(next.fileId, season, episode, next.exclude);
+      if (!url) return 'exhausted';
+      // Troca de arquivo = fallback quente: origem confirmada, sem recuo.
+      const resumePosition = confirmedResumePosition();
+      const previousDuration = lastKnownDurationRef.current;
+      pendingSeekRef.current = null;
+      lastKnownTimeRef.current = resumePosition;
+      armResumePlan({
+        savedTimeSec: resumePosition,
+        savedDurationSec: previousDuration > 0 ? previousDuration : null,
+        cold: false,
+        label: `server:${selectedServerKey}`,
+      });
+      hasSeekedInitialTimeRef.current = false; bumpTransitionEpoch();
+      playbackConfirmedRef.current = false;
+      metadataStartedRef.current = false;
+      healthPlaybackStartedRef.current = false;
+      // Troca de arquivo com pausa intencional não autoplaya o
+      // arquivo novo: pending reaplica e o pausedReady relibera.
+      const mixdropWasPaused = hasIntentionalPause() ||
+        (pausedAtRef.current !== null && hasPlayedRef.current);
+      hasPlayedRef.current = mixdropWasPaused ? hasPlayedRef.current : false;
+      pausedAtRef.current = mixdropWasPaused ? (pausedAtRef.current ?? Date.now()) : null;
+      pendingManualPauseRef.current = mixdropWasPaused
+        ? { identity: healthIdentityRef.current, serverKey: selectedServerKey, requestedAtMs: Date.now(), lastSentAtMs: 0 }
+        : null;
+      intentionalPauseRef.current = null;
+      setPausedReady(false);
+      setIframeVisible(false);
+      setIsLoading(true); setError(null); setActiveIframeUrl(url); setUrlInput(url); setExtractedSource(url);
+      return 'rotated';
+    };
     const plan=startupPlanRef.current;
     if(plan&&plan.identity===healthIdentityRef.current&&!healthPlaybackStartedRef.current&&!playbackConfirmedRef.current) {
       if(fallbackAttemptsRef.current.has(selectedServerKey))return;
+      // Cópia MixDrop falhou na abertura: outra cópia (outra fonte)
+      // antes de sair do servidor. Esgotadas as cópias, cascata normal.
+      const rotation=await rotateMixdropCopy();
+      if(rotation==='rotated'||rotation==='busy'||rotation==='cancelled')return;
       fallbackAttemptsRef.current.add(selectedServerKey);
       const health=healthRef.current.identity===plan.identity?healthRef.current.servers:{};
       // Causa comum (4+ distintos falharam, log Harry Potter
@@ -2879,50 +2930,9 @@ export function VideoPlayerModal({
       return;
     }
 
-    // The iframe reports its actual selected file; do not infer it from the
-    // catalogue's old preference after adaptive routing selected another copy.
-    if (selectedServerKey === 'srv_mixdrop' && !forceRetrySameServerRef.current && (effectiveMovieId || tmdbId)) {
-      const selectionEpoch = serverSelectionEpochRef.current;
-      const next = await mixdropRoutingRef.current.next({ id: (effectiveMovieId || tmdbId)!,
-        season: isSeries ? season : undefined, episode: isSeries ? episode : undefined,
-        name: title?.split(/\s*-\s*(?:T\d|Temporada|\d+ª\s*Temp)/i)[0].trim() });
-      if (selectionEpoch !== serverSelectionEpochRef.current || next.kind === 'cancelled' || next.kind === 'busy') return;
-      if (next.kind === 'selected') {
-        const url = buildBalancedMixdropUrl(next.fileId, season, episode, next.exclude);
-        if (url) {
-          // Troca de arquivo = fallback quente: origem confirmada, sem recuo.
-          const resumePosition = confirmedResumePosition();
-          const previousDuration = lastKnownDurationRef.current;
-          pendingSeekRef.current = null;
-          lastKnownTimeRef.current = resumePosition;
-          armResumePlan({
-            savedTimeSec: resumePosition,
-            savedDurationSec: previousDuration > 0 ? previousDuration : null,
-            cold: false,
-            label: `server:${selectedServerKey}`,
-          });
-          hasSeekedInitialTimeRef.current = false; bumpTransitionEpoch();
-          playbackConfirmedRef.current = false;
-          metadataStartedRef.current = false;
-          healthPlaybackStartedRef.current = false;
-          // Troca de arquivo com pausa intencional não autoplaya o
-          // arquivo novo: pending reaplica e o pausedReady relibera.
-          const mixdropWasPaused = hasIntentionalPause() ||
-            (pausedAtRef.current !== null && hasPlayedRef.current);
-          hasPlayedRef.current = mixdropWasPaused ? hasPlayedRef.current : false;
-          pausedAtRef.current = mixdropWasPaused ? (pausedAtRef.current ?? Date.now()) : null;
-          pendingManualPauseRef.current = mixdropWasPaused
-            ? { identity: healthIdentityRef.current, serverKey: selectedServerKey, requestedAtMs: Date.now(), lastSentAtMs: 0 }
-            : null;
-          intentionalPauseRef.current = null;
-          setPausedReady(false);
-          setIframeVisible(false);
-          setIsLoading(true); setError(null); setActiveIframeUrl(url); setUrlInput(url); setExtractedSource(url);
-          return;
-        }
-      }
-      retrySameServerRef.current = true; forceRetrySameServerRef.current = false;
-    }
+    const rotation = await rotateMixdropCopy();
+    if (rotation === 'rotated' || rotation === 'busy' || rotation === 'cancelled') return;
+    if (rotation === 'exhausted') { retrySameServerRef.current = true; forceRetrySameServerRef.current = false; }
 
     // 2. Retry do mesmo servidor em caso de timeout de token (pausa longa),
     // com orçamento por janela: servidor que toca ~1s e morre em loop não
@@ -4868,7 +4878,7 @@ export function VideoPlayerModal({
             // (head→moov na cauda) no mesmo nó que já provou lento no
             // MSE — 4,5s matava antes dos metadados. 9s na retomada
             // (4,5 MSE + 9 = 13,5 < main 14s com alternativa).
-            const mseGraceMs = lastKnownTimeRef.current > 2 ? 9000 : 4500;
+            const mseGraceMs = lastKnownTimeRef.current > 2 || /sourcebuffer|append_failed/.test(String(event.data.reason || '')) ? 9000 : 4500; // erro de decode/append: nativo precisa head->moov mesmo do zero
             mseNativeGraceUntilRef.current = Date.now() + mseGraceMs;
             // O load nativo invalida metadados/autoplay do elemento MSE:
             // duration antiga não pode segurar o watchdog como "vivo",

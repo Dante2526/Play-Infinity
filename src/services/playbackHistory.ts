@@ -1374,9 +1374,16 @@ async function pushHistoryToCloud(
     deleteLegacyField = false,
   ) => {
     const remoteMap = isPlainMap(remoteHistory) ? remoteHistory : {};
-    const args = [
+    const diffArgs = [
       ...incrementalArgs(historyPath, remoteMap, historyCloudPayload(result.store)),
       ...incrementalArgs(deletedPath, isPlainMap(remoteDeleted) ? remoteDeleted : {}, result.deleted),
+    ];
+    // Diff vazio: NÃO escrever nem o timestamp. Commit só-de-timestamp
+    // (updateMask vazio no log 2026-12-29) forçava precondição de
+    // updateTime e perdia a corrida p/ outro sync/aba à toa.
+    if (!diffArgs.length && !(deleteLegacyField && isDefault)) return;
+    const args = [
+      ...diffArgs,
       new FieldPath("historicoAtualizadoEm"), serverTimestampValue(),
       ...(deleteLegacyField && isDefault
         ? [new FieldPath("playbackHistory"), deleteField()]
@@ -1517,7 +1524,7 @@ async function pushHistoryToCloud(
   if (docExists && incrementalAvailable() && !needsFullMigration(remoteHistory, remoteDeleted)) {
     const args: any[] = [];
     writeIncremental((a) => args.push(...a), remoteHistory, remoteDeleted, merged, hasLegacyField);
-    await (updateDoc as any)(targetRef, ...args);
+    if (args.length) await (updateDoc as any)(targetRef, ...args);
   } else if (isDefault) {
     await setDoc(targetRef, fullFields(merged, hasLegacyField), {
       mergeFields: ["historicoReproducao", "historicoRemovido", "historicoAtualizadoEm",

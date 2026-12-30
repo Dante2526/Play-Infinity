@@ -13,7 +13,7 @@ before(async()=>{
    if(mode==='redirect')return new Response(null,{status:302,headers:{location:'https://unrelated.invalid/private'}});
    if(mode==='html')return new Response('<html>advertisement</html>',{headers:{'content-type':'text/html'}});
    if(String(url).includes('master.m3u8'))return new Response('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1500000,RESOLUTION=1920x1080\nvariant.m3u8?token=secret',{headers:{'content-type':'application/vnd.apple.mpegurl'}});
-   if(String(url).includes('variant.m3u8'))return new Response('#EXTM3U\n#EXT-X-MAP:URI="init.mp4?token=secret"\n#EXTINF:6,\nsegment.ts?token=secret\n#EXT-X-ENDLIST');
+   if(String(url).includes('variant.m3u8'))return new Response('#EXTM3U\n#EXT-X-MAP:URI="init.mp4?token=secret"\n'+'#EXTINF:6,\nsegment.ts?token=secret\n'.repeat(500)+'#EXT-X-ENDLIST');
    return new Response(new Uint8Array([0x47,1,2,3]),{status:206,headers:{'content-type':'video/mp2t','content-range':'bytes 0-3/4','content-length':'4'}});
  } }));server=app.listen(0,'127.0.0.1');await new Promise(r=>server.once('listening',r));base='http://127.0.0.1:'+server.address().port;
 });
@@ -78,7 +78,7 @@ test('a valid cold source taking longer than six seconds is not reported unavail
   tickets:()=>tickets,
   sources:async()=>[{fileId:'cold-film',source:'vizer',audio:'Dublado'}],
   resolve:async()=>{await new Promise(r=>setTimeout(r,6200));return {fileId:'cold-film',m3u8:'https://r66nv9ed.com/cold.m3u8',resolvedAt:Date.now(),expiresAt:Date.now()+600000}},
-  fetch:async()=>new Response('#EXTM3U\n#EXTINF:6,\nsegment.ts\n#EXT-X-ENDLIST')
+  fetch:async()=>new Response('#EXTM3U\n'+'#EXTINF:6,\nsegment.ts\n'.repeat(500)+'#EXT-X-ENDLIST')
  }));
  const local=app.listen(0,'127.0.0.1');await new Promise(r=>local.once('listening',r));
  try{

@@ -520,9 +520,13 @@ async function pushWatchedToCloud(
     remote: RemoteWatched,
     result: WatchedStore,
   ) => {
-    const args = [
+    const diffArgs = [
       ...incrementalArgs(valuesPath, isPlainMap(remote.rawValues) ? remote.rawValues : {}, result.values),
       ...incrementalArgs(metaPath, isPlainMap(remote.rawMeta) ? remote.rawMeta : {}, sanitizeMetaForFirestore(result.meta)),
+    ];
+    if (!diffArgs.length && !(remote.hasLegacyField && isDefault)) return; // diff vazio: nem timestamp (corrida à toa)
+    const args = [
+      ...diffArgs,
       new FieldPath("episodiosAssistidosAtualizadoEm"), serverTimestampValue(),
       ...(remote.hasLegacyField && isDefault
         ? [new FieldPath("watchedEpisodes"), deleteField()]
@@ -621,7 +625,7 @@ async function pushWatchedToCloud(
   if (docExists && incrementalAvailable() && !needsFullMigration(remote)) {
     const args: any[] = [];
     writeIncremental((a) => args.push(...a), remote, merged);
-    await (updateDoc as any)(targetRef, ...args);
+    if (args.length) await (updateDoc as any)(targetRef, ...args);
   } else {
     await setDoc(targetRef, cloudFields(merged, remote.hasLegacyField), { merge: true });
   }

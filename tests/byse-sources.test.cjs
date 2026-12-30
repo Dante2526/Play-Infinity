@@ -3,7 +3,7 @@ const out=esbuild.buildSync({entryPoints:[path.join(__dirname,'../server/service
 const sources=[{fileId:'slow',source:'encontrei',audio:'Dublado'},{fileId:'fast',source:'vizer',audio:'Dublado'}];
 const delay=ms=>new Promise(r=>setTimeout(r,ms));
 test('BYSE cold sources resolve serially (no parallel PoW), warm sources compare latency, counts active and excludes failed copies',async()=>{
- const pool=createByseSourcePool({resolve:async id=>'https://r66nv9ed.com/'+id+'.m3u8',fetch:async url=>{await delay(String(url).includes('slow')?50:1);return new Response('#EXTM3U\n#EXTINF:6,\nsegment.ts')}});
+ const pool=createByseSourcePool({resolve:async id=>'https://r66nv9ed.com/'+id+'.m3u8',fetch:async url=>{await delay(String(url).includes('slow')?50:1);return new Response('#EXTM3U\n'+'#EXTINF:6,\nsegment.ts\n'.repeat(500))}});
  // Ambos frios: série, primeiro válido vence (sem corrida paralela de PoW).
  assert.equal((await pool.select(sources)).fileId,'slow');
  // Quente saudável e ocioso não paga resolução do frio irmão.

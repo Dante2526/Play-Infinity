@@ -215,13 +215,24 @@ router.get('/api/playback-health' , async (req, res) => {
       if(!hints.srv_byse.fileIds.some(hasWarmByseStream)) {
         return {state:'unknown',reason:'cold_resolution'};
       }
-      const cached=hints.srv_byse.fileIds.map(getWarmByseStream).find(Boolean);
-      if(!cached)return {state:'unknown',reason:'cold_resolution'};
+      // Cópias distintas (Encontrei x Vizer) são tentadas uma a uma:
+      // placeholder/morta de uma fonte cai pra cópia da outra ainda no
+      // Byse, e o ticket preparado sai da cópia que provou mídia.
+      const warmCopies=hints.srv_byse.fileIds.map(getWarmByseStream).filter(Boolean);
+      if(!warmCopies.length)return {state:'unknown',reason:'cold_resolution'};
       const context=`${type}:${id}:${type==='tv'?`${season}:${episode}`:''}`;
-      const prepared=getByseTickets().seal(cached.m3u8,cached.fileId,context);
-      const result=await probeHealthMedia(origin+'/api/byse-stream?ticket='+encodeURIComponent(prepared),signal);
-      const iframeParams=new URLSearchParams({id,name,prepared});if(type==='tv'){iframeParams.set('s',String(season));iframeParams.set('e',String(episode));}
-      return {...result,audio:audioOfPriority(hints.srv_byse.audioPriority),...(result.state==='available'?{iframeUrl:'/api/byse-proxy-iframe?'+iframeParams}: {})};
+      let lastResult:any=null;
+      for(const cached of warmCopies){
+        const prepared=getByseTickets().seal(cached.m3u8,cached.fileId,context);
+        const result=await probeHealthMedia(origin+'/api/byse-stream?ticket='+encodeURIComponent(prepared),signal);
+        lastResult=result;
+        if(result.state==='available'){
+          const iframeParams=new URLSearchParams({id,name,prepared});if(type==='tv'){iframeParams.set('s',String(season));iframeParams.set('e',String(episode));}
+          return {...result,audio:audioOfPriority(hints.srv_byse.audioPriority),iframeUrl:'/api/byse-proxy-iframe?'+iframeParams};
+        }
+        if(result.state!=='unavailable')break;
+      }
+      return {...lastResult,audio:audioOfPriority(hints.srv_byse.audioPriority)};
     }
     if (key === 'srv_saimo' || key === 'srv_saimo_hls' || key === 'srv_saimo_mp4') {
       // Saimo TV VOD em duas variantes: HLS (ABR + multi-áudio, default) e

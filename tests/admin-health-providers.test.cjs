@@ -180,7 +180,7 @@ async function mockFetch(url, options = {}) {
     return new Response(JSON.stringify({ success: true, proxyUrl: '/api/byse-stream?ticket=fixture' }), { status: 200, headers: { 'content-type': 'application/json' } });
   }
   if (href.includes('/api/byse-stream')) {
-    return new Response('#EXTM3U\n#EXTINF:10,\nsegment.ts', { status: 200, headers: { 'content-type': 'application/vnd.apple.mpegurl' } });
+    return new Response('#EXTM3U\n' + '#EXTINF:10,\nsegment.ts\n'.repeat(300) + '#EXT-X-ENDLIST', { status: 200, headers: { 'content-type': 'application/vnd.apple.mpegurl' } });
   }
   throw new Error('URL não mockada no teste: ' + href);
 }

@@ -50,6 +50,7 @@ export const ANIME_LISTS_DEFAULT_URL =
   "https://raw.githubusercontent.com/Fribb/anime-lists/master/anime-list-full.json";
 export const PUBLICMETADB_DEFAULT_BASE_URL = "https://publicmetadb.com";
 export const INTROHATER_DEFAULT_BASE_URL = "https://introhater.com";
+export const INTRODB_DEFAULT_BASE_URL = "https://api.introdb.app";
 
 const ANIME_LISTS_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const ANIME_LISTS_RETRY_COOLDOWN_MS = 10 * 60 * 1000;
@@ -210,6 +211,30 @@ export function parseIntroHaterSegments(data: any): NormalizedSkipSegment[] {
     if (Number.isFinite(votes) && votes < 0) continue;
     const seg = validSegment(type, Number(item?.start) * 1000, Number(item?.end) * 1000);
     if (seg) segments.push(seg);
+  }
+  return dedupeSegments(segments);
+}
+
+// ── IntroDB.app ────────────────────────────────────────────────────────────
+// CORS só p/ origem introdb.app: cliente direto era bloqueado em toda
+// abertura (console 2026-12-29). Via servidor, igual IntroHater.
+export function parseIntroDbSegments(data: any): NormalizedSkipSegment[] {
+  const items = Array.isArray(data) ? data : Array.isArray(data?.segments) ? data.segments : [];
+  const segments: NormalizedSkipSegment[] = [];
+  for (const item of items) {
+    const type = INTROHATER_LABEL_MAP[String(item?.type || item?.label || "").trim().toLowerCase()];
+    if (!type) continue;
+    const toMs=(ms:any,sec:any,bare:any)=>{const v=ms??(sec!=null?Number(sec)*1000:bare!=null?(Number(bare)<10000?Number(bare)*1000:Number(bare)):null);return v==null?null:Number(v)};
+    const seg=validSegment(type,toMs(item?.start_ms??item?.startMs,item?.start_sec??item?.startSec,item?.start),toMs(item?.end_ms??item?.endMs,item?.end_sec??item?.endSec,item?.end));
+    if(seg)segments.push(seg);
+  }
+  // Shape {intro:{...},recap:{...},credits/outro:{...}}
+  if(!items.length&&data&&typeof data==='object'){
+    for(const [key,type] of [['intro','intro'],['recap','recap'],['credits','credits'],['outro','credits'],['preview','preview']] as const){
+      const v=Array.isArray(data[key])?data[key][0]:data[key]; if(!v)continue;
+      const seg=validSegment(type,Number(v.start_ms??v.startMs??(v.start_sec??v.startSec??v.start)*1000),Number(v.end_ms??v.endMs??(v.end_sec??v.endSec??v.end)*1000));
+      if(seg)segments.push(seg);
+    }
   }
   return dedupeSegments(segments);
 }
@@ -557,10 +582,25 @@ export function createSkipMarkerSources(deps: SkipMarkerSourcesDeps = {}) {
     );
   }
 
+  async function fetchIntroDbSegments(query:{imdbId:string;season:number;episode:number}):Promise<SkipMarkerResult>{
+    const imdbId=String(query.imdbId||"").trim();
+    if(!/^tt\d+$/.test(imdbId))return{segments:[],transient:false};
+    return cachedResult(`introdb:${imdbId}:${query.season}:${query.episode}`,async()=>{
+      const base=(env.INTRODB_BASE_URL?.trim()||INTRODB_DEFAULT_BASE_URL).replace(/\/+$/,"");
+      const params=new URLSearchParams({imdb_id:imdbId,season:String(query.season),episode:String(query.episode)});
+      const res=await safeFetch(`${base}/segments?${params.toString()}`,{timeoutMs:UPSTREAM_TIMEOUT_MS,headers:{accept:"application/json"}});
+      if(res.status===404){await cancelBody(res);return{segments:[],definitive:true};}
+      if(!res.ok){await cancelBody(res);return{segments:[],definitive:false};}
+      const data=await readJsonWithCap(res,1024*1024);
+      if(!data)return{segments:[],definitive:false};
+      return{segments:parseIntroDbSegments(data),definitive:true};
+    });
+  }
   return {
     fetchAniSkipSegments,
     fetchPublicMetaDbSegments,
     fetchIntroHaterSegments,
+    fetchIntroDbSegments,
     // Aliases *Result da auditoria v1.5.160: mesmo {segments,transient}.
     fetchAniSkipResult: fetchAniSkipSegments,
     fetchPublicMetaDbResult: fetchPublicMetaDbSegments,

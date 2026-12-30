@@ -32,7 +32,7 @@ async function startRouter({ sources, resolve, fetch }) {
   await new Promise(r => server.once('listening', r));
   return { base: 'http://127.0.0.1:' + server.address().port, close: async () => { server.closeAllConnections(); await new Promise(r => server.close(r)); } };
 }
-const manifest = () => new Response('#EXTM3U\n#EXTINF:6,\nsegment.ts\n#EXT-X-ENDLIST', { headers: { 'content-type': 'application/vnd.apple.mpegurl' } });
+const manifest = () => new Response('#EXTM3U\n' + '#EXTINF:6,\nsegment.ts\n'.repeat(500) + '#EXT-X-ENDLIST', { headers: { 'content-type': 'application/vnd.apple.mpegurl' } });
 
 test('renewal com cópia única: exclude não garante 502 — re-resolve a mesma fresca como último recurso', async () => {
   const resolveCalls = [];

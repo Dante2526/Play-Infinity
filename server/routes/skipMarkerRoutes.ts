@@ -56,6 +56,14 @@ router.get("/api/skip-markers/introhater", async (req, res) => {
   return res.json(result.transient ? { segments: result.segments, transient: true } : { segments: result.segments });
 });
 
+router.get("/api/skip-markers/introdb", async (req, res) => {
+  const imdbId = String(req.query.imdbId || "").trim();
+  const season = Number(req.query.season); const episode = Number(req.query.episode);
+  const valid = /^tt\d+$/.test(imdbId) && Number.isInteger(season) && season >= 1 && Number.isInteger(episode) && episode >= 1;
+  const result = valid ? await skipMarkerSources.fetchIntroDbSegments({ imdbId, season, episode }).catch(() => ({ segments: [], transient: true })) : { segments: [], transient: false };
+  res.setHeader("Cache-Control", result.transient ? "no-store" : "public, max-age=3600");
+  return res.json(result.transient ? { segments: result.segments, transient: true } : { segments: result.segments });
+});
 router.get("/api/skip-markers/publicmetadb", async (req, res) => {
   const query = parseQuery(req);
   const result = query

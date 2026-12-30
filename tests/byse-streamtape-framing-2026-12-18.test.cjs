@@ -35,7 +35,7 @@ before(async () => {
 });
 after(() => { global.fetch = nativeFetch; });
 
-const manifest = () => new Response('#EXTM3U\n#EXTINF:6,\nsegment.ts\n#EXT-X-ENDLIST',
+const manifest = () => new Response('#EXTM3U\n' + '#EXTINF:6,\nsegment.ts\n'.repeat(500) + '#EXT-X-ENDLIST',
   { headers: { 'content-type': 'application/vnd.apple.mpegurl' } });
 
 /** Router Byse com 1 cópia; `segment` decide a resposta do segmento. */

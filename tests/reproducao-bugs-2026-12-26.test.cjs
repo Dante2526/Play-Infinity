@@ -91,7 +91,7 @@ test('bug4: resumePlay limpa flag e retoma em todos os wrappers', () => {
 
 test('bug5: graça MSE→nativo 9s na retomada + status imediato', () => {
   const modal = read('src/components/VideoPlayerModal.tsx');
-  assert.match(modal, /lastKnownTimeRef\.current > 2 \? 9000 : 4500/);
+  assert.match(modal, /lastKnownTimeRef\.current > 2 \|\| \/sourcebuffer\|append_failed\/\.test\(String\(event\.data\.reason \|\| ''\)\) \? 9000 : 4500/);
   assert.match(read('server/routes/streamtapeRoutes.ts'), /readySent = false;/);
   assert.match(read('server/routes/mixdrop.ts'), /loadedmetadata", function\(\) \{ sendStatus\(\); \}/);
 });

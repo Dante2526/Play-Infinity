@@ -1,3 +1,4 @@
+import { hlsManifestDurationSeconds, hlsVariantUrl, isPlaceholderDuration, isPlaceholderMp4Size } from './placeholderMedia';
 export type PlaybackHealthState = 'available' | 'unavailable' | 'unknown';
 export type PlaybackHealthAudio = 'dub' | 'leg' | 'unknown';
 export interface PlaybackHealthResult {
@@ -253,12 +254,39 @@ export async function probeHealthMedia(url: string, signal: AbortSignal, fetchIm
   const text = new TextDecoder().decode(prefix).trimStart();
   const type = response.headers.get('content-type') || '';
   // HTTP 200 can also be a login/error page: it is not evidence of media.
-  const mp4 = prefix.length >= 12 && new TextDecoder().decode(prefix.subarray(4, 8)) === 'ftyp';
+  // Placeholder anti-cópia ~60s também é ftyp, mas tem poucos MB.
+  const mp4 = prefix.length >= 12 && new TextDecoder().decode(prefix.subarray(4, 8)) === 'ftyp' && !isPlaceholderMp4Size(response.headers);
   // Masters HLS do FirePlayer (Saimo) têm linhas EXT-X-MEDIA gigantes (URIs
   // assinadas) — nos 1024 bytes do prefixo pode não aparecer nem #EXTINF nem
   // #EXT-X-STREAM-INF. Qualquer tag #EXT-X-* após #EXTM3U é playlist HLS
   // legítima; página de login não começa com #EXTM3U.
   const hls = text.startsWith('#EXTM3U') && /#EXT(?:INF|-X-[A-Z-]+):/.test(text);
+  if (hls) {
+    // Placeholder anti-cópia HLS (~60s) também começa com #EXTM3U: sem
+    // duração, o health marcava media_verified e o ticket preparado
+    // entregava a tela azul sem passar pelo pool. Lê o manifesto
+    // inteiro (teto 512KB); master segue a variante só same-origin
+    // (Byse reescrito) — variante externa não é buscada (anti-SSRF) e
+    // sem prova de duração o veredito antigo fica (fail-open).
+    try {
+      const manifestResponse = await fetchImpl(url, { signal });
+      if (manifestResponse.ok) {
+        let manifest = new TextDecoder().decode(await readHealthPrefix(manifestResponse, 512 * 1024));
+        let duration = hlsManifestDurationSeconds(manifest);
+        if (duration === null) {
+          const variant = hlsVariantUrl(manifest, url);
+          if (variant && new URL(variant).origin === new URL(url).origin) {
+            const variantResponse = await fetchImpl(variant, { signal });
+            if (variantResponse.ok) {
+              manifest = new TextDecoder().decode(await readHealthPrefix(variantResponse, 512 * 1024));
+              duration = hlsManifestDurationSeconds(manifest);
+            } else await variantResponse.body?.cancel().catch(() => {});
+          }
+        }
+        if (isPlaceholderDuration(duration)) return { state: 'unavailable', reason: 'placeholder_media' };
+      } else await manifestResponse.body?.cancel().catch(() => {});
+    } catch { /* sem prova de duração: fail-open */ }
+  }
   const transportStream = prefix.length >= 189 && prefix[0] === 0x47 && prefix[188] === 0x47;
   if (mp4 || hls || (type.includes('video/mp2t') && transportStream)) {
     // Stream que caiu pra legendado sinaliza no header (Saimo dub morto):
