@@ -78,7 +78,7 @@ export interface MeusAnimesSqliteStore {
   close(): void;
 }
 
-let _cached: { path: string; store: MeusAnimesSqliteStore } | null = null;
+let _cached: { path: string; mtimeMs: number; store: MeusAnimesSqliteStore } | null = null;
 
 export function openMeusAnimesSqlite(dbPath: string): MeusAnimesSqliteStore | null {
   if (!_sqliteOk) {
@@ -86,7 +86,12 @@ export function openMeusAnimesSqlite(dbPath: string): MeusAnimesSqliteStore | nu
     return null;
   }
   if (!dbPath) return null;
-  if (_cached && _cached.path === dbPath) return _cached.store;
+  // Cache por path+mtime: .db trocado no mesmo caminho (mv atômico) reabre
+  // sem restart — sem isso, um catálogo vazio/antigo ficava pinado.
+  let mtimeMs = 0;
+  try { mtimeMs = fs.statSync(dbPath).mtimeMs; } catch { return null; }
+  if (_cached && _cached.path === dbPath && _cached.mtimeMs === mtimeMs) return _cached.store;
+  if (_cached && _cached.path === dbPath) _cached.store.close();
   try {
     const db = new _DatabaseSync(dbPath, { readOnly: true });
     const v = db.prepare("SELECT value FROM meta WHERE key='schema_version'").get();
@@ -109,7 +114,7 @@ export function openMeusAnimesSqlite(dbPath: string): MeusAnimesSqliteStore | nu
         if (_cached && _cached.path === dbPath) _cached = null;
       },
     };
-    _cached = { path: dbPath, store };
+    _cached = { path: dbPath, mtimeMs, store };
     console.log(
       "[meusanimes-sqlite] DB aberto:",
       dbPath,
@@ -132,6 +137,33 @@ export function openMeusAnimesSqlite(dbPath: string): MeusAnimesSqliteStore | nu
 export function getMeusAnimesStore(): MeusAnimesSqliteStore | null {
   const p = findMeusAnimesDb();
   return p ? openMeusAnimesSqlite(p) : null;
+}
+
+let _readyCache: { path: string; mtimeMs: number; ready: boolean } | null = null;
+
+/**
+ * Trava da sonda (decisão de Near, 2026-12-30): sem o catálogo SQLite
+ * presente e não-vazio, o MeusAnimes NÃO sonda — nada de lookup ao vivo
+ * gastando orçamento de abertura/health na VPS. Quando o .db aparecer
+ * (ou for trocado, mtime novo), a trava abre sozinha, sem restart.
+ */
+export function isMeusAnimesCatalogReady(): boolean {
+  if (!_sqliteOk) return false;
+  const p = findMeusAnimesDb();
+  if (!p) return false;
+  let mtimeMs = 0;
+  try {
+    mtimeMs = fs.statSync(p).mtimeMs;
+  } catch {
+    return false;
+  }
+  if (_readyCache && _readyCache.path === p && _readyCache.mtimeMs === mtimeMs) {
+    return _readyCache.ready;
+  }
+  const store = openMeusAnimesSqlite(p);
+  const ready = Boolean(store && (store.episodeIndex.size > 0 || store.movieIndex.size > 0));
+  _readyCache = { path: p, mtimeMs, ready };
+  return ready;
 }
 
 /**

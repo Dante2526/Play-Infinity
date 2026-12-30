@@ -26,7 +26,7 @@ import {
 } from "../utils/httpSecurity";
 import { buildPlayerAudioNormalizerScript } from "../utils/playerAudioBoost";
 import { SCRUB_CAPTURE_SCRIPT } from "./scrubCaptureScript";
-import { getMeusAnimesStore } from "./meusanimesSqliteStore";
+import { getMeusAnimesStore, isMeusAnimesCatalogReady } from "./meusanimesSqliteStore";
 import {
   loadCatalogs,
   getEncontreiSeriesSeasonsIndex,
@@ -70,7 +70,7 @@ export interface MeusAnimesResolveResult {
   audio: "dub" | "leg";
   source: "sqlite" | "live" | "cache" | "none";
   title?: string;
-  reason?: "not_found" | "transient" | "invalid";
+  reason?: "not_found" | "transient" | "invalid" | "catalog_missing";
   failureKind?: HttpFailureKind;
 }
 
@@ -497,6 +497,9 @@ export function peekMeusAnimesCache(opts: {
   season?: number;
   episode?: number;
 }): { audioPriority: number; warm: boolean } | null {
+  // Trava da sonda: sem catálogo, nem hint de presença de cache antigo —
+  // o servidor não entra no seletor/cascata até o .db existir.
+  if (!isMeusAnimesCatalogReady()) return null;
   const key = makeCacheKey({ ...opts, audio: "dub" });
   const hit = resolveCache.get(key);
   if (!hit || !hit.sourceUrl) return null;
@@ -752,6 +755,13 @@ export async function resolveMeusAnimesStream(opts: MeusAnimesResolveOptions): P
   const hasName = Boolean(opts.name && opts.name.trim().length >= 2);
   if (!hasId && !hasName) {
     return { sourceUrl: null, dub: false, leg: false, audio: preferAudio, source: "none", reason: "invalid" };
+  }
+
+  // Trava da sonda (Near, 2026-12-30): sem o catálogo SQLite, não sonda —
+  // nada de modo live/cache gastando orçamento de abertura na VPS. Abre
+  // sozinha quando o .db aparecer; ausência aqui não é cacheada.
+  if (!isMeusAnimesCatalogReady()) {
+    return { sourceUrl: null, dub: false, leg: false, audio: preferAudio, source: "none", reason: "catalog_missing" };
   }
 
   // 1. SQLite-first (exceto quando force=true pede refresh ao vivo)

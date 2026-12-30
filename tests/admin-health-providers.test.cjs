@@ -287,9 +287,12 @@ test('health-check cobre catálogos, servidores de vídeo individuais e APIs com
   // Verde por categoria: card de catálogo/site fica ONLINE quando o site
   // responde ok (Encontrei/Vizer/Saimo/AnimesDigital), API+chave (TMDB)
   // idem; servidor de vídeo só com prova de reprodução de título real.
+  // MeusAnimes fora do verde neste cenário: sem catálogo SQLite no
+  // ambiente de teste, a trava da sonda (2026-12-30) mantém os dois
+  // cards NAO_CONFIRMADO sem sondar site/lookup — verde só com o .db.
   const provenOnline = new Set([
-    'Catálogo Encontrei.me', 'Catálogo Vizer', 'Catálogo Saimo TV', 'Catálogo AnimesDigital', 'Catálogo MeusAnimes', 'Catálogo HQ Now', 'TMDB API',
-    'Saimo (lookup)', 'AnimesDigital (lookup)', 'MeusAnimes (lookup)', 'Vidara HD (lookup)',
+    'Catálogo Encontrei.me', 'Catálogo Vizer', 'Catálogo Saimo TV', 'Catálogo AnimesDigital', 'Catálogo HQ Now', 'TMDB API',
+    'Saimo (lookup)', 'AnimesDigital (lookup)', 'Vidara HD (lookup)',
     // Servidores individuais provam com título real (Rauls/Duna), não homepage.
     'MixDrop', 'Streamtape', 'Byse', 'VIP Player', 'Watchplayer', 'Streamberry (Vidara)',
   ]);

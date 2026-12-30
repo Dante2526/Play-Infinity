@@ -9,7 +9,7 @@ import { getEncontreiResolverStatus } from "../services/encontreiResolver";
 import { getVizerCatalogStatus, getEncontreiCatalogStatus } from "../services/catalogueSources";
 import { getSaimoCatalogStatus } from "../services/saimoSqliteStore";
 import { getAnidigitalCatalogStatus, isAnidigitalSqliteAvailable, getAnidigitalSqliteLoadError, findAnidigitalDb } from "../services/anidigitalSqliteStore";
-import { getMeusAnimesCatalogStatus, isMeusAnimesSqliteAvailable, getMeusAnimesSqliteLoadError, findMeusAnimesDb } from "../services/meusanimesSqliteStore";
+import { getMeusAnimesCatalogStatus, isMeusAnimesSqliteAvailable, getMeusAnimesSqliteLoadError, findMeusAnimesDb, isMeusAnimesCatalogReady } from "../services/meusanimesSqliteStore";
 import { checkVizerHealth } from "../services/vizerDomains";
 import { getSentinelStatusShared, requestSentinelCheck, dismissSentinelAlerts, setSentinelPruneConfig, restorePrunedChannel, pruneConfirmedChannelsNow, registerAdminPushToken, sendPushToAdmins } from "../services/adminSentinel";
 import { isDelinquentUser } from "../services/dunningWatcher";
@@ -470,14 +470,26 @@ adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
    */
   const checkMeusAnimes = async () => {
     const catalog = getMeusAnimesCatalogStatus();
-    let note: string | undefined;
-    if (!isMeusAnimesSqliteAvailable()) {
-      note = `Catálogo SQLite local inativo (${getMeusAnimesSqliteLoadError() || "node:sqlite indisponível"}) — lookup via modo live.`;
-    } else if (!findMeusAnimesDb()) {
-      note = "meusanimes-catalog.db não encontrado no servidor — lookup via modo live.";
-    } else if (!catalog.episodes && !catalog.movies) {
-      note = "Catálogo SQLite local vazio — lookup via modo live.";
+    // Trava da sonda (Near, 2026-12-30): sem catálogo, não sonda o site
+    // nem o lookup — card honesto aguardando o .db, sem verde de modo live.
+    if (!isMeusAnimesCatalogReady()) {
+      const cause = !isMeusAnimesSqliteAvailable()
+        ? `Catálogo SQLite local inativo (${getMeusAnimesSqliteLoadError() || "node:sqlite indisponível"})`
+        : !findMeusAnimesDb()
+          ? "meusanimes-catalog.db não encontrado no servidor"
+          : "Catálogo SQLite local vazio";
+      return {
+        name: "Catálogo MeusAnimes",
+        url: "https://meusanimes.blog",
+        category: "catalog" as const,
+        status: "NAO_CONFIRMADO" as const,
+        latencyMs: null,
+        statusCode: 0,
+        catalog,
+        note: `${cause} — sonda travada até o catálogo existir; servidor fora do seletor/cascata.`,
+      };
     }
+    let note: string | undefined;
     const start = Date.now();
     try {
       const response = await fetch("https://serv01.meusdoramas.club/dashboard.php", {
@@ -664,6 +676,20 @@ adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
   // confirmado, nunca presumido.
   const playbackResults = await Promise.all(
     playbackTargets.map(async (target) => {
+      // Trava da sonda: sem catálogo MeusAnimes, a prova de reprodução
+      // dele não roda na bateria — card honesto aguardando o .db.
+      if (target.serverKey === "srv_meusanimes" && !isMeusAnimesCatalogReady()) {
+        return {
+          name: target.name,
+          url: target.url,
+          category: target.category,
+          serverKey: target.serverKey,
+          status: "NAO_CONFIRMADO" as const,
+          latencyMs: null,
+          statusCode: 0,
+          note: "Sonda travada até o catálogo SQLite existir — servidor fora do seletor/cascata.",
+        };
+      }
       const cacheable = target.serverKey === "srv_vidara";
       if (cacheable && !freshProbe) {
         const hit = playbackProbeCache.get(target.serverKey);

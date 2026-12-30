@@ -5,6 +5,7 @@ import { hasWarmByseStream, getWarmByseStream } from '../services/byse/core';
 import { Router } from 'express';
 import { isServerBlacklisted } from '../../src/data/serverBlacklist';
 import { getSaimoStore } from '../services/saimoSqliteStore';
+import { isMeusAnimesCatalogReady } from '../services/meusanimesSqliteStore';
 import { resolveSaimoEpisodeLive, resolveSaimoMovieLive } from '../services/saimoLiveResolver';
 import { createPlaybackHealthCache, probeHealthMedia, readHealthPrefix, lookupFailureHealth, playbackHealthBudgetMs, vipAudioFromHtml, watchAudioFromHtml, type PlaybackHealthAudio } from '../services/playbackHealth';
 import { createSharedFileCache } from '../services/sharedFileCache';
@@ -314,6 +315,9 @@ router.get('/api/playback-health' , async (req, res) => {
       return { ...result, audio, ...(result.state === 'available' ? { iframeUrl: `/api/anidigital-proxy-iframe?${anidigitalParams}` } : {}) };
     }
     if (key === 'srv_meusanimes') {
+      // Trava da sonda: sem catálogo SQLite, fora do seletor sem gastar
+      // lookup ao vivo (nem loopback) na abertura/health.
+      if (!isMeusAnimesCatalogReady()) return { state: 'unavailable', reason: 'catalog_missing' };
       const cleanName = name.split(/\s*-\s*(?:T\d|Temporada|\d+ª\s*Temp)/i)[0].trim();
       const maParams = new URLSearchParams({ name: cleanName || name, type, audio: 'dub' });
       if (/^[1-9]\d{0,9}$/.test(id)) {
