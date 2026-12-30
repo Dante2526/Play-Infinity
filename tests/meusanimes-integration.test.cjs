@@ -21,6 +21,7 @@ async function compile() {
         export {
           resolveMeusAnimesStream,
           lookupMeusAnimesSqlite,
+          mapUiSeasonToMeusAnimes,
           parseBloggerVideoHtml,
           isSafeMeusAnimesSourceUrl,
           isSafeMeusAnimesMediaUrl,
@@ -203,3 +204,161 @@ test('srv_meusanimes registrado no modal Áudio + Servidor, skin Netflix e playe
   });
   assert.equal(nonAnimeServers.some((s) => s.key === 'srv_meusanimes'), false);
 });
+
+test('mapUiSeasonToMeusAnimes alinha temporadas divididas (Black Clover UI T1..T5 vs MA T1=170, T2=13) sem alterar séries 1:1', async () => {
+  const mod = await compile();
+  const uiBlackClover = new Map([[1, 51], [2, 51], [3, 52], [4, 16], [5, 9]]);
+  const maBlackClover = new Map([[1, 170], [2, 13]]);
+
+  // T5E10..E13 (novos episódios que só existem em MA T2) → M2E10..E13 sem cap
+  const t5e10 = mod.mapUiSeasonToMeusAnimes(uiBlackClover, maBlackClover, 5, 10);
+  assert.equal(t5e10.season, 2);
+  assert.equal(t5e10.episode, 10);
+  assert.equal(t5e10.episodeOffset, 0);
+  assert.equal(t5e10.remapped, true);
+  assert.equal(t5e10.uiLimit, undefined);
+
+  const t5e11 = mod.mapUiSeasonToMeusAnimes(uiBlackClover, maBlackClover, 5, 11);
+  assert.equal(t5e11.season, 2);
+  assert.equal(t5e11.episode, 11);
+  assert.equal(t5e11.remapped, true);
+
+  // T1..T4 mapeiam para M1 com offsets acumulados (0, 51, 102, 154)
+  const t1e1 = mod.mapUiSeasonToMeusAnimes(uiBlackClover, maBlackClover, 1, 1);
+  assert.equal(t1e1.season, 1);
+  assert.equal(t1e1.episode, 1);
+  assert.equal(t1e1.episodeOffset, 0);
+  assert.equal(t1e1.uiLimit, 51);
+
+  const t2e1 = mod.mapUiSeasonToMeusAnimes(uiBlackClover, maBlackClover, 2, 1);
+  assert.equal(t2e1.season, 1);
+  assert.equal(t2e1.episode, 52);
+  assert.equal(t2e1.episodeOffset, 51);
+  assert.equal(t2e1.remapped, true);
+
+  const t4e16 = mod.mapUiSeasonToMeusAnimes(uiBlackClover, maBlackClover, 4, 16);
+  assert.equal(t4e16.season, 1);
+  assert.equal(t4e16.episode, 170);
+  assert.equal(t4e16.episodeOffset, 154);
+
+  // Mesmo que UI T5 tenha poucos episódios (ex.: 2), última temporada não é capada
+  const uiBlackCloverEarly = new Map([[1, 51], [2, 51], [3, 52], [4, 16], [5, 2]]);
+  const t5Early = mod.mapUiSeasonToMeusAnimes(uiBlackCloverEarly, maBlackClover, 5, 13);
+  assert.equal(t5Early.season, 2);
+  assert.equal(t5Early.episode, 13);
+  assert.equal(t5Early.uiLimit, undefined);
+
+  // Mesmo que UI T5 ainda não esteja no snapshot local (só S1..S4 somando 170), projeta T5 → M2
+  const uiWithoutS5 = new Map([[1, 51], [2, 51], [3, 52], [4, 16]]);
+  const t5Projected = mod.mapUiSeasonToMeusAnimes(uiWithoutS5, maBlackClover, 5, 10);
+  assert.equal(t5Projected.season, 2);
+  assert.equal(t5Projected.episode, 10);
+  assert.equal(t5Projected.remapped, true);
+  assert.equal(t5Projected.uiLimit, undefined);
+
+  // Série normal 1:1 não sofre remapeamento
+  const uiNormal = new Map([[1, 24], [2, 23]]);
+  const maNormal = new Map([[1, 24], [2, 23]]);
+  const normalRes = mod.mapUiSeasonToMeusAnimes(uiNormal, maNormal, 2, 5);
+  assert.equal(normalRes.season, 2);
+  assert.equal(normalRes.episode, 5);
+  assert.equal(normalRes.remapped, false);
+});
+
+test('resolveMeusAnimesStream mantém legendado quando dublado não saiu e promove automaticamente para dublado live assim que disponível', { skip: !sqlite3 }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ma-dub-up-'));
+  const dbPath = path.join(dir, 'meusanimes-catalog.db');
+  const db = new sqlite3.DatabaseSync(dbPath);
+  db.exec(`
+    CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
+    CREATE TABLE movies (tmdb_id INTEGER PRIMARY KEY, payload TEXT NOT NULL, slug TEXT);
+    CREATE TABLE episodes (
+      tmdb_id INTEGER NOT NULL, season INTEGER NOT NULL, episode INTEGER NOT NULL,
+      payload TEXT NOT NULL, slug TEXT,
+      PRIMARY KEY (tmdb_id, season, episode)
+    );
+    CREATE TABLE serie_ids (tmdb_id INTEGER PRIMARY KEY, serie_id INTEGER NOT NULL);
+  `);
+  db.prepare("INSERT INTO meta(key,value) VALUES('schema_version','1')").run();
+  const legOnlyPayload1 = JSON.stringify({
+    tmdb_id: 9973223,
+    season: 2,
+    episode: 11,
+    title: 'Black Clover',
+    slug: 'black-clover',
+    leg: { postId: 1424, siteTmdb: '9973223', url: 'https://www.blogger.com/video.g?token=AD6v5dxOnlyLegToken1234567890' },
+  });
+  const legOnlyPayload2 = JSON.stringify({
+    tmdb_id: 9973224,
+    season: 2,
+    episode: 11,
+    title: 'Black Clover',
+    slug: 'black-clover',
+    leg: { postId: 1425, siteTmdb: '9973224', url: 'https://www.blogger.com/video.g?token=AD6v5dxOnlyLegToken2234567890' },
+  });
+  db.prepare("INSERT INTO episodes(tmdb_id,season,episode,payload,slug) VALUES(9973223,2,11,?,?)").run(legOnlyPayload1, 'black-clover');
+  db.prepare("INSERT INTO episodes(tmdb_id,season,episode,payload,slug) VALUES(9973224,2,11,?,?)").run(legOnlyPayload2, 'black-clover');
+  db.close();
+
+  const prevEnv = process.env.MEUSANIMES_DB_PATH;
+  const origFetch = global.fetch;
+  process.env.MEUSANIMES_DB_PATH = dbPath;
+
+  try {
+    const mod = await compile();
+
+    // Caso 1: live ainda não tem dublado → retorna legendado do SQLite
+    global.fetch = async () => new Response(JSON.stringify([]), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+    const legRes = await mod.resolveMeusAnimesStream({
+      type: 'tv',
+      tmdbId: 9973223,
+      season: 2,
+      episode: 11,
+      name: 'Black Clover',
+      audio: 'dub',
+    });
+    assert.equal(legRes.source, 'sqlite');
+    assert.equal(legRes.dub, false);
+    assert.equal(legRes.leg, true);
+    assert.equal(legRes.audio, 'leg');
+    assert.ok(legRes.sourceUrl?.includes('OnlyLegToken1234567890'));
+
+    // Caso 2: live já publicou dublado → promove automaticamente para dublado
+    global.fetch = async (input) => {
+      const url = String(input);
+      if (url.includes('/search.php')) {
+        return new Response(JSON.stringify([
+          { post_id: 3832, title: 'Black Clover Dublado', tmdb: '99732242', is_movie: 0 },
+        ]), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (url.includes('/posts/get-video.php')) {
+        return new Response(JSON.stringify({
+          success: true,
+          videoUrl: 'https://www.blogger.com/video.g?token=AD6v5dxFreshDubLive1234567890',
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response('', { status: 404 });
+    };
+    const dubRes = await mod.resolveMeusAnimesStream({
+      type: 'tv',
+      tmdbId: 9973224,
+      season: 2,
+      episode: 11,
+      name: 'Black Clover',
+      audio: 'dub',
+    });
+    assert.equal(dubRes.source, 'live');
+    assert.equal(dubRes.dub, true);
+    assert.equal(dubRes.audio, 'dub');
+    assert.ok(dubRes.sourceUrl?.includes('FreshDubLive1234567890'));
+  } finally {
+    global.fetch = origFetch;
+    if (prevEnv === undefined) delete process.env.MEUSANIMES_DB_PATH;
+    else process.env.MEUSANIMES_DB_PATH = prevEnv;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+

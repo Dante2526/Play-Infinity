@@ -54,7 +54,9 @@ export function getMeusAnimesSqliteLoadError(): string | null {
 
 /** Procura meusanimes-catalog.db nos mesmos dirs que os outros catálogos. */
 export function findMeusAnimesDb(): string | null {
+  const envPath = (process.env.MEUSANIMES_DB_PATH || "").trim();
   const cands = [
+    ...(envPath ? [envPath] : []),
     path.join(process.cwd(), "public", "data", "meusanimes-catalog.db"),
     path.join(process.cwd(), "data", "meusanimes-catalog.db"),
   ];

@@ -27,6 +27,14 @@ import {
 import { buildPlayerAudioNormalizerScript } from "../utils/playerAudioBoost";
 import { SCRUB_CAPTURE_SCRIPT } from "./scrubCaptureScript";
 import { getMeusAnimesStore } from "./meusanimesSqliteStore";
+import {
+  loadCatalogs,
+  getEncontreiSeriesSeasonsIndex,
+  getEncontreiSeasonEpisodes,
+  getVizerSeriesSeasonsIndex,
+  getVizerEpisodeIndex,
+} from "./catalogueStore";
+import { SqliteEpisodeIndex } from "./vizerSqliteStore";
 import { createSharedFileCache } from "./sharedFileCache";
 import { createProviderCircuitBreaker } from "./providerCircuitBreaker";
 
@@ -194,6 +202,200 @@ function combineAbortSignals(external: AbortSignal | undefined, timeoutMs: numbe
 }
 
 /**
+ * Mapeia (temporada, episódio) do catálogo da UI (Encontrei/Vizer) para o
+ * esquema de temporadas do MeusAnimes (que segue o TMDB).
+ *
+ * Exemplo real — Black Clover (TMDB 73223):
+ *   - UI (Encontrei/Vizer): T1=51, T2=51, T3=52, T4=16 (soma=170), T5=9+
+ *   - MeusAnimes (TMDB):    M1=170, M2=13
+ * Resultado automático:
+ *   - UI T1..T4 → M1 com offsets 0, 51, 102, 154
+ *   - UI T5     → M2 com offset 0 (T5E10 → M2E10 Dublado; T5E11..13 → M2E11..13)
+ *
+ * Séries com numeração alinhada (M1 <= S1 + 5 e mesma estrutura) passam
+ * direto sem remapeamento. Função pura e testável.
+ */
+export function mapUiSeasonToMeusAnimes(
+  uiSeasonCounts: Map<number, number>,
+  maSeasonCounts: Map<number, number>,
+  requestedSeason: number,
+  requestedEpisode?: number
+): { season: number; episode: number | undefined; episodeOffset: number; remapped: boolean; uiLimit?: number } {
+  const maSeasons = [...maSeasonCounts.keys()].filter((n) => Number.isInteger(n) && n >= 1).sort((a, b) => a - b);
+  const uiSeasons = [...uiSeasonCounts.keys()].filter((n) => Number.isInteger(n) && n >= 1).sort((a, b) => a - b);
+
+  if (maSeasons.length === 0 || uiSeasons.length === 0) {
+    return { season: requestedSeason, episode: requestedEpisode, episodeOffset: 0, remapped: false };
+  }
+
+  // Só ativa remapeamento quando há evidência clara de agrupamento diferente:
+  // uma temporada do MeusAnimes engloba múltiplas temporadas da UI (ex.: M1=170 vs S1=51).
+  const firstMa = maSeasons[0];
+  const firstUi = uiSeasons[0];
+  const firstMaCount = maSeasonCounts.get(firstMa) || 0;
+  const firstUiCount = uiSeasonCounts.get(firstUi) || 0;
+  const hasSplitSeason =
+    (firstUi === 1 && firstMa === 1 && firstMaCount > firstUiCount + 10 && uiSeasons.length > maSeasons.length) ||
+    maSeasons.some((ms) => {
+      const mc = maSeasonCounts.get(ms) || 0;
+      const uc = uiSeasonCounts.get(ms) || 0;
+      return uc > 0 && mc >= uc * 2 && uiSeasons.length > maSeasons.length;
+    });
+
+  if (!hasSplitSeason) {
+    return { season: requestedSeason, episode: requestedEpisode, episodeOffset: 0, remapped: false };
+  }
+
+  // Alinha gulosamente cada temporada do MeusAnimes com 1 ou mais temporadas consecutivas da UI
+  const mapping = new Map<number, { maSeason: number; offset: number; uiLimit?: number }>();
+  let uiIdx = 0;
+
+  for (let mIdx = 0; mIdx < maSeasons.length; mIdx++) {
+    const maSeason = maSeasons[mIdx];
+    const maCount = maSeasonCounts.get(maSeason) || 0;
+
+    if (uiIdx >= uiSeasons.length) {
+      // UI ainda não listou esta temporada extra no índice local — projeta próxima temporada sequencial
+      const lastUiSeason = uiSeasons[uiSeasons.length - 1];
+      const projectedUiSeason = lastUiSeason + (mIdx - (maSeasons.length - 1)) + 1;
+      if (projectedUiSeason > lastUiSeason && !mapping.has(projectedUiSeason)) {
+        mapping.set(projectedUiSeason, { maSeason, offset: 0 });
+      }
+      continue;
+    }
+
+    const curUiSeason = uiSeasons[uiIdx];
+    const curUiCount = uiSeasonCounts.get(curUiSeason) || 0;
+
+    // Se a temporada atual do MeusAnimes absorve várias temporadas consecutivas da UI
+    // (exige haver pelo menos mais uma temporada na UI para evitar capar a última temporada em andamento)
+    if (curUiCount > 0 && curUiCount < maCount - 5 && uiIdx + 1 < uiSeasons.length) {
+      let acc = 0;
+      while (uiIdx < uiSeasons.length) {
+        const s = uiSeasons[uiIdx];
+        const c = uiSeasonCounts.get(s) || 0;
+        if (acc > 0 && acc + c > maCount + 5) break;
+        mapping.set(s, { maSeason, offset: acc, uiLimit: c > 0 ? c : undefined });
+        acc += c;
+        uiIdx++;
+        if (acc >= maCount - 2) break;
+      }
+    } else {
+      // Temporada 1:1 (ex.: M2 de Black Clover com UI T5)
+      mapping.set(curUiSeason, { maSeason, offset: 0 });
+      uiIdx++;
+    }
+  }
+
+  // Caso UI só tenha S1..S4 no índice (somando M1=170) e o usuário peça S5,
+  // e M2 exista no MeusAnimes: já foi projetado acima ou projetamos aqui.
+  const directMapped = mapping.get(requestedSeason);
+  if (directMapped) {
+    return {
+      season: directMapped.maSeason,
+      episode: requestedEpisode !== undefined ? requestedEpisode + directMapped.offset : undefined,
+      episodeOffset: directMapped.offset,
+      remapped: directMapped.maSeason !== requestedSeason || directMapped.offset !== 0,
+      uiLimit: directMapped.uiLimit,
+    };
+  }
+
+  // Se requestedSeason está logo após a última temporada mapeada para M_k e M_{k+1} existe
+  const maxMappedUi = Math.max(0, ...mapping.keys());
+  if (requestedSeason > maxMappedUi && maxMappedUi > 0) {
+    const lastMapped = mapping.get(maxMappedUi)!;
+    const nextMaIdx = maSeasons.indexOf(lastMapped.maSeason) + (requestedSeason - maxMappedUi);
+    if (nextMaIdx >= 0 && nextMaIdx < maSeasons.length) {
+      const targetMa = maSeasons[nextMaIdx];
+      return {
+        season: targetMa,
+        episode: requestedEpisode,
+        episodeOffset: 0,
+        remapped: targetMa !== requestedSeason,
+      };
+    }
+  }
+
+  return { season: requestedSeason, episode: requestedEpisode, episodeOffset: 0, remapped: false };
+}
+
+function collectUiSeasonCounts(tmdbId: number): Map<number, number> {
+  const counts = new Map<number, number>();
+  try {
+    loadCatalogs();
+    const encSeasons = getEncontreiSeriesSeasonsIndex().get(tmdbId) || [];
+    const vizSeasons = getVizerSeriesSeasonsIndex().get(tmdbId) || [];
+    const allSeasons = new Set<number>([...encSeasons, ...vizSeasons]);
+    const vizerIdx = getVizerEpisodeIndex();
+
+    for (const s of allSeasons) {
+      if (!Number.isInteger(s) || s < 1) continue;
+      const encEps = getEncontreiSeasonEpisodes(tmdbId, s);
+      let vizEps: number[] = [];
+      if (vizerIdx instanceof SqliteEpisodeIndex) {
+        vizEps = vizerIdx.seasonEpisodes(tmdbId, s);
+      }
+      const mergedCount = new Set([...encEps, ...vizEps]).size;
+      if (mergedCount > 0) counts.set(s, mergedCount);
+    }
+  } catch {
+    /* catálogo indisponível: segue sem remapeamento */
+  }
+  return counts;
+}
+
+function collectMeusAnimesSeasonCounts(tmdbId: number): Map<number, number> {
+  const counts = new Map<number, number>();
+  const store = getMeusAnimesStore();
+  if (!store) return counts;
+  const seasons = store.seriesSeasonsIndex.get(tmdbId) || [];
+  for (const s of seasons) {
+    if (!Number.isInteger(s) || s < 1) continue;
+    const eps = store.episodeIndex.seasonEpisodes(tmdbId, s);
+    if (eps.length > 0) counts.set(s, eps.length);
+  }
+  return counts;
+}
+
+/**
+ * Retorna os números de episódio (1-based na temporada da UI) disponíveis no
+ * `meusanimes-catalog.db` para `(tmdbId, requestedSeason)`, aplicando o
+ * mapeamento automático de temporadas quando necessário.
+ * Usado por `/api/catalog-season` para listar episódios novos (ex.: Black Clover T5E10–E13).
+ */
+export function getMeusAnimesSeasonEpisodesForUiSeason(tmdbId: number, requestedSeason: number): number[] {
+  if (!Number.isInteger(tmdbId) || tmdbId < 1 || !Number.isInteger(requestedSeason) || requestedSeason < 1) {
+    return [];
+  }
+  const store = getMeusAnimesStore();
+  if (!store) return [];
+
+  const maCounts = collectMeusAnimesSeasonCounts(tmdbId);
+  if (maCounts.size === 0) return [];
+  const uiCounts = collectUiSeasonCounts(tmdbId);
+  const mapped = mapUiSeasonToMeusAnimes(uiCounts, maCounts, requestedSeason);
+
+  const rawEps = store.episodeIndex.seasonEpisodes(tmdbId, mapped.season);
+  if (!rawEps.length) return [];
+
+  if (mapped.episodeOffset > 0) {
+    const out: number[] = [];
+    for (const epNum of rawEps) {
+      const localEp = epNum - mapped.episodeOffset;
+      if (localEp >= 1 && (!mapped.uiLimit || localEp <= mapped.uiLimit)) {
+        out.push(localEp);
+      }
+    }
+    return out;
+  }
+
+  if (mapped.uiLimit) {
+    return rawEps.filter((n) => n >= 1 && n <= mapped.uiLimit!);
+  }
+  return rawEps;
+}
+
+/**
  * Consulta somente-leitura no SQLite local (sem rede).
  * Também usada para hints de presença em `catalogueSources.ts`.
  */
@@ -203,17 +405,34 @@ export function lookupMeusAnimesSqlite(opts: {
   season?: number;
   episode?: number;
   audio?: "dub" | "leg";
-}): MeusAnimesResolveResult | null {
+}): (MeusAnimesResolveResult & { mappedSeason?: number; mappedEpisode?: number }) | null {
   const tid = Number(opts.tmdbId);
   if (!Number.isInteger(tid) || tid <= 0) return null;
   const store = getMeusAnimesStore();
   if (!store) return null;
 
   let payload: any = null;
+  let mappedSeason: number | undefined;
+  let mappedEpisode: number | undefined;
+
   if (opts.type === "tv") {
     const s = Math.max(1, Number(opts.season || 1));
     const e = Math.max(1, Number(opts.episode || 1));
-    payload = store.episodeIndex.get(`${tid}:${s}:${e}`);
+    const maCounts = collectMeusAnimesSeasonCounts(tid);
+    const uiCounts = maCounts.size > 0 ? collectUiSeasonCounts(tid) : new Map<number, number>();
+    const mapped = mapUiSeasonToMeusAnimes(uiCounts, maCounts, s, e);
+    mappedSeason = mapped.season;
+    mappedEpisode = mapped.episode ?? e;
+
+    payload = store.episodeIndex.get(`${tid}:${mappedSeason}:${mappedEpisode}`);
+    // Fallback para lookup direto se o mapeamento não achou
+    if (!payload && mapped.remapped) {
+      payload = store.episodeIndex.get(`${tid}:${s}:${e}`);
+      if (payload) {
+        mappedSeason = s;
+        mappedEpisode = e;
+      }
+    }
     // Suporte a numeração contínua na temporada 1 (mesma regra do AniDigital)
     if (!payload && s === 1 && e > 1) {
       const seasons = [...(store.seriesSeasonsIndex.get(tid) || [])]
@@ -224,9 +443,12 @@ export function lookupMeusAnimesSqlite(opts: {
         for (const seasonNum of seasons) {
           const epsInSeason = store.episodeIndex.seasonEpisodes(tid, seasonNum);
           if (epsInSeason.length > 0 && e <= offset + epsInSeason.length) {
-            payload = store.episodeIndex.get(
-              `${tid}:${seasonNum}:${epsInSeason[e - offset - 1] ?? (e - offset)}`
-            );
+            const targetEp = epsInSeason[e - offset - 1] ?? (e - offset);
+            payload = store.episodeIndex.get(`${tid}:${seasonNum}:${targetEp}`);
+            if (payload) {
+              mappedSeason = seasonNum;
+              mappedEpisode = targetEp;
+            }
             break;
           }
           offset += epsInSeason.length;
@@ -259,6 +481,8 @@ export function lookupMeusAnimesSqlite(opts: {
     audio: chosenAudio,
     source: "sqlite",
     title: typeof payload.title === "string" ? payload.title : undefined,
+    mappedSeason,
+    mappedEpisode,
   };
 }
 
@@ -510,9 +734,15 @@ async function resolveLive(opts: MeusAnimesResolveOptions): Promise<MeusAnimesRe
   }
 }
 
+const DUB_UPGRADE_NEGATIVE_TTL_MS = 30 * 60 * 1000; // 30 min sem re-consultar quando dub ainda não saiu
+const dubUpgradeCache = new Map<string, { url: string | null; title?: string; expiresAt: number }>();
+
 /**
  * Resolve o episódio/filme no MeusAnimes:
- *   1. SQLite local (`meusanimes-catalog.db`) — instantâneo
+ *   1. SQLite local (`meusanimes-catalog.db`) — instantâneo (com mapeamento de temporadas)
+ *      - Se o usuário pede dublado (`audio: "dub"`) mas o SQLite só tem legendado
+ *        (ex.: Black Clover T5E11–E13), faz uma checagem live leve (cacheada 30min):
+ *        se o dublado já saiu, ele toma conta automaticamente; senão toca o legendado!
  *   2. Cache compartilhado de resoluções live
  *   3. Modo live (`serv01.meusdoramas.club`) com dedupe em voo
  */
@@ -528,12 +758,83 @@ export async function resolveMeusAnimesStream(opts: MeusAnimesResolveOptions): P
   if (!opts.force && hasId) {
     const sqlHit = lookupMeusAnimesSqlite(opts);
     if (sqlHit && sqlHit.sourceUrl) {
+      // Se já tem dublado (ou usuário pediu legendado): retorno instantâneo!
+      if (preferAudio === "leg" || sqlHit.dub) {
+        return sqlHit;
+      }
+      // SQLite só tem legendado, mas queremos dublado: checa no modo live se o
+      // dublado já foi lançado (cacheado 30min se ainda não saiu, 2h se já saiu).
+      const liveS = sqlHit.mappedSeason ?? opts.season ?? 1;
+      const liveE = sqlHit.mappedEpisode ?? opts.episode ?? 1;
+      const upKey = `${opts.type}:${opts.tmdbId}:${liveS}:${liveE}`;
+      const upCached = dubUpgradeCache.get(upKey);
+      if (upCached && upCached.expiresAt > Date.now()) {
+        if (upCached.url) {
+          return {
+            sourceUrl: upCached.url,
+            dub: true,
+            leg: true,
+            audio: "dub",
+            source: "live",
+            title: upCached.title || sqlHit.title,
+          };
+        }
+        return sqlHit;
+      }
+      try {
+        const liveCheck = await resolveLive({
+          ...opts,
+          season: opts.type === "tv" ? liveS : undefined,
+          episode: opts.type === "tv" ? liveE : undefined,
+          audio: "dub",
+        });
+        if (liveCheck.sourceUrl && liveCheck.dub) {
+          if (dubUpgradeCache.size >= 500) {
+            const oldest = dubUpgradeCache.keys().next().value;
+            if (oldest) dubUpgradeCache.delete(oldest);
+          }
+          dubUpgradeCache.set(upKey, {
+            url: liveCheck.sourceUrl,
+            title: liveCheck.title,
+            expiresAt: Date.now() + RESOLVE_CACHE_TTL_MS,
+          });
+          return {
+            sourceUrl: liveCheck.sourceUrl,
+            dub: true,
+            leg: true,
+            audio: "dub",
+            source: "live",
+            title: liveCheck.title || sqlHit.title,
+          };
+        }
+        dubUpgradeCache.set(upKey, {
+          url: null,
+          expiresAt: Date.now() + DUB_UPGRADE_NEGATIVE_TTL_MS,
+        });
+      } catch {
+        /* falha transitória na checagem de dublado mantém o legendado funcionando */
+      }
       return sqlHit;
     }
   }
 
+  // Mapeia (season, episode) também para o caminho live quando o título tem
+  // divisão de temporadas diferente entre Encontrei/Vizer e MeusAnimes.
+  let effectiveOpts = opts;
+  if (opts.type === "tv" && hasId && opts.season !== undefined) {
+    const tid = Number(opts.tmdbId);
+    const maCounts = collectMeusAnimesSeasonCounts(tid);
+    if (maCounts.size > 0) {
+      const uiCounts = collectUiSeasonCounts(tid);
+      const mapped = mapUiSeasonToMeusAnimes(uiCounts, maCounts, Math.max(1, Number(opts.season)), opts.episode);
+      if (mapped.remapped) {
+        effectiveOpts = { ...opts, season: mapped.season, episode: mapped.episode };
+      }
+    }
+  }
+
   // 2. Cache compartilhado
-  const cacheKey = makeCacheKey(opts);
+  const cacheKey = makeCacheKey(effectiveOpts);
   if (!opts.force) {
     const cached = resolveCache.get(cacheKey);
     if (cached) {
@@ -563,7 +864,7 @@ export async function resolveMeusAnimesStream(opts: MeusAnimesResolveOptions): P
   const existing = inFlightResolve.get(cacheKey);
   if (existing && !opts.force) return existing;
 
-  const task = resolveLive(opts)
+  const task = resolveLive(effectiveOpts)
     .then((result) => {
       if (result.sourceUrl) {
         resolveCache.set(

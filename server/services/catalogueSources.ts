@@ -9,8 +9,7 @@ import { isServerBlacklisted } from "../../src/data/serverBlacklist";
 import { extractStreamberryCatalogIds, fetchStreamberryPlayers, isLuluEmbedUrl, isVidaraEmbedUrl, peekStreamberryPlayers, peekStreamberryStream, type StreamberryPlayerEntry } from "./streamberryResolver";
 import { peekVipMovieCheck, peekVipSeasonCheck, peekWatchPlayerMovieCheck } from "./playbackChecks";
 import { getAnidigitalStore } from "./anidigitalSqliteStore";
-import { getMeusAnimesStore } from "./meusanimesSqliteStore";
-import { peekMeusAnimesCache } from "./meusanimesResolver";
+import { lookupMeusAnimesSqlite, peekMeusAnimesCache } from "./meusanimesResolver";
 import {
   loadCatalogs,
   getEncontreiMovieIndex,
@@ -617,34 +616,19 @@ export function getPlaybackCataloguePresence(id: number, season?: number, episod
       if (hint) result.srv_anidigital = { audioPriority: hint.audioPriority, listed: true, warm: hint.warm, fileIds: [] };
     }
   } catch { /* store indisponível não derruba os demais hints */ }
-  // MeusAnimes / MeusDoramas via SQLite local (dub/leg por episódio ou filme).
+  // MeusAnimes / MeusDoramas via SQLite local (dub/leg por episódio ou filme),
+  // já com mapeamento de temporadas divididas (ex.: Black Clover UI T5E10 → MA T2E10).
   // Só leitura de store local — sem fetch no caminho de candidates.
   try {
-    const meusanimesStore = getMeusAnimesStore();
-    if (meusanimesStore) {
-      let payload: any;
-      if (tv) {
-        payload = meusanimesStore.episodeIndex.get(key);
-        if (!payload && season === 1 && episode! > 1) {
-          const seasons = [...(meusanimesStore.seriesSeasonsIndex.get(id) || [])]
-            .filter((n: number) => Number.isInteger(n) && n >= 1)
-            .sort((a: number, b: number) => a - b);
-          if (seasons.length > 1) {
-            let offset = 0;
-            for (const seasonNum of seasons) {
-              const epsInSeason = meusanimesStore.episodeIndex.seasonEpisodes(id, seasonNum);
-              if (epsInSeason.length > 0 && episode! <= offset + epsInSeason.length) {
-                payload = meusanimesStore.episodeIndex.get(`${id}:${seasonNum}:${epsInSeason[episode! - offset - 1] ?? (episode! - offset)}`);
-                break;
-              }
-              offset += epsInSeason.length;
-            }
-          }
-        }
-      } else {
-        payload = meusanimesStore.movieIndex.get(id) || meusanimesStore.episodeIndex.get(`${id}:1:1`);
-      }
-      const hint = meusanimesPresenceHint(payload);
+    const sqlHit = lookupMeusAnimesSqlite({
+      tmdbId: id,
+      type: tv ? "tv" : "movie",
+      season,
+      episode,
+      audio: "dub",
+    });
+    if (sqlHit?.sourceUrl) {
+      const hint = meusanimesPresenceHint(sqlHit.dub ? { dub: { url: sqlHit.sourceUrl } } : { leg: { url: sqlHit.sourceUrl } });
       if (hint) result.srv_meusanimes = { audioPriority: hint.audioPriority, listed: true, warm: hint.warm, fileIds: [] };
     }
   } catch { /* store indisponível não derruba os demais hints */ }

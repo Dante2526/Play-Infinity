@@ -63,6 +63,7 @@ export { resolveEncontreiEpisode, resolveEncontreiMovie, getEncontreiResolverSta
 import { getByseSources, getPlaybackCataloguePresence } from "../services/catalogueSources";
 import { getAnidigitalStore } from "../services/anidigitalSqliteStore";
 import { getMeusAnimesStore } from "../services/meusanimesSqliteStore";
+import { getMeusAnimesSeasonEpisodesForUiSeason } from "../services/meusanimesResolver";
 import {
   PlayableProbeCache, getProbeCacheKey, normalizeBatchItems, evidenceFromPresence,
   evidenceFromCatalogEntry, evidenceFromSaimoEntry, mergeEvidence, mapWithConcurrency,
@@ -197,7 +198,10 @@ router.get('/api/catalog-season', async (req, res) => {
         if (k.startsWith(prefix) && Number.isInteger(ep.episode) && ep.episode > 0) vizerNumbers.push(ep.episode);
       }
     }
-    const union = (a: number[]) => [...new Set([...a, ...vizerNumbers])].sort((x, y) => x - y);
+    // Episódios do MeusAnimes mapeados para a temporada da UI também somam
+    // (ex.: Black Clover T5 tem 1..9 no Encontrei e 1..13 no MeusAnimes T2).
+    const meusAnimesNumbers = getMeusAnimesSeasonEpisodesForUiSeason(id, season);
+    const union = (a: number[]) => [...new Set([...a, ...vizerNumbers, ...meusAnimesNumbers])].sort((x, y) => x - y);
     const cached = seasonListingCache.get(key);
     if (cached && cached.expires > Date.now()) {
       return res.json({ season, episodes: union(cached.episodes), source: 'encontrei-live' });
