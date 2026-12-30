@@ -594,3 +594,49 @@ export async function handlePlaybackLeaseRequest(
   );
   res.status(result.status).json(result.body);
 }
+
+/**
+ * Admin: quem está com player aberto agora (lease vivo), por uid.
+ * Só rótulos — leaseId/sessionId nunca saem. Lease pausado conta
+ * (player aberto segura a tela); presença de navegação NÃO entra.
+ */
+export interface AdminPlaybackNowDevice {
+  deviceId: string;
+  label: string;
+  deviceType: string;
+  profileName: string;
+  kind: PlaybackLeaseKind;
+  startedAt: number;
+  lastSeenAt: number;
+}
+export function summarizeAdminPlaybackNow(
+  docs: Array<{ uid: string; leases?: unknown }>,
+  now: number = Date.now(),
+): Record<string, AdminPlaybackNowDevice[]> {
+  const byUid: Record<string, AdminPlaybackNowDevice[]> = {};
+  for (const doc of docs || []) {
+    if (!doc?.uid || !doc.leases || typeof doc.leases !== "object") continue;
+    const alive = pruneExpiredLeases(doc.leases as LeaseMap, now);
+    const devices = activeLeaseDevices(alive).map((d) => ({
+      deviceId: d.deviceId,
+      label: d.label,
+      deviceType: d.deviceType,
+      profileName: d.profileName,
+      kind: d.kind,
+      startedAt: d.startedAt,
+      lastSeenAt: d.lastSeenAt,
+    }));
+    if (devices.length) byUid[doc.uid] = devices;
+  }
+  return byUid;
+}
+export async function fetchAdminPlaybackNow(now: number = Date.now()) {
+  const db = getAdminDb();
+  if (!db) return { available: false, byUid: {} as Record<string, AdminPlaybackNowDevice[]> };
+  // Lease vivo expira em 75s e toda escrita carimba updatedAt:
+  // janela de 3min cobre heartbeat que pulou escrita por TTL fresco.
+  const snap = await db.collection("playback_leases")
+    .where("updatedAt", ">=", now - 3 * 60_000).get();
+  const docs = snap.docs.map((d: any) => ({ uid: d.id, leases: d.data()?.leases }));
+  return { available: true, byUid: summarizeAdminPlaybackNow(docs, now) };
+}

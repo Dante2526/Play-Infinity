@@ -200,8 +200,10 @@ test('servidor com legenda própria não recebe externa automática (hardsub/emb
   // Saimo legendado = faixa embutida; desconhecido não apaga a externa
   assert.equal(sync.serverProvidesOwnSubtitle({ serverKey: 'srv_saimo_hls', audio: 'leg' }), true);
   assert.equal(sync.serverProvidesOwnSubtitle({ serverKey: 'srv_saimo_hls', audio: 'unknown' }), false);
-  // Anime direto com subtitle do provedor / qualquer legendado confirmado
+  // Anime direto com subtitle do provedor
   assert.equal(sync.serverProvidesOwnSubtitle({ serverKey: 'srv_consumet', hasEmbeddedSubtitle: true }), true);
-  assert.equal(sync.serverProvidesOwnSubtitle({ serverKey: 'srv_byse', audio: 'leg' }), true);
+  // Legendado genérico é só áudio original, sem PT no stream: a
+  // externa auto-liga (Near, 2026-12-30).
+  assert.equal(sync.serverProvidesOwnSubtitle({ serverKey: 'srv_byse', audio: 'leg' }), false);
   assert.equal(sync.serverProvidesOwnSubtitle({ serverKey: 'srv_byse', audio: 'dub' }), false);
 });

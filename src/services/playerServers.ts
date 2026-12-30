@@ -55,6 +55,45 @@ export interface BuildPlayerServersOptions {
 export type KnownServerAudio = 'dub' | 'leg' | 'unknown';
 
 /**
+ * Agrupa os servidores CONFIRMADOS do seletor por áudio provado
+ * (Near, 2026-12-30: trocar legendado↔dublado no Áudio+Servidor).
+ * Ordem fixa Dublado → Legendado → sem prova ("Outros servidores",
+ * nunca rotulado com idioma inventado); dentro do grupo, a ordem de
+ * entrada (cascata) é preservada — o primeiro é o melhor daquele
+ * áudio. Grupo vazio não entra: idioma sem servidor provado não
+ * aparece nem como opção desabilitada.
+ */
+export interface AudioServerGroup<T> {
+  audio: KnownServerAudio;
+  label: string;
+  servers: T[];
+}
+export function groupServersByAudio<T extends { audio?: KnownServerAudio }>(
+  servers: readonly T[],
+): AudioServerGroup<T>[] {
+  const labels: Record<KnownServerAudio, string> = {
+    dub: 'Dublado',
+    leg: 'Legendado',
+    unknown: 'Outros servidores',
+  };
+  return (['dub', 'leg', 'unknown'] as KnownServerAudio[])
+    .map(audio => ({
+      audio,
+      label: labels[audio],
+      servers: servers.filter(srv => (srv.audio ?? 'unknown') === audio),
+    }))
+    .filter(group => group.servers.length > 0);
+}
+
+/** Melhor servidor provado daquele áudio (primeiro na ordem da cascata). */
+export function bestServerForAudio<T extends { audio?: KnownServerAudio }>(
+  servers: readonly T[],
+  audio: 'dub' | 'leg',
+): T | undefined {
+  return servers.find(srv => srv.audio === audio);
+}
+
+/**
  * Badge exibido derivado da evidência (A1): remove qualquer afirmação
  * de áudio do badge estático e só afirma dublado/legendado com áudio
  * conhecido deste título. Sem prova, badge neutro — VIP/Watch/Vidara/

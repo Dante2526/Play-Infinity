@@ -6,6 +6,16 @@ import type {
   SubscriptionHistoryEntry,
 } from "../utils/subscriptionHistory";
 
+export interface PlaybackNowDevice {
+  deviceId: string;
+  label: string;
+  deviceType: string;
+  profileName: string;
+  kind: "vod" | "live" | "cast";
+  startedAt: number;
+  lastSeenAt: number;
+}
+
 export interface ClientUser {
   id: string;
   name?: string;
@@ -39,6 +49,8 @@ export interface ClientUser {
   devicesCount?: number;
   devicesList?: DeviceSession[];
   isDevicesEstimated?: boolean;
+  /** Aparelhos com player aberto agora (lease vivo); vazio = sem prova. */
+  playbackNowDevices?: PlaybackNowDevice[];
   // Controle de Histórico de Assinatura e Renovação
   paymentDate?: string;
   asaasPaymentId?: string;

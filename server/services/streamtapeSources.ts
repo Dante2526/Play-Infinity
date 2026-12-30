@@ -13,7 +13,7 @@ export function createStreamtapeSourcePool(options: {
     if (response.status === 429 || response.status >= 500) { await response.body?.cancel().catch(() => {}); return { busy: true as const }; }
     const bytes = await readHealthPrefix(response, 1024);
     // ftyp sozinho aprova placeholder anti-cópia de ~60s (poucos MB).
-    return response.ok && bytes.length >= 12 && new TextDecoder().decode(bytes.subarray(4, 8)) === 'ftyp' && !isPlaceholderMp4Size(response.headers);
+    return response.ok && bytes.length >= 12 && new TextDecoder().decode(bytes.subarray(4, 8)) === 'ftyp' && !isPlaceholderMp4Size(response.headers, response.status);
   });
   return createMediaSourcePool({ ...options, probe });
 }

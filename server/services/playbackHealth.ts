@@ -259,7 +259,7 @@ export async function probeHealthMedia(url: string, signal: AbortSignal, fetchIm
   // Placeholder MP4 provado pelo tamanho é cópia morta (unavailable),
   // não unknown: unknown + hint warm deixava o servidor no seletor
   // (MixDrop/StreamTape/Saimo, irmão do Byse HLS).
-  if (isMp4 && isPlaceholderMp4Size(response.headers)) return { state: 'unavailable', reason: 'placeholder_media' };
+  if (isMp4 && isPlaceholderMp4Size(response.headers, response.status)) return { state: 'unavailable', reason: 'placeholder_media' };
   const mp4 = isMp4;
   // Masters HLS do FirePlayer (Saimo) têm linhas EXT-X-MEDIA gigantes (URIs
   // assinadas) — nos 1024 bytes do prefixo pode não aparecer nem #EXTINF nem

@@ -845,6 +845,9 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     subtitleVersionKey: subtitleAlternatives[activeSubtitleIndex]?.label ?? null,
     serverKey: activeServerKey,
     hasEmbeddedSubtitle: serverHasOwnSubtitle,
+    // Áudio confirmado do servidor ativo: trocar pra Legendado liga
+    // a legenda PT sozinho; Dublado respeita a preferência.
+    activeAudio: serversList?.find(srv => srv.key === activeServerKey)?.audio ?? null,
     subtitleFpsMilli: subtitleAlternatives[activeSubtitleIndex]?.fpsMilli ?? null,
     subtitleUrl,
     tmdbId,

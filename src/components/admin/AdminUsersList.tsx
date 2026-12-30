@@ -343,6 +343,10 @@ export function AdminUsersList({
                     client.lastActive &&
                     (Date.now() - new Date(client.lastActive).getTime()) <= 5 * 60 * 1000
                   );
+                  // Player aberto agora (lease vivo) nomeia o aparelho;
+                  // presença sem lease é só atividade recente, não prova.
+                  const playbackNow = !isUserAdmin ? (client.playbackNowDevices || []) : [];
+                  const playbackLabel = playbackNow.map((d) => d.label).join(" + ");
 
                   return (
                     <div
@@ -365,7 +369,7 @@ export function AdminUsersList({
                           </div>
                           {isOnlineNow && (
                             <span 
-                              title="Assistindo agora"
+                              title={playbackNow.length ? `Assistindo agora: ${playbackLabel}` : "Ativo agora"}
                               className="absolute -bottom-0.5 -right-0.5 flex h-4 w-4"
                             >
                               <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
@@ -381,16 +385,16 @@ export function AdminUsersList({
                             </span>
 
                             {/* Bolinha Verde + Tag de Assistindo Agora */}
-                            {isOnlineNow && (
-                              <span 
-                                title="Usuário com atividade recente nos últimos 5 minutos"
+                            {(isOnlineNow || playbackNow.length > 0) && (
+                              <span
+                                title={playbackNow.length ? `Player aberto agora: ${playbackNow.map((d) => `${d.label}${d.profileName ? ` (${d.profileName})` : ""}`).join(", ")}` : "Usuário com atividade recente nos últimos 5 minutos"}
                                 className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] sm:text-[11px] font-bold bg-emerald-500/15 text-emerald-400 border border-emerald-500/30 shrink-0 shadow-[0_0_12px_rgba(16,185,129,0.25)]"
                               >
                                 <span className="relative flex h-2 w-2">
                                   <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
                                   <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500"></span>
                                 </span>
-                                <span>Assistindo agora</span>
+                                <span>{playbackNow.length ? `Assistindo agora · ${playbackLabel}` : "Ativo agora"}</span>
                               </span>
                             )}
                             
@@ -1139,10 +1143,15 @@ export function AdminUsersList({
                             <X className="w-4 h-4" />
                           </button>
                         </div>
-                        {client.devicesList && client.devicesList.length > 0 ? (
+                        {(client.devicesList && client.devicesList.length > 0) || playbackNow.length > 0 ? (
                           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
-                            {client.devicesList.map((dev) => (
-                              <div key={dev.id} className="bg-white/5 border border-white/10 rounded-xl p-2.5 flex items-center justify-between gap-3">
+                            {[
+                              ...(client.devicesList || []),
+                              ...playbackNow
+                                .filter((d) => !(client.devicesList || []).some((dev) => dev.id === d.deviceId))
+                                .map((d) => ({ id: d.deviceId, name: d.label, type: d.deviceType as any, lastActive: new Date(d.lastSeenAt).toISOString() })),
+                            ].map((dev) => { const playingHere = playbackNow.some((d) => d.deviceId === dev.id); return (
+                              <div key={dev.id} className={`${playingHere ? "bg-emerald-500/10 border-emerald-400/50" : "bg-white/5 border-white/10"} border rounded-xl p-2.5 flex items-center justify-between gap-3`}>
                                 <div className="flex items-center gap-2.5 min-w-0">
                                   <div className="p-2 bg-cyan-500/20 text-cyan-300 rounded-lg shrink-0">
                                     {dev.type === 'tv' ? <Tv className="w-4 h-4" /> : dev.type === 'desktop' ? <Laptop className="w-4 h-4" /> : <Smartphone className="w-4 h-4" />}
@@ -1154,11 +1163,13 @@ export function AdminUsersList({
                                     </p>
                                   </div>
                                 </div>
-                                <span className="text-[10px] font-mono text-cyan-400/80 uppercase px-2 py-0.5 rounded bg-cyan-500/10 shrink-0">
-                                  {dev.type}
-                                </span>
+                                {playingHere ? (
+                                  <span className="text-[10px] font-bold text-emerald-300 uppercase px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-400/40 shrink-0">Reproduzindo agora</span>
+                                ) : (
+                                  <span className="text-[10px] font-mono text-cyan-400/80 uppercase px-2 py-0.5 rounded bg-cyan-500/10 shrink-0">{dev.type}</span>
+                                )}
                               </div>
-                            ))}
+                            ); })}
                           </div>
                         ) : (
                           <p className="text-white/60 py-2">

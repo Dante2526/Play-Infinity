@@ -77,9 +77,14 @@ describe("pré-busca do próximo episódio: decisão", () => {
   });
 
   test("hardsub/embutida do servidor escolhido: externa nunca sobrepõe", () => {
-    // Legendado confirmado = legenda própria no stream.
+    // Legendado genérico (Byse) = áudio original: externa PT auto-liga
+    // e pré-busca (Near, 2026-12-30). Saimo legendado tem faixa PT.
     assert.deepEqual(
       prefetch.decideNextEpisodePrefetch({ ...base, selectedAudio: "leg" }),
+      { subtitle: true, image: true },
+    );
+    assert.deepEqual(
+      prefetch.decideNextEpisodePrefetch({ ...base, selectedServerKey: "srv_saimo_hls", selectedAudio: "leg" }),
       { subtitle: false, image: true },
     );
     // AnimesDigital sem dublado confirmado: conservador, sem externa.

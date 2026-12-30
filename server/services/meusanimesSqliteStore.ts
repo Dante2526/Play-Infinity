@@ -91,7 +91,7 @@ export function openMeusAnimesSqlite(dbPath: string): MeusAnimesSqliteStore | nu
   let mtimeMs = 0;
   try { mtimeMs = fs.statSync(dbPath).mtimeMs; } catch { return null; }
   if (_cached && _cached.path === dbPath && _cached.mtimeMs === mtimeMs) return _cached.store;
-  if (_cached && _cached.path === dbPath) _cached.store.close();
+  if (_cached) { _cached.store.close(); _cached = null; } // fecha sempre ao substituir (path pode mudar data/ <-> public/data/)
   try {
     const db = new _DatabaseSync(dbPath, { readOnly: true });
     const v = db.prepare("SELECT value FROM meta WHERE key='schema_version'").get();

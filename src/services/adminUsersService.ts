@@ -11,6 +11,8 @@ import {
 import { resolveUserDevices } from "./deviceSessionService";
 import type { ClientUser } from "../types/admin";
 import { fetchAdminPasswords } from "./passwordVaultClient";
+import { adminFetch } from "./adminApi";
+import type { PlaybackNowDevice } from "../types/admin";
 
 /**
  * Atualiza o(s) doc(s) EXISTENTE(s) do cliente (usuarios e/ou legado
@@ -51,10 +53,16 @@ export async function loadAdminUsers(
 ): Promise<{ list: ClientUser[]; stats: AdminUsersStats }> {
   // Senhas vêm do cofre do servidor (descriptografadas só p/ admin);
   // a chamada também dispara a migração do legado em texto puro.
-  const [primarySnap, legacySnap, vault] = await Promise.all([
+  const [primarySnap, legacySnap, vault, playbackNow] = await Promise.all([
     getDocs(collection(db, "usuarios")),
     getDocs(collection(db, "users")),
     fetchAdminPasswords(),
+    // Player aberto agora (lease vivo) por uid; falha = sem prova,
+    // nunca derruba a lista nem inventa aparelho.
+    adminFetch("/api/admin/playback-now")
+      .then(async (r) => (r.ok ? await r.json().catch(() => null) : null))
+      .then((d) => (d?.available && d.byUid && typeof d.byUid === "object" ? d.byUid : {}))
+      .catch(() => ({})),
   ]);
   // usuarios autoritativo; legado só entra sem doc principal do
   // mesmo uid (antes legado sumia da lista se usuarios não estivesse
@@ -232,6 +240,9 @@ export async function loadAdminUsers(
       devicesCount: resolvedDevs.count,
       devicesList: resolvedDevs.activeDevices,
       isDevicesEstimated: resolvedDevs.isEstimated,
+      playbackNowDevices: Array.isArray((playbackNow as any)[docSnap.id])
+        ? ((playbackNow as any)[docSnap.id] as PlaybackNowDevice[])
+        : [],
       acquisitionSource: (data.acquisitionSource === "saimon" || data.acquisitionSource === "embedtv")
         ? data.acquisitionSource
         : null,

@@ -8,6 +8,7 @@ import {
   subtitleScaleForMode,
   subtitleSeasonOffsetStorageKey as buildSubtitleSeasonOffsetStorageKey,
   subtitleVersionSuffix,
+  subtitleAutoEnabled,
   type SubtitleScaleMode,
 } from "../utils/subtitleSync";
 
@@ -32,6 +33,9 @@ interface UseSubtitleCuesOptions {
   /** Servidor já entrega legenda (hardsub/embutida): externa não
    *  auto-liga por cima; escolha manual do usuário continua valendo. */
   hasEmbeddedSubtitle?: boolean;
+  /** Áudio confirmado do servidor ativo: legendado liga a externa PT
+   *  sozinho (Near, 2026-12-30); dublado respeita a preferência. */
+  activeAudio?: "dub" | "leg" | "unknown" | null;
   /** fps x1000 da alternativa ativa: correção automática de drift. */
   subtitleFpsMilli?: number | null;
   subtitleUrl?: string | null;
@@ -52,6 +56,7 @@ export function useSubtitleCues({
   subtitleVersionKey,
   serverKey,
   hasEmbeddedSubtitle = false,
+  activeAudio,
   subtitleFpsMilli,
   subtitleUrl,
   tmdbId,
@@ -64,9 +69,16 @@ export function useSubtitleCues({
   buffering,
   playbackRate,
 }: UseSubtitleCuesOptions) {
-  // Auto-ligar (anime/preferência) nunca sobrepõe legenda que o servidor
-  // já entrega (hardsub/embutida sincronizada).
-  const autoEnabled = (preferredEnabled ?? isAnime) && !hasEmbeddedSubtitle;
+  // Auto-ligar nunca sobrepõe legenda que o servidor já entrega
+  // (hardsub/embutida). Legendado confirmado liga a externa PT
+  // sozinho; dublado respeita a preferência (subtitleAutoEnabled).
+  const autoEnabled = subtitleAutoEnabled({
+    audio: activeAudio,
+    serverKey,
+    hasEmbeddedSubtitle,
+    preferredEnabled,
+    isAnime,
+  });
   const [, setSelectedSubtitleTick] = useState(0);
   // Escolha manual vence o auto — lembrada POR título/episódio E
   // servidor: ligar num título/servidor não vaza para o próximo título

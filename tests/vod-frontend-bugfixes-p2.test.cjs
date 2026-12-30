@@ -142,7 +142,7 @@ test('Escape/Voltar TV com overlay fecha só o overlay (focus-trap gerenciado)',
 
 test('legenda preferida liga ao abrir; offset zero explícito e por versão', () => {
   const cues = read('src/hooks/useSubtitleCues.ts');
-  assert.match(cues, /preferredEnabled \?\? isAnime/);
+  assert.match(cues, /subtitleAutoEnabled\(\{/);
   assert.match(cues, /subtitleVersionKey/);
   assert.match(cues, /localStorage\.setItem\(subtitleOffsetStorageKey, String\(rounded\)\)/);
   assert.doesNotMatch(cues, /removeItem\(subtitleOffsetStorageKey\)/);

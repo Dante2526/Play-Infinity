@@ -83,6 +83,7 @@ import {
   hqNowService,
 } from "./hqNow";
 import { readTextWithCap } from "../utils/httpSecurity";
+import { isPrivateOrLocalHost } from "../utils/helpers";
 import { canonicalHqTitleKey, isCanonicalAliasKey } from "./hqCollections";
 import { BYTE_BLOCKED_TITLE, isSameFamilySuccessor, runByteRepairLadder } from "./byteAutoRepair";
 import { createSharedFileCache } from "./sharedFileCache";
@@ -1076,6 +1077,9 @@ export function createHqProvidersService(deps: HqProvidersDeps = {}) {
     label: string,
   ): Promise<string | null> {
     try {
+      // Anti-SSRF por DNS: família estrita não basta se o host resolve
+      // pra IP privado/local (wildcard DNS tipo nip.io).
+      if (await isPrivateOrLocalHost(candidate.hostname)) return null;
       const response = await fetchFn(candidate.toString(), {
         redirect: "manual",
         headers: {

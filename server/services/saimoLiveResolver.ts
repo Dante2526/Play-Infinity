@@ -251,7 +251,7 @@ export function findSeriesPiecesForTitle(seriesLetterTxt: string, targetNormTitl
     const piece = Number(cols[2].trim());
     allPieces.add(piece);
     const norm = normalizeSaimoTitle(cols[0]);
-    if (targetNormTitle && (norm === targetNormTitle || norm.includes(targetNormTitle) || targetNormTitle.includes(norm))) {
+    if (norm && targetNormTitle && (norm === targetNormTitle || norm.includes(targetNormTitle) || targetNormTitle.includes(norm))) {
       exactPieces.add(piece);
     }
   }
@@ -272,6 +272,7 @@ export function parseEpisodeFromSeriesPiece(
   const dub: string[] = [];
   const leg: string[] = [];
   let currentTitle = "";
+  let matchedTitle = "";
   let currentTmdbId: number | null = null;
 
   for (const rawLine of String(pieceTxt || "").split(/\r?\n/)) {
@@ -304,6 +305,7 @@ export function parseEpisodeFromSeriesPiece(
     }
     if (epTmdbId !== targetTmdbId || !resolvedUrls.length) continue;
 
+    if (!matchedTitle) matchedTitle = currentTitle;
     const target = versao === "dub" ? dub : leg;
     for (const u of resolvedUrls) if (!target.includes(u)) target.push(u);
   }
@@ -311,7 +313,7 @@ export function parseEpisodeFromSeriesPiece(
   if (!dub.length && !leg.length) return null;
   return {
     id: targetTmdbId,
-    title: currentTitle || `Episódio ${targetEpisode}`,
+    title: matchedTitle || `Episódio ${targetEpisode}`,
     season: targetSeason,
     episode: targetEpisode,
     servers: { saimo_dub: dub, saimo_leg: leg },
@@ -345,6 +347,7 @@ async function fetchTextLive(url: string, maxBytes: number, externalSignal?: Abo
       headers: { "User-Agent": SAIMO_LIVE_UA, Accept: "text/plain,*/*" },
     });
     if (!res.ok) {
+      await res.body?.cancel?.().catch(() => {});
       if (res.status >= 500 || res.status === 429) {
         breaker.recordTransientFailure(BREAKER_KEY);
       }
@@ -360,7 +363,9 @@ async function fetchTextLive(url: string, maxBytes: number, externalSignal?: Abo
     breaker.recordSuccess(BREAKER_KEY);
     return text;
   } catch {
-    breaker.recordTransientFailure(BREAKER_KEY);
+    // Cancelamento do cliente não é falha do upstream: não alimenta
+    // o breaker (2 desconexões derrubavam o live pra todos por 5min).
+    if (!externalSignal?.aborted) breaker.recordTransientFailure(BREAKER_KEY);
     return null;
   } finally {
     clearTimeout(timer);
@@ -372,13 +377,16 @@ async function ensureSaimoMeta(signal?: AbortSignal): Promise<SaimoMetaCache | n
   const now = Date.now();
   if (metaCache && metaCache.expiresAt > now) return metaCache;
   if (!breaker.allow(BREAKER_KEY)) return null;
-  if (metaInFlight) return metaInFlight;
+  if (metaInFlight) return waitSaimoShared(metaInFlight, signal);
 
   const base = getSaimoVodBaseUrl();
+  // Tarefa compartilhada SEM o signal do primeiro cliente: desconexão
+  // dele não aborta o download dos outros nem alimenta o breaker.
+  // Timeout interno do fetchTextLive continua valendo.
   metaInFlight = (async () => {
     const [indiceTxt, fichasTxt] = await Promise.all([
-      fetchTextLive(`${base}/indice.txt`, 512 * 1024, signal),
-      fetchTextLive(`${base}/fichas.txt`, 8 * 1024 * 1024, signal),
+      fetchTextLive(`${base}/indice.txt`, 512 * 1024),
+      fetchTextLive(`${base}/fichas.txt`, 8 * 1024 * 1024),
     ]);
     if (!indiceTxt || !fichasTxt) return null;
     const bases = parseSaimoIndice(indiceTxt);
@@ -394,7 +402,17 @@ async function ensureSaimoMeta(signal?: AbortSignal): Promise<SaimoMetaCache | n
     metaInFlight = null;
   });
 
-  return metaInFlight;
+  return waitSaimoShared(metaInFlight, signal);
+}
+
+/** Espera individual: abort do cliente só encerra a espera dele. */
+function waitSaimoShared<T>(task: Promise<T>, signal?: AbortSignal): Promise<T | null> {
+  if (!signal) return task;
+  if (signal.aborted) return Promise.resolve(null);
+  return Promise.race([
+    task,
+    new Promise<null>((resolve) => signal.addEventListener("abort", () => resolve(null), { once: true })),
+  ]);
 }
 
 async function getCachedPartition(

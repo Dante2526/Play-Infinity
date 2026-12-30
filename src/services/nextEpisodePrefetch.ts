@@ -8,10 +8,11 @@
 // - episódio baixado/offline: sem rede (legenda local e cobertura já
 //   resolvem sem fetch; o chamador nem prepara nesses casos);
 // - servidor do próximo episódio com legenda própria (hardsub/faixa
-//   embutida, ex.: legendado confirmado, AnimesDigital sem dublado):
-//   NÃO busca legenda externa — ela nunca pode sobrepor a do servidor;
-// - legenda só quando o usuário usa legenda (preferência ligada ou
-//   anime, que auto-liga) — sem preferência, não gasta rede à toa.
+//   embutida: AnimesDigital sem dublado, Saimo legendado): NÃO busca
+//   legenda externa — ela nunca pode sobrepor a do servidor;
+// - legendado genérico auto-liga a externa PT (Near, 2026-12-30),
+//   então pré-busca mesmo sem preferência; nos demais, só quando o
+//   usuário usa legenda (preferência ligada ou anime).
 //
 // A decisão é pura/testável; o fetch da legenda vive no cache de
 // useSubtitleLookup (prefetchSubtitleLookup) e a foto é aquecida no
@@ -56,8 +57,9 @@ export function decideNextEpisodePrefetch(
     serverKey: input.selectedServerKey,
     audio: input.selectedAudio,
   });
+  const legAuto = String(input.selectedAudio || "").trim().toLowerCase() === "leg";
   return {
-    subtitle: input.subtitleWanted && !ownSubtitle,
+    subtitle: (input.subtitleWanted || legAuto) && !ownSubtitle,
     image: true,
   };
 }

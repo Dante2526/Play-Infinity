@@ -17,14 +17,30 @@ import { mergeAuthoritativeUserDocs } from "../services/userDocs";
 import { listAllReferralCredits, revokeReferralCreditById } from "../services/referralDiscount";
 import { buildPushPayload, isDeadFcmTokenError } from "../services/pushPayload";
 import { probeHealthMedia } from "../services/playbackHealth";
+import { fetchAdminPlaybackNow } from "../services/playbackLeases";
 import { hqNowService } from "../services/hqNow";
 import { hqProvidersService } from "../services/hqProviders";
 import { applyHqControlUpdate, buildHqControlStatus, HqControlError, hqSettingsService } from "../services/hqSettings";
 import { readTextWithCap } from "../utils/httpSecurity";
+import { isPrivateOrLocalHost } from "../utils/helpers";
 import { classifyAndroidJobs, filterVisibleDeployRuns, isAndroidWorkflow, isDeployWorkflow, pickLatestDeployRun } from "../../src/utils/deployRuns";
 import { alternateWwwUrl, escalateProbeBudget, isSameFamilySuccessor, orderProofTitles, runByteRepairLadder, BYTE_BLOCKED_TITLE } from "../services/byteAutoRepair";
 
 export const adminOpsRouter = Router();
+
+/**
+ * GET /api/admin/playback-now — aparelhos com player aberto agora
+ * (lease vivo), por uid. Protegido por requireAdminAuth em /api/admin.
+ * Erro de leitura vira available:false (painel não inventa aparelho).
+ */
+adminOpsRouter.get("/playback-now", async (_req: Request, res: Response) => {
+  try {
+    res.json({ success: true, ...(await fetchAdminPlaybackNow()) });
+  } catch (err: any) {
+    console.warn("[AdminOps] playback-now indisponível:", err?.message || err);
+    res.json({ success: true, available: false, byUid: {} });
+  }
+});
 
 /**
  * Cache do probe de playback do monitor (Vidara/Lulu): abrir/recarregar a
@@ -1034,7 +1050,7 @@ adminOpsRouter.get("/health-check", async (req: Request, res: Response) => {
           await response.body?.cancel().catch(() => {});
           if (dest && (dest.hostname === new URL(target.url).hostname || alternateWwwUrl(target.url) === dest.origin + "/")) {
             response = await hostFetch(dest.toString());
-          } else if (dest && target.category === "server" && isSameFamilySuccessor(target.url, dest.toString())) {
+          } else if (dest && target.category === "server" && isSameFamilySuccessor(target.url, dest.toString()) && !(await isPrivateOrLocalHost(dest.hostname))) {
             const candidate = await hostFetch(dest.toString());
             const { text } = candidate.status === 200 ? await readBodyWithSpeed(candidate) : { text: "" };
             const family = dest.hostname.replace(/^www\./, "").split(".")[0];

@@ -820,8 +820,15 @@ export function AdminPage({ onBack }: AdminPageProps) {
                           {initial}
                         </div>
                         {/* Apenas o Nome do Usuário */}
-                        <span className="font-bold text-white text-sm truncate">
-                          {user.name || user.email.split("@")[0] || "Usuário"}
+                        <span className="min-w-0">
+                          <span className="block font-bold text-white text-sm truncate">
+                            {user.name || user.email.split("@")[0] || "Usuário"}
+                          </span>
+                          <span className="block text-[11px] text-white/50 truncate">
+                            {user.playbackNowDevices?.length
+                              ? `Assistindo em ${user.playbackNowDevices.map((d) => d.label).join(" + ")}`
+                              : "Atividade recente, sem player confirmado"}
+                          </span>
                         </span>
                       </div>
 

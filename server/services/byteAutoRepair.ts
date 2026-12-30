@@ -111,9 +111,25 @@ export function alternateWwwUrl(raw: string): string | null {
   }
 }
 
+const COMPOUND_SUFFIXES = new Set([
+  "com.br", "net.br", "org.br", "gov.br", "edu.br", "mil.br",
+  "co.uk", "org.uk", "ac.uk", "gov.uk", "com.au", "net.au", "org.au",
+  "co.jp", "co.kr", "com.mx", "com.ar", "com.co", "co.nz", "com.tr",
+]);
+
+/**
+ * Rótulo registrável estrito: host (sem www) tem que ser exatamente
+ * <label>.<tld> ou <label>.<sufixo composto conhecido>. Subdomínio
+ * sobre domínio de terceiro (oxeanimes.evil.com,
+ * oxeanimes.127.0.0.1.nip.io) NÃO é família — era bypass anti-SSRF
+ * com adoção persistente (auditoria v1.5.198).
+ */
 function familyLabel(hostname: string): string {
   const host = hostname.toLowerCase().replace(/\.$/, "").replace(/^www\./, "");
-  return host.split(".")[0] || "";
+  const labels = host.split(".").filter(Boolean);
+  if (labels.length === 2) return labels[0];
+  if (labels.length === 3 && COMPOUND_SUFFIXES.has(labels.slice(1).join("."))) return labels[0];
+  return "";
 }
 
 function isIpLiteral(hostname: string): boolean {

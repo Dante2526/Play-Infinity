@@ -37,11 +37,20 @@ export function isPlaceholderDuration(durationSeconds: number | null | undefined
 // Total do arquivo MP4 a partir de Content-Range (bytes 0-1023/TOTAL) ou
 // Content-Length de resposta 200. Placeholder de 60s tem poucos MB;
 // episódio real, dezenas/centenas. Sem total conhecido, não rejeita.
-export function isPlaceholderMp4Size(headers: { get(name: string): string | null }): boolean {
+export function isPlaceholderMp4Size(
+  headers: { get(name: string): string | null },
+  status?: number,
+): boolean {
   const range = headers.get('content-range') || '';
   const totalFromRange = Number(range.split('/')[1]);
-  const total = Number.isFinite(totalFromRange) && totalFromRange > 0
-    ? totalFromRange
-    : Number(headers.get('content-length'));
+  if (Number.isFinite(totalFromRange) && totalFromRange > 0) {
+    return totalFromRange < PLACEHOLDER_MAX_MP4_BYTES;
+  }
+  // 206 sem total numérico (bytes 0-1023/*): Content-Length é só o
+  // slice pedido (1024) — usar ele marcava MP4 válido como placeholder.
+  // Content-Length só prova tamanho total em resposta 200 sem range.
+  if (status !== undefined && status !== 200) return false;
+  if (range) return false;
+  const total = Number(headers.get('content-length'));
   return Number.isFinite(total) && total > 0 && total < PLACEHOLDER_MAX_MP4_BYTES;
 }

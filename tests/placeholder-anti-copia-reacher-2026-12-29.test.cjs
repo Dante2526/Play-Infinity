@@ -48,7 +48,7 @@ test('MP4 placeholder por tamanho, sem total não rejeita', async () => {
 
 test('sondas Byse/MixDrop/StreamTape/health usam a guarda', () => {
   assert.match(read('server/services/byse/sources.ts'), /isPlaceholderDuration\(duration\)/);
-  assert.match(read('server/routes/mixdrop.ts'), /isPlaceholderMp4Size\(response\.headers\)/);
-  assert.match(read('server/services/streamtapeSources.ts'), /isPlaceholderMp4Size\(response\.headers\)/);
-  assert.match(read('server/services/playbackHealth.ts'), /isPlaceholderMp4Size\(response\.headers\)/);
+  assert.match(read('server/routes/mixdrop.ts'), /isPlaceholderMp4Size\(response\.headers, response\.status\)/);
+  assert.match(read('server/services/streamtapeSources.ts'), /isPlaceholderMp4Size\(response\.headers, response\.status\)/);
+  assert.match(read('server/services/playbackHealth.ts'), /isPlaceholderMp4Size\(response\.headers, response\.status\)/);
 });

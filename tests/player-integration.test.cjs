@@ -197,8 +197,9 @@ test('episode advancement remains available independently of the removed Vizer p
     assertStrict.match(audioSrc, /serversLoading \? \(/);
     assertStrict.match(audioSrc, /animate-pulse/);
     assertStrict.match(audioSrc, /Verificando servidores…/);
-    const skeletonBlock = audioSrc.slice(audioSrc.indexOf('serversLoading ? ('), audioSrc.indexOf('displayAudioServers.map'));
+    const skeletonBlock = audioSrc.slice(audioSrc.indexOf('serversLoading ? ('), audioSrc.indexOf('audioGroups.map'));
     assertStrict.ok(!skeletonBlock.includes('<button'), 'skeleton não pode ter botão de servidor clicável');
-    assertStrict.ok(audioSrc.indexOf('Legendas') > audioSrc.indexOf('displayAudioServers.map'));
+    assertStrict.match(audioSrc, /showAudioToggle = !serversLoading/);
+    assertStrict.ok(audioSrc.indexOf('Legendas') > audioSrc.indexOf('audioGroups.map'));
   });
 }

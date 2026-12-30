@@ -257,7 +257,9 @@ export function mapUiSeasonToMeusAnimes(
     if (uiIdx >= uiSeasons.length) {
       // UI ainda não listou esta temporada extra no índice local — projeta próxima temporada sequencial
       const lastUiSeason = uiSeasons[uiSeasons.length - 1];
-      const projectedUiSeason = lastUiSeason + (mIdx - (maSeasons.length - 1)) + 1;
+      // Sequencial a partir do maior já mapeado: M2->T5, M3->T6
+      // (a fórmula antiga pulava M2 com 2+ temporadas extras).
+      const projectedUiSeason = Math.max(lastUiSeason, ...mapping.keys()) + 1;
       if (projectedUiSeason > lastUiSeason && !mapping.has(projectedUiSeason)) {
         mapping.set(projectedUiSeason, { maSeason, offset: 0 });
       }
@@ -531,6 +533,7 @@ async function searchLivePosts(term: string, signal?: AbortSignal): Promise<any[
       },
     });
     if (!res.ok) {
+      await res.body?.cancel?.().catch(() => {});
       const kind = classifyHttpFailureStatus(res.status);
       const err: any = new Error(`meusanimes_search_http_${res.status}`);
       err.failureKind = kind;
@@ -562,6 +565,7 @@ async function fetchLiveVideoUrl(siteTmdb: string, season: number, episode: numb
       },
     });
     if (!res.ok) {
+      await res.body?.cancel?.().catch(() => {});
       const err: any = new Error(`meusanimes_video_http_${res.status}`);
       err.failureKind = classifyHttpFailureStatus(res.status);
       throw err;
@@ -723,8 +727,12 @@ async function resolveLive(opts: MeusAnimesResolveOptions): Promise<MeusAnimesRe
     };
   } catch (err: any) {
     const kind: HttpFailureKind = err?.failureKind || "transient";
-    if (kind === "transient") breaker.recordTransientFailure(BREAKER_KEY);
-    else breaker.recordDefinitive(BREAKER_KEY);
+    // Abort do cliente não é falha do upstream nem ausência: sem
+    // breaker (cache negativo é evitado por quem chama ao ver abort).
+    if (!opts.signal?.aborted) {
+      if (kind === "transient") breaker.recordTransientFailure(BREAKER_KEY);
+      else breaker.recordDefinitive(BREAKER_KEY);
+    }
     return {
       sourceUrl: null,
       dub: false,
@@ -817,7 +825,7 @@ export async function resolveMeusAnimesStream(opts: MeusAnimesResolveOptions): P
             title: liveCheck.title || sqlHit.title,
           };
         }
-        dubUpgradeCache.set(upKey, {
+        if (!opts.signal?.aborted) dubUpgradeCache.set(upKey, {
           url: null,
           expiresAt: Date.now() + DUB_UPGRADE_NEGATIVE_TTL_MS,
         });
@@ -872,9 +880,12 @@ export async function resolveMeusAnimesStream(opts: MeusAnimesResolveOptions): P
 
   // 3. Deduplicação em voo + Modo Live
   const existing = inFlightResolve.get(cacheKey);
-  if (existing && !opts.force) return existing;
+  if (existing && !opts.force) return waitMeusShared(existing, opts.signal, preferAudio);
 
-  const task = resolveLive(effectiveOpts)
+  // Tarefa compartilhada sem o signal do primeiro cliente (timeout
+  // interno das buscas continua): desconexão dele não derruba os
+  // outros nem grava cache negativo/breaker.
+  const task = resolveLive({ ...effectiveOpts, signal: undefined })
     .then((result) => {
       if (result.sourceUrl) {
         resolveCache.set(
@@ -912,7 +923,26 @@ export async function resolveMeusAnimesStream(opts: MeusAnimesResolveOptions): P
     });
 
   inFlightResolve.set(cacheKey, task);
-  return task;
+  return waitMeusShared(task, opts.signal, preferAudio);
+}
+
+/** Espera individual no dedupe: abort só encerra a espera deste cliente. */
+function waitMeusShared(
+  task: Promise<MeusAnimesResolveResult>,
+  signal: AbortSignal | undefined,
+  preferAudio: "dub" | "leg",
+): Promise<MeusAnimesResolveResult> {
+  const aborted: MeusAnimesResolveResult = {
+    sourceUrl: null, dub: false, leg: false, audio: preferAudio,
+    source: "none", reason: "transient", failureKind: "transient",
+  };
+  if (!signal) return task;
+  if (signal.aborted) return Promise.resolve(aborted);
+  return Promise.race([
+    task,
+    new Promise<MeusAnimesResolveResult>((resolve) =>
+      signal.addEventListener("abort", () => resolve(aborted), { once: true })),
+  ]);
 }
 
 /**
@@ -987,10 +1017,10 @@ export async function extractMeusAnimesMp4(
   }
 
   const inflight = inFlightBlogger.get(sourceUrl);
-  if (inflight && !opts.force) return inflight;
+  if (inflight && !opts.force) return waitBloggerShared(inflight, opts.signal);
 
   const task = (async (): Promise<BloggerMp4Extracted | null> => {
-    const { signal, cleanup } = combineAbortSignals(opts.signal, 9000);
+    const { signal, cleanup } = combineAbortSignals(undefined, 9000); // compartilhada: sem signal do 1º cliente
     try {
       const res = await fetch(sourceUrl, {
         signal,
@@ -1001,7 +1031,7 @@ export async function extractMeusAnimesMp4(
           Referer: `${MEUSANIMES_API_BASE}/`,
         },
       });
-      if (!res.ok) return null;
+      if (!res.ok) { await res.body?.cancel?.().catch(() => {}); return null; }
       const setCookies = typeof (res.headers as any).getSetCookie === "function"
         ? (res.headers as any).getSetCookie()
         : [];
@@ -1043,7 +1073,19 @@ export async function extractMeusAnimesMp4(
   });
 
   inFlightBlogger.set(sourceUrl, task);
-  return task;
+  return waitBloggerShared(task, opts.signal);
+}
+
+function waitBloggerShared(
+  task: Promise<BloggerMp4Extracted | null>,
+  signal?: AbortSignal,
+): Promise<BloggerMp4Extracted | null> {
+  if (!signal) return task;
+  if (signal.aborted) return Promise.resolve(null);
+  return Promise.race([
+    task,
+    new Promise<null>((resolve) => signal.addEventListener("abort", () => resolve(null), { once: true })),
+  ]);
 }
 
 /**

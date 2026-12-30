@@ -18,7 +18,7 @@ test('seletor: item só nome + áudio curto, sem badge descritivo', () => {
   assert.match(modal, /srv\.audio === 'leg' \? 'Legendado'/, 'legendado curto com prova');
   assert.doesNotMatch(modal, /unconfirmed \? 'Não confirmado'/, 'sem item não confirmado no seletor');
   // Skeleton de uma linha, igual ao item final (sem salto de layout).
-  const skeleton = modal.slice(modal.indexOf('serversLoading ? ('), modal.indexOf('displayAudioServers.map'));
+  const skeleton = modal.slice(modal.indexOf('serversLoading ? ('), modal.indexOf('audioGroups.map'));
   assert.equal((skeleton.match(/bg-white\/10 rounded-md/g) || []).length, 1, 'skeleton uma linha');
 });
 

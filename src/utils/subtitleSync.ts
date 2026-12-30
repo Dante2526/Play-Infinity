@@ -115,26 +115,48 @@ export interface ServerSubtitleContext {
 /**
  * O servidor já entrega legenda própria (hardsub ou faixa embutida)?
  * - faixa embutida conhecida => sim;
- * - áudio "leg"/legendado confirmado => sim (legendado = PT no stream:
- *   hardsub do AnimesDigital, faixa embutida do Saimo, etc.);
- * - AnimesDigital/anime direto com áudio ainda desconhecido => sim
- *   (conservador: o resolver cai p/ legendado hardsub sem avisar o
- *   cliente; auto-ligar a externa sobreporia. Manual continua valendo);
- * - dublado confirmado ou servidor comum sem sinal => não.
+ * - Saimo legendado confirmado => sim (o player dele seleciona a
+ *   faixa PT do manifesto);
+ * - AnimesDigital/MeusAnimes/anime direto sem dublado confirmado =>
+ *   sim (hardsub; desconhecido é conservador: o resolver cai p/
+ *   legendado hardsub sem avisar o cliente);
+ * - legendado genérico (Byse/MixDrop/StreamTape/etc.) => NÃO: é só
+ *   áudio original, sem PT no stream — quem legenda é a externa.
+ *   Tratar todo "leg" como legenda própria deixava a versão
+ *   legendada sem legenda nenhuma (Near, 2026-12-30).
  */
 export function serverProvidesOwnSubtitle(ctx: ServerSubtitleContext): boolean {
   if (ctx.hasEmbeddedSubtitle) return true;
   const audio = String(ctx.audio || "").trim().toLowerCase();
-  if (audio === "leg" || audio === "sub" || audio === "legendado" || audio === "legendada") {
-    return true;
-  }
   const key = String(ctx.serverKey || "").trim().toLowerCase();
   if ((key === "srv_anidigital" || key === "srv_meusanimes" || key === "srv_consumet") && audio !== "dub" && audio !== "dublado") {
     return true;
   }
-  // Saimo só com legendado confirmado (acima): multi-áudio desconhecido
-  // não pode apagar a legenda externa de quem depende dela.
+  if (key.startsWith("srv_saimo") && ["leg", "sub", "legendado", "legendada"].includes(audio)) return true;
   return false;
+}
+
+export interface SubtitleAutoContext extends ServerSubtitleContext {
+  /** Preferência salva do usuário; ausente = sem pref gravada. */
+  preferredEnabled?: boolean;
+  isAnime?: boolean;
+}
+
+/**
+ * Legenda externa liga sozinha neste contexto? (Near, 2026-12-30:
+ * "a versão legendada já vem com legendas ligadas".)
+ * - servidor com legenda própria (hardsub/faixa PT) => não sobrepõe;
+ * - áudio legendado confirmado => SIM, mesmo com pref desligada
+ *   (áudio original sem legenda é incompreensível; desligar manual
+ *   neste contexto continua vencendo na skin);
+ * - dublado/desconhecido => respeita a preferência (sem pref, auto
+ *   só em anime, como antes) — nunca força no dublado.
+ */
+export function subtitleAutoEnabled(ctx: SubtitleAutoContext): boolean {
+  if (serverProvidesOwnSubtitle(ctx)) return false;
+  const audio = String(ctx.audio || "").trim().toLowerCase();
+  if (["leg", "sub", "legendado", "legendada"].includes(audio)) return true;
+  return ctx.preferredEnabled ?? Boolean(ctx.isAnime);
 }
 
 export interface SubtitlePreferenceSnapshot {
