@@ -556,6 +556,11 @@ function rewriteHlsPlaylist(text: string, sourceUrl: string, referer: string): s
  * do MESMO buffer (corrige o bug do body consumido por text() quando o
  * upstream devolvia página de erro em URL .txt).
  */
+// Negativo curto por URL de segmento que o upstream recusou (403/404/410):
+// hls.js repetia o mesmo segmento sem parar (loop 2026-12-30) martelando
+// origem e VPS. Dentro da janela responde na hora, sem ir ao upstream;
+// a renovação do manifesto gera URLs novas (chave diferente) e fura.
+const saimoSegmentRefused = new Map<string, number>();
 export async function handleSaimoHlsSegment(req: Request, res: Response): Promise<void | Response> {
   const targetUrl = String(req.query.url || "");
   if (!targetUrl || !targetUrl.startsWith("http")) {
@@ -583,6 +588,10 @@ export async function handleSaimoHlsSegment(req: Request, res: Response): Promis
     return res.status(400).send("URL inválida");
   }
 
+  const refusedUntil = saimoSegmentRefused.get(targetUrl) || 0;
+  if (refusedUntil > Date.now()) {
+    return res.status(403).send("Segmento recusado pelo upstream (negativo curto)");
+  }
   const referer = String(req.query.referer || (targetUrl.includes("embedplayer2.xyz") ? "https://embedplayer2.xyz/" : ""));
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -637,6 +646,10 @@ export async function handleSaimoHlsSegment(req: Request, res: Response): Promis
 
     if (!upstream.ok) {
       clearTimeout(timer);
+      if ([403, 404, 410].includes(upstream.status)) {
+        if (saimoSegmentRefused.size > 500) saimoSegmentRefused.clear();
+        saimoSegmentRefused.set(targetUrl, Date.now() + 30000);
+      }
       // 416 é resposta legítima ao Range (além do EOF): repassa o
       // Content-Range bytes */total pro player saber o tamanho real.
       const upstreamCr = upstream.headers.get("content-range") || "";
@@ -918,6 +931,22 @@ export function handleSaimoProxyIframe(req: Request, res: Response): void | Resp
       var hls = null;
       var pausedAtMs = null;
       var netRenewedOnce = false;
+      /* Orçamento de renovação por rede: FRAG_LOADED de outro segmento
+         (áudio/vídeo) resetava o flag e o segmento 403 recriava o HLS
+         em loop sem parar (2026-12-30). Só avança de verdade (>15s de
+         posição) devolve orçamento; teto 2 renovações por posição. */
+      var netRenewalCount = 0;
+      var netRenewalPos = -1;
+      function canRenewNet() {
+        if (netRenewalPos >= 0 && v.currentTime - netRenewalPos > 15) {
+          netRenewalCount = 0; netRenewalPos = -1; netRenewedOnce = false;
+        }
+        return netRenewalCount < 2;
+      }
+      function noteNetRenewal() {
+        netRenewalCount++; netRenewedOnce = true;
+        netRenewalPos = v.currentTime || 0;
+      }
       /* Nativo (HLS Safari/iOS sem MSE ou MP4 direto): renovação =
          reload do mesmo streamUrl (/api/saimo-stream re-seleciona
          fonte/pin) na posição, 1 retry por episódio de falha. */
@@ -995,7 +1024,7 @@ export function handleSaimoProxyIframe(req: Request, res: Response): void | Resp
         if (longPause && isOffline()) return false;
         pausedAtMs = null;
         if (longPause && hls) {
-          netRenewedOnce = false;
+          netRenewedOnce = false; netRenewalCount = 0; netRenewalPos = -1;
           recreateHlsAtPosition();
           return true;
         }
@@ -1129,6 +1158,34 @@ export function handleSaimoProxyIframe(req: Request, res: Response): void | Resp
             pendingNetRenewal = true;
             return;
           }
+          /* Recusa definitiva do segmento (403/404/410): retry do
+             hls.js só repete a mesma URL recusada — para o loader na
+             hora e decide já: troca de família no início, renova o
+             manifesto uma vez no meio (URL fresca), senão fatal p/
+             cascata trocar de servidor. Sem loop de 403. */
+          var respCode = data.response && data.response.code;
+          if (data.type === window.Hls.ErrorTypes.NETWORK_ERROR && [403, 404, 410].indexOf(respCode) >= 0) {
+            try { hls.stopLoad(); } catch(e) {}
+            if (v.readyState < 2 && !triedNative) {
+              triedNative = true;
+              var savedPos403 = capturePlaybackState();
+              initialSeek = savedPos403; appliedInitial = false;
+              try { hls.destroy(); } catch(e) {} hls = null;
+              streamUrl = swapPrefer(streamUrl, "mp4"); window.__PI_SCRUB_SOURCE__ = { url: streamUrl, kind: "mp4" };
+              nativeActive = true;
+              v.src = streamUrl;
+              v.load();
+              autoPlay();
+              return;
+            }
+            if (v.currentTime > 0 && canRenewNet()) {
+              noteNetRenewal();
+              recreateHlsAtPosition();
+              return;
+            }
+            reportFatal("HLS segmento recusado " + respCode + ": " + details);
+            return;
+          }
           /* Falha de rede inicial (manifesto, sub-playlist de áudio/vídeo ou 1º segmento retornando 502/HTML)
              antes de iniciar a reprodução: tenta prefer=mp4 imediatamente sem aguardar múltiplos retries. */
           if (data.type === window.Hls.ErrorTypes.NETWORK_ERROR && v.readyState < 2 && /manifest|fragLoadError|levelLoadError|levelParsingError|audioTrackLoadError/i.test(details)) {
@@ -1155,8 +1212,8 @@ export function handleSaimoProxyIframe(req: Request, res: Response): void | Resp
                  parseado. Recria uma vez na posição (manifesto/URLs
                  frescos); flag fora da instância evita loop — a nova
                  instância nasce sem _netRecoveredOnce próprio. */
-              if (v.currentTime > 0 && !netRenewedOnce) {
-                netRenewedOnce = true;
+              if (v.currentTime > 0 && canRenewNet()) {
+                noteNetRenewal();
                 recreateHlsAtPosition();
                 break;
               }
@@ -1177,7 +1234,11 @@ export function handleSaimoProxyIframe(req: Request, res: Response): void | Resp
           }
         });
         hls.on(window.Hls.Events.FRAG_LOADED, function() {
-          netRenewedOnce = false;
+          // Só progresso real devolve orçamento (ver canRenewNet):
+          // segmento vizinho carregando não apaga o 403 do outro.
+          if (netRenewalPos >= 0 && v.currentTime - netRenewalPos > 15) {
+            netRenewalCount = 0; netRenewalPos = -1; netRenewedOnce = false;
+          }
         });
         hls.on(window.Hls.Events.FRAG_BUFFERED, function() {
           if (hls) hls._mediaFails = 0;
@@ -1308,7 +1369,7 @@ export function handleSaimoProxyIframe(req: Request, res: Response): void | Resp
       window.addEventListener("online", function() {
         if (pendingNetRenewal && hls && !userPaused) {
           pendingNetRenewal = false;
-          netRenewedOnce = false;
+          netRenewedOnce = false; netRenewalCount = 0; netRenewalPos = -1;
           recreateHlsAtPosition();
           return;
         }

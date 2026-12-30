@@ -1381,7 +1381,7 @@ async function pushHistoryToCloud(
     // Diff vazio: NÃO escrever nem o timestamp. Commit só-de-timestamp
     // (updateMask vazio no log 2026-12-29) forçava precondição de
     // updateTime e perdia a corrida p/ outro sync/aba à toa.
-    if (!diffArgs.length && !(deleteLegacyField && isDefault)) return;
+    if (!diffArgs.length && !(deleteLegacyField && isDefault)) return false;
     const args = [
       ...diffArgs,
       new FieldPath("historicoAtualizadoEm"), serverTimestampValue(),
@@ -1390,6 +1390,7 @@ async function pushHistoryToCloud(
         : []),
     ];
     write(args);
+    return true;
   };
   // Campo remoto NÃO-mapa (array legado/primo): FieldPath dentro dele
   // é invalid-argument p/ sempre. Migração grava fullFields uma vez
@@ -1397,8 +1398,11 @@ async function pushHistoryToCloud(
   const needsFullMigration = (remoteHistory: unknown, remoteDeleted: unknown) =>
     !isPlainMap(remoteHistory) || !isPlainMap(remoteDeleted);
   if (typeof runTransaction === 'function') {
+    let txWrote = false;
+    let txResult: PlaybackHistoryMergeResult | null = null;
     try {
       const merged = await runTransaction(db, async (tx) => {
+        txWrote = false;
         const userRef = doc(db, "usuarios", capturedUid);
         const snap = await tx.get(userRef);
         let remoteHistory: unknown = {};
@@ -1425,7 +1429,7 @@ async function pushHistoryToCloud(
             legacyDocHasLegacyField = remote.hasLegacyField;
           }
         }
-        const result = mergePlaybackHistoryStores(
+        const result = txResult = mergePlaybackHistoryStores(
           localStore,
           remoteHistory,
           mergeDeletedStores(localDeleted, remoteDeleted),
@@ -1441,8 +1445,9 @@ async function pushHistoryToCloud(
         const targetLegacyField = snap.exists() ? hasLegacyField : legacyDocHasLegacyField;
         if (incrementalAvailable() && typeof (tx as any).update === 'function' &&
             !needsFullMigration(targetHistory, targetDeleted)) {
-          writeIncremental((args) => (tx as any).update(targetRef, ...args), targetHistory, targetDeleted, result, targetLegacyField);
+          txWrote = writeIncremental((args) => (tx as any).update(targetRef, ...args), targetHistory, targetDeleted, result, targetLegacyField) || txWrote;
         } else {
+          txWrote = true;
           tx.set(targetRef, fullFields(result, targetLegacyField), {
             mergeFields: isDefault
               ? ["historicoReproducao", "historicoRemovido", "historicoAtualizadoEm",
@@ -1454,8 +1459,9 @@ async function pushHistoryToCloud(
           const legacyRef = doc(db, "users", capturedUid);
           if (incrementalAvailable() && typeof (tx as any).update === 'function' &&
               !needsFullMigration(legacyHistory, legacyDeleted)) {
-            writeIncremental((args) => (tx as any).update(legacyRef, ...args), legacyHistory, legacyDeleted, result, legacyDocHasLegacyField);
+            txWrote = writeIncremental((args) => (tx as any).update(legacyRef, ...args), legacyHistory, legacyDeleted, result, legacyDocHasLegacyField) || txWrote;
           } else {
+            txWrote = true;
             tx.set(legacyRef, {
               historicoReproducao: historyCloudPayload(result.store),
               historicoRemovido: result.deleted,
@@ -1487,6 +1493,11 @@ async function pushHistoryToCloud(
       // grande demais falha nela igual e o bloqueio permanente vale.
       const code = String(e?.code || '');
       if (code !== 'unimplemented' && !code.endsWith('failed-precondition') && !code.endsWith('aborted')) throw e;
+      // Transação SEM escrita (diff vazio) vira commit só-verify: a
+      // precondição de updateTime perde p/ qualquer outro sync e o
+      // 400 no console (2026-12-30) não é perda — nada havia p/
+      // gravar; o remoto mais novo entra pelo listener/próximo sync.
+      if (!txWrote && txResult && code !== 'unimplemented') return txResult;
       console.warn("[Firestore Sync] Transação do histórico perdeu a corrida/indisponível, escrita direta incremental:", e);
     }
   }

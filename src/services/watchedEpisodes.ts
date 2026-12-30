@@ -524,7 +524,7 @@ async function pushWatchedToCloud(
       ...incrementalArgs(valuesPath, isPlainMap(remote.rawValues) ? remote.rawValues : {}, result.values),
       ...incrementalArgs(metaPath, isPlainMap(remote.rawMeta) ? remote.rawMeta : {}, sanitizeMetaForFirestore(result.meta)),
     ];
-    if (!diffArgs.length && !(remote.hasLegacyField && isDefault)) return; // diff vazio: nem timestamp (corrida à toa)
+    if (!diffArgs.length && !(remote.hasLegacyField && isDefault)) return false; // diff vazio: nem timestamp (corrida à toa)
     const args = [
       ...diffArgs,
       new FieldPath("episodiosAssistidosAtualizadoEm"), serverTimestampValue(),
@@ -533,10 +533,14 @@ async function pushWatchedToCloud(
         : []),
     ];
     write(args);
+    return true;
   };
   if (typeof runTransaction === 'function') {
+    let txWrote = false;
+    let txResult: WatchedStore | null = null;
     try {
       const merged = await runTransaction(db, async (tx) => {
+        txWrote = false;
         const userRef = doc(db, "usuarios", capturedUid);
         const snap = await tx.get(userRef);
         let remote: RemoteWatched = {
@@ -552,22 +556,24 @@ async function pushWatchedToCloud(
             remote = legacyRemote;
           }
         }
-        const result = mergeWatchedStores(local, remote.store, capturedUid);
+        const result = txResult = mergeWatchedStores(local, remote.store, capturedUid);
         // Legada (só users/): só doc legado; nenhum doc: não escreve.
         if (!snap.exists() && !legacyRemote) return result;
         const targetRef = snap.exists() ? userRef : doc(db, "users", capturedUid);
         if (incrementalAvailable() && typeof (tx as any).update === 'function' &&
             !needsFullMigration(remote)) {
-          writeIncremental((args) => (tx as any).update(targetRef, ...args), remote, result);
+          txWrote = writeIncremental((args) => (tx as any).update(targetRef, ...args), remote, result) || txWrote;
         } else {
+          txWrote = true;
           tx.set(targetRef, cloudFields(result, remote.hasLegacyField), { merge: true });
         }
         if (snap.exists() && legacyRemote && isDefault) {
           const legacyRef = doc(db, "users", capturedUid);
           if (incrementalAvailable() && typeof (tx as any).update === 'function' &&
               !needsFullMigration(legacyRemote)) {
-            writeIncremental((args) => (tx as any).update(legacyRef, ...args), legacyRemote, result);
+            txWrote = writeIncremental((args) => (tx as any).update(legacyRef, ...args), legacyRemote, result) || txWrote;
           } else {
+            txWrote = true;
             tx.set(legacyRef, {
               episodiosAssistidos: result.values,
               episodiosAssistidosMeta: sanitizeMetaForFirestore(result.meta),
@@ -598,6 +604,10 @@ async function pushWatchedToCloud(
       // bloqueio permanente do flush vale.
       const code = String(e?.code || '');
       if (code !== 'unimplemented' && !code.endsWith('failed-precondition') && !code.endsWith('aborted')) throw e;
+      // Sem escrita (diff vazio) o commit é só-verify e perde a
+      // corrida à toa (400 no console 2026-12-30): nada a gravar,
+      // sucesso silencioso — remoto novo entra pelo listener.
+      if (!txWrote && txResult && code !== 'unimplemented') return txResult;
       console.warn("[Firestore Sync] Transação de episódios perdeu a corrida/indisponível, escrita direta incremental:", e);
     }
   }

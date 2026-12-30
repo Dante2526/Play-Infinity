@@ -102,14 +102,15 @@ test('episode advancement remains available independently of the removed Vizer p
       keysOf(filterServersWithContent(servers, 'srv_byse', hints, { srv_lulu: { state: 'available' } })),
       ['srv_byse', 'srv_mixdrop', 'srv_streamtape', 'srv_lulu'],
     );
-    // Unavailable confirmado sai mesmo listado; ativo sempre fica.
+    // Unavailable confirmado sai mesmo listado — nem como ativo:
+    // ativo tocando placeholder não é prova (Near 2026-12-30).
     assertStrict.deepEqual(
       keysOf(filterServersWithContent(servers, 'srv_byse', hints, { srv_mixdrop: { state: 'unavailable' } })),
       ['srv_byse', 'srv_streamtape'],
     );
     assertStrict.deepEqual(
       keysOf(filterServersWithContent(servers, 'srv_vidara', hints, { srv_vidara: { state: 'unavailable' } })),
-      ['srv_byse', 'srv_mixdrop', 'srv_streamtape', 'srv_vidara'],
+      ['srv_byse', 'srv_mixdrop', 'srv_streamtape'],
     );
     // Inconclusivo (unknown) NÃO aparece no seletor (Near 2026-12-25:
     // ou tem ou não tem) — só confirmado/ativo.

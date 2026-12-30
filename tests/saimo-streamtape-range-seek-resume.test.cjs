@@ -138,6 +138,7 @@ test('item 12: retomada longa recria HLS na posição, sem startLoad', () => {
   assert.match(recreate, /startHls\(\)/);
   // Recovery de NETWORK_ERROR fatal usa a mesma renovação, 1x, com
   // flag fora da instância (recriar não pode virar loop).
-  assert.match(saimoSrc, /v\.currentTime > 0 && !netRenewedOnce/);
-  assert.match(saimoSrc, /netRenewedOnce = false;\n        \}\);/); // FRAG_LOADED devolve orçamento
+  assert.match(saimoSrc, /function canRenewNet\(\)/);
+  assert.match(saimoSrc, /netRenewalCount < 2/); // teto por posição, sem loop 403
+  assert.match(saimoSrc, /v\.currentTime - netRenewalPos > 15/); // só progresso real devolve orçamento
 });

@@ -291,11 +291,16 @@ export function filterServersWithContent<T extends SelectableServerItem>(
   health: Record<string, ServerContentHealth> = {},
 ): T[] {
   return servers
-    .filter((server) =>
-      server.key === activeKey ||
-      (serverContentEvidence(server.key, hints, health) === 'confirmed' &&
-        (hints[server.key]?.warm === true ||
-          (!isServerHealthExpired(health[server.key]) && health[server.key]?.state === 'available'))))
+    .filter((server) => {
+      // Negado fresco (placeholder/morta provada) não aparece nem como
+      // ativo: "ou tem ou não tem" — ativo tocando a tela azul não é
+      // prova de conteúdo (Reacher T1E6, Byse placeholder).
+      if (!isServerHealthExpired(health[server.key]) && health[server.key]?.state === 'unavailable') return false;
+      return server.key === activeKey ||
+        (serverContentEvidence(server.key, hints, health) === 'confirmed' &&
+          (hints[server.key]?.warm === true ||
+            (!isServerHealthExpired(health[server.key]) && health[server.key]?.state === 'available')));
+    })
     .map((server) => ({
       ...server,
       badge: server.badge?.replace(/\s*•\s*Não confirmado/i, '').replace(/^Não confirmado$/i, '') || undefined,
@@ -325,16 +330,21 @@ export function selectorEvidenceProbeKeys(
     if (key === activeKey) return false;
     // BYSE frio não se decide por health (cold_resolution sem resolver):
     // quem decide é o prewarm/resolve do refresh do seletor no modal.
-    if (key === 'srv_byse') return false;
+    // BYSE quente SEM decisão fresca sonda: warm é só URL resolvida em
+    // cache, não prova de duração — cópia placeholder quente aparecia
+    // no seletor sem ninguém conferir (Reacher T1E6). O health tenta
+    // cada cópia quente (Encontrei/Vizer): placeholder vira
+    // unavailable e sai; cópia boa da outra fonte vira available e fica.
+    if (key === 'srv_byse' && hints[key]?.warm !== true) return false;
     const evidence = serverContentEvidence(key, hints, health, now);
     const fresh = health[key] && !isServerHealthExpired(health[key], now);
     // Prova fresca decide sem nova sonda, mesmo se o hint ainda está
     // frio/sem warm: available entra no seletor e unavailable fica fora.
     if (fresh && (health[key].state === 'available' || health[key].state === 'unavailable')) return false;
-    // Listado frio (warm=false ou ausente) confirmado no catálogo ainda
-    // precisa de prova de mídia pro seletor: sonda (health resolve
-    // MixDrop/StreamTape/etc). Só warm=true dispensa a sonda.
-    if (evidence === 'confirmed' && hints[key]?.warm === true) return false;
+    // Listado confirmado no catálogo ainda precisa de prova de mídia
+    // fresca pro seletor: warm sozinho não dispensa a sonda (warm pode
+    // ser cópia placeholder/morta cacheada antes da prova de duração).
+    // Prova fresca available/unavailable já retornou acima.
     if (fresh && health[key].state === 'unknown' && !options.forceUnknown) return false;
     return true;
   });

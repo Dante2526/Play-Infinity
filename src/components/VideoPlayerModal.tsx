@@ -1672,7 +1672,18 @@ export function VideoPlayerModal({
       try {
         const warmed = await triggerBysePrewarm({ ...input, priority: 'high', debounceMs: 0 });
         if (healthIdentityRef.current !== identity) return false;
-        if (warmed !== 'warmed') return demoteByseWarmIfUnavailable(identity) || freshByseHealthDecides(identity) || (startupHintsRef.current.identity === identity && startupHintsRef.current.hints.srv_byse?.warm === true);
+        if (warmed !== 'warmed') {
+          // Resolve não provou mídia (placeholder/morta/transitório):
+          // warm publicado sem prova sai do seletor — listado fica pra
+          // cascata interna tentar a cópia da outra fonte. Só health
+          // fresco available mantém o Byse visível.
+          if (freshByseHealthState(identity) !== 'available' && startupHintsRef.current.identity === identity && startupHintsRef.current.hints.srv_byse?.warm === true) {
+            const current = startupHintsRef.current.hints;
+            startupHintsRef.current = { identity, hints: { ...current, srv_byse: { ...current.srv_byse, warm: false } } };
+            setStartupHints(startupHintsRef.current);
+          }
+          return demoteByseWarmIfUnavailable(identity) || freshByseHealthDecides(identity);
+        }
         // Race: health pode ter negado durante o await — unavailable
         // fresco vence o warmed e não promove hint (senão, expirado o
         // health, o warm ressuscita servidor negado).
@@ -2813,8 +2824,14 @@ export function VideoPlayerModal({
     // servidor que estava tocando (posição preservada), não à ordem
     // genérica. Uma vez só — se ele também falhar, cascata normal.
     const manualReturn = manualSwitchReturnRef.current;
+    const manualReturnHealth = healthRef.current.identity === healthIdentityRef.current
+      ? healthRef.current.servers : {};
     if (manualReturn && manualReturn.identity === healthIdentityRef.current &&
         manualReturn.toKey === selectedServerKey && !playbackConfirmedRef.current &&
+        // Fonte de origem já declarada morta (ex.: Saimo HLS com
+        // segmento 403 antes da troca manual pro Byse): voltar p/
+        // ela só repete o erro — cascata normal escolhe outra.
+        playbackHealthState(manualReturnHealth, manualReturn.fromKey) !== "unavailable" &&
         servers.some(s => s.key === manualReturn.fromKey)) {
       manualSwitchReturnRef.current = null;
       fallbackAttemptsRef.current.add(selectedServerKey);
@@ -4983,6 +5000,27 @@ export function VideoPlayerModal({
         }
         frameFatalRef.current = true;
         const reason = String(event.data.reason || "");
+        // Fonte que declarou morte não é mais "última confirmada":
+        // sem limpar, troca manual seguinte que falhasse voltava
+        // p/ ela (Saimo HLS 403 -> Byse 502 -> Saimo HLS 403).
+        if (lastConfirmedServerRef.current?.identity === healthIdentityRef.current &&
+            lastConfirmedServerRef.current.key === selectedServerKey) {
+          lastConfirmedServerRef.current = null;
+        }
+        {
+          const prevHealth = healthRef.current.identity === healthIdentityRef.current
+            ? healthRef.current.servers : {};
+          healthRef.current = {
+            identity: healthIdentityRef.current,
+            servers: { ...prevHealth, [selectedServerKey]: {
+              ...prevHealth[selectedServerKey],
+              state: 'unavailable' as const,
+              checkedAt: Date.now(),
+              reason: reason || 'player_error',
+            } },
+          };
+          setServerHealth(healthRef.current);
+        }
         if (selectedServerKey === 'srv_mixdrop') {
           if (event.data.mixdropFileId) mixdropRoutingRef.current.track(String(event.data.mixdropFileId));
           if (event.data.mixdropExhausted) mixdropRoutingRef.current.exhaust();

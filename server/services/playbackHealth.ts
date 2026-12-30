@@ -255,7 +255,12 @@ export async function probeHealthMedia(url: string, signal: AbortSignal, fetchIm
   const type = response.headers.get('content-type') || '';
   // HTTP 200 can also be a login/error page: it is not evidence of media.
   // Placeholder anti-cópia ~60s também é ftyp, mas tem poucos MB.
-  const mp4 = prefix.length >= 12 && new TextDecoder().decode(prefix.subarray(4, 8)) === 'ftyp' && !isPlaceholderMp4Size(response.headers);
+  const isMp4 = prefix.length >= 12 && new TextDecoder().decode(prefix.subarray(4, 8)) === 'ftyp';
+  // Placeholder MP4 provado pelo tamanho é cópia morta (unavailable),
+  // não unknown: unknown + hint warm deixava o servidor no seletor
+  // (MixDrop/StreamTape/Saimo, irmão do Byse HLS).
+  if (isMp4 && isPlaceholderMp4Size(response.headers)) return { state: 'unavailable', reason: 'placeholder_media' };
+  const mp4 = isMp4;
   // Masters HLS do FirePlayer (Saimo) têm linhas EXT-X-MEDIA gigantes (URIs
   // assinadas) — nos 1024 bytes do prefixo pode não aparecer nem #EXTINF nem
   // #EXT-X-STREAM-INF. Qualquer tag #EXT-X-* após #EXTM3U é playlist HLS

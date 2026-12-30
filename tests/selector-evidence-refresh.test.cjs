@@ -260,7 +260,7 @@ test('Google rodada 2: throttle identity, BYSE retry, mudo inicial MixDrop', () 
   // BYSE sem decisão (failed/discarded) não completa: reabrir tenta
   // de novo; warm reporta decisão booleana.
   assert.match(modal, /byseOk,/);
-  assert.match(modal, /if \(warmed !== 'warmed'\) return demoteByseWarmIfUnavailable\(identity\) \|\| freshByseHealthDecides\(identity\)/);
+  assert.match(modal, /if \(warmed !== 'warmed'\) \{[\s\S]*?warm: false[\s\S]*?return demoteByseWarmIfUnavailable\(identity\) \|\| freshByseHealthDecides\(identity\);/);
   assert.match(modal, /return entry\.success \|\| denied \|\| freshByseHealthDecides\(identity\);/);
   // Hint revelado pelo fetch do warm é sondado antes do skeleton cair.
   assert.match(modal, /for \(let round = 0; round < 3; round\+\+\)/);
@@ -338,7 +338,7 @@ test('Google rodada 4: re-mute, prefs retry em voo, wasPaused vivo, BYSE unavail
   // cachear sucesso quente nem repetir skeleton a cada abertura.
   assert.match(modal, /const demoteByseWarmIfUnavailable = \(identity: string\) => \{/);
   assert.match(modal, /if \(freshByseHealthDecides\(identity\)\) \{ demoteByseWarmIfUnavailable\(identity\); return Promise\.resolve\(true\); \}/);
-  assert.match(modal, /if \(warmed !== 'warmed'\) return demoteByseWarmIfUnavailable\(identity\) \|\|/);
+  assert.match(modal, /if \(warmed !== 'warmed'\) \{[\s\S]*?return demoteByseWarmIfUnavailable\(identity\) \|\|/);
   assert.match(modal, /return entry\.success \|\| denied \|\| freshByseHealthDecides\(identity\);/);
   assert.match(modal, /demoteStoredHints\(identity, healthNow\);\s*const hintsNow/);
 });
