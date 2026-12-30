@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { Router, Request, Response } from "express";
 import { Readable } from "node:stream";
 import { getSaimoStore } from "../services/saimoSqliteStore";
+import { resolveSaimoEpisodeLive, resolveSaimoMovieLive } from "../services/saimoLiveResolver";
 import { buildSilentPlayerErrorPage } from "../services/playerErrorPage";
 import { SCRUB_CAPTURE_SCRIPT } from "../services/scrubCaptureScript";
 import { buildPlayerAudioNormalizerScript } from "../utils/playerAudioBoost";
@@ -461,7 +462,7 @@ function scriptJson(value: string): string {
  * GET /api/saimo-lookup
  * Consulta disponibilidade de título no Saimo TV VOD SQLite.
  */
-saimoRouter.get("/api/saimo-lookup", (req: Request, res: Response) => {
+saimoRouter.get("/api/saimo-lookup", async (req: Request, res: Response) => {
   const rawId = req.query.id;
   const params = validateSaimoPlaybackParams(req.query.type, req.query.s, req.query.e);
   if (!params.ok) {
@@ -469,6 +470,7 @@ saimoRouter.get("/api/saimo-lookup", (req: Request, res: Response) => {
   }
   const season = params.season;
   const episode = params.episode;
+  const nameHint = String(req.query.name || "").trim() || undefined;
 
   const id = Number(rawId);
   if (!Number.isInteger(id) || id < 1) {
@@ -476,12 +478,17 @@ saimoRouter.get("/api/saimo-lookup", (req: Request, res: Response) => {
   }
 
   const store = getSaimoStore();
-  if (!store) {
-    return res.status(503).json({ error: "Saimo catalog unavailable" });
-  }
+  const ac = new AbortController();
+  res.once("close", () => { if (!res.writableEnded) ac.abort(); });
 
   if (params.isTv) {
-    const ep = store.findEpisode(id, season as number, episode as number);
+    let ep: any = store ? store.findEpisode(id, season as number, episode as number) : null;
+    if (!ep) {
+      ep = await resolveSaimoEpisodeLive(id, season as number, episode as number, { name: nameHint, signal: ac.signal });
+    }
+    if (!store && !ep) {
+      return res.status(503).json({ error: "Saimo catalog unavailable" });
+    }
     if (!ep) {
       return res.json({ available: false });
     }
@@ -494,9 +501,16 @@ saimoRouter.get("/api/saimo-lookup", (req: Request, res: Response) => {
       episode: ep.episode,
       dub: hasDub,
       leg: hasLeg,
+      source: ep.source === "live" ? "live" : "sqlite",
     });
   } else {
-    const movie = store.findMovie(id);
+    let movie: any = store ? store.findMovie(id) : null;
+    if (!movie) {
+      movie = await resolveSaimoMovieLive(id, { name: nameHint, signal: ac.signal });
+    }
+    if (!store && !movie) {
+      return res.status(503).json({ error: "Saimo catalog unavailable" });
+    }
     if (!movie) {
       return res.json({ available: false });
     }
@@ -508,6 +522,7 @@ saimoRouter.get("/api/saimo-lookup", (req: Request, res: Response) => {
       year: movie.year,
       dub: hasDub,
       leg: hasLeg,
+      source: movie.source === "live" ? "live" : "sqlite",
     });
   }
 });
@@ -818,7 +833,7 @@ saimoRouter.get("/api/saimo-hls-segment", handleSaimoHlsSegment);
  * ?prefer=mp4 — MP4 progressivo direto (início rápido, seek instantâneo);
  *   HLS só quando o título não tem nenhuma fonte MP4.
  */
-export function handleSaimoProxyIframe(req: Request, res: Response): void | Response {
+export async function handleSaimoProxyIframe(req: Request, res: Response): Promise<void | Response> {
   setOwnWrapperHtmlHeaders(res);
   const rawId = req.query.id;
   const params = validateSaimoPlaybackParams(req.query.type, req.query.s, req.query.e);
@@ -831,6 +846,7 @@ export function handleSaimoProxyIframe(req: Request, res: Response): void | Resp
   const audio = normalizeSaimoAudio(req.query.audio);
   const rawT = Number(req.query.t);
   const initialTime = Number.isFinite(rawT) && rawT > 0 ? rawT : 0;
+  const nameHint = String(req.query.name || "").trim() || undefined;
 
   const id = Number(rawId);
   if (!Number.isInteger(id) || id < 1) {
@@ -838,12 +854,18 @@ export function handleSaimoProxyIframe(req: Request, res: Response): void | Resp
   }
 
   const store = getSaimoStore();
-  if (!store) {
+  const isTv = params.isTv;
+  let item: any = store ? (isTv ? store.findEpisode(id, season as number, episode as number) : store.findMovie(id)) : null;
+  if (!item) {
+    const ac = new AbortController();
+    res.once?.("close", () => { if (!res.writableEnded) ac.abort(); });
+    item = isTv
+      ? await resolveSaimoEpisodeLive(id, season as number, episode as number, { name: nameHint, signal: ac.signal })
+      : await resolveSaimoMovieLive(id, { name: nameHint, signal: ac.signal });
+  }
+  if (!store && !item) {
     return res.status(503).send("Catálogo Saimo indisponível");
   }
-
-  const isTv = params.isTv;
-  const item = isTv ? store.findEpisode(id, season as number, episode as number) : store.findMovie(id);
 
   if (!item) {
     return res.status(404).send(buildSilentPlayerErrorPage({
@@ -1535,13 +1557,20 @@ export async function handleSaimoStream(req: Request, res: Response, opts?: { mp
   }
 
   const store = getSaimoStore();
-  if (!store) {
+  const nameHint = String(req.query.name || "").trim() || undefined;
+  let item: any = store
+    ? (params.isTv ? store.findEpisode(id, season as number, episode as number) : store.findMovie(id))
+    : null;
+  if (!item) {
+    const ac = new AbortController();
+    res.once?.("close", () => { if (!res.writableEnded) ac.abort(); });
+    item = params.isTv
+      ? await resolveSaimoEpisodeLive(id, season as number, episode as number, { name: nameHint, signal: ac.signal })
+      : await resolveSaimoMovieLive(id, { name: nameHint, signal: ac.signal });
+  }
+  if (!store && !item) {
     return res.status(503).send("Saimo catalog unavailable");
   }
-
-  const item = params.isTv
-    ? store.findEpisode(id, season as number, episode as number)
-    : store.findMovie(id);
   if (!item) return res.status(404).send(params.isTv ? "Episode not found" : "Movie not found");
   const dubCandidates: string[] = item.servers?.saimo_dub || [];
   const legCandidates: string[] = item.servers?.saimo_leg || [];

@@ -11318,3 +11318,12 @@ Feedback visual real em página dupla (`1500x1153`, *Batman e Robin (2023) #1* p
 3. **Modal Áudio + Servidor, Skin Netflix, Startup, Catálogo e Painel Admin:**
    - Integrado em `server.ts`, `playbackHealth.ts`, `catalogueSources.ts`, `catalogueSync.ts`, `encontreiLookup.ts`, `playableBatch.ts`, `adminOps.ts` (`Catálogo MeusAnimes` + `MeusAnimes (lookup)`), `streamingAllowlist.ts`, `additionalVodServers.ts`, `playerServerKeys.ts`, `playerIntegration.ts`, `playerServers.ts`, `NetflixPlayerSkin.tsx`, `VideoPlayerModal.tsx`, `playbackStartup.ts`, `nextEpisodePrewarm.ts`, `resumeAfterPause.ts`, `detailsPrewarm.ts`, `playTelemetryShared.ts`, `webCastSdk.ts`, `subtitleSync.ts`, `availabilityHints.ts`, `HomePage.tsx` e `bysePrewarm.ts`.
 4. **Validação:** testado ao vivo na `NetflixPlayerSkin` (Black Clover T2E1 Dublado 720p `itag=22`, play/pause/±10s/seek na barra/unmute/velocidade 1.5x); `tsc --noEmit` 0 erros; `tests/meusanimes-integration.test.cjs` + suíte completa `npm test` verdes. Aguardando autorização explícita do dono para `git push`.
+
+## 30/12/2026 — Modo Live do Saimo VOD + Workflow Unificado Manual de SQLite (v1.5.195, local, sem push)
+
+1. **Modo Live do Saimo VOD (somente RAM, zero disco):**
+   - `server/services/saimoLiveResolver.ts`: quando um filme/episódio não está no `saimo-catalog.db` (ou o `.db` está ausente), consulta sob demanda `indice.txt` + `fichas.txt` + apenas a partição da letra (`filmes-<LETRA>.txt` ou `series-<LETRA>.txt` → peça específica `series-<LETRA>-<p>.txt`), com cache LRU+TTL em memória, circuit-breaker rápido (2 falhas → cooldown 5 min para não atrasar se `filmes-saimo.pages.dev` der 522) e base configurável via `SAIMO_VOD_BASE_URL` validada contra SSRF/blacklist.
+   - Integrado em `server/routes/saimoRoutes.ts` (`/api/saimo-lookup`, `handleSaimoProxyIframe`, `handleSaimoStream`) e `server/routes/playbackHealth.ts`.
+2. **Workflow Unificado Manual de Catálogos SQLite:**
+   - `.github/workflows/sync-sqlite-catalogs.yml` (`workflow_dispatch` manual sem cron): permite atualizar `meusanimes`, `saimo`, `encontrei`, `anidigital` ou `todos` na VPS Oracle com troca atômica e reload zero-downtime.
+3. **Validação:** `tests/saimo-live-resolver.test.cjs` + `npx tsc --noEmit` + suíte completa `npm test`.

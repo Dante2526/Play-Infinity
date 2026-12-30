@@ -5,6 +5,7 @@ import { hasWarmByseStream, getWarmByseStream } from '../services/byse/core';
 import { Router } from 'express';
 import { isServerBlacklisted } from '../../src/data/serverBlacklist';
 import { getSaimoStore } from '../services/saimoSqliteStore';
+import { resolveSaimoEpisodeLive, resolveSaimoMovieLive } from '../services/saimoLiveResolver';
 import { createPlaybackHealthCache, probeHealthMedia, readHealthPrefix, lookupFailureHealth, playbackHealthBudgetMs, vipAudioFromHtml, watchAudioFromHtml, type PlaybackHealthAudio } from '../services/playbackHealth';
 import { createSharedFileCache } from '../services/sharedFileCache';
 import { cleanCatalogFileId } from '../utils/encontreiParsing';
@@ -243,9 +244,16 @@ router.get('/api/playback-health' , async (req, res) => {
       if (!Number.isInteger(numId) || numId < 1) return { state: 'unknown', reason: 'imdb_id_unsupported' };
       const saimoStore = getSaimoStore();
       const isTv = type === 'tv';
-      // Store local indisponível é transitório de infra, não ausência.
-      if (!saimoStore) return { state: 'unknown', reason: 'catalog_unavailable' };
-      const item = isTv ? saimoStore.findEpisode(numId, season, episode) : saimoStore.findMovie(numId);
+      let item: any = saimoStore
+        ? (isTv ? saimoStore.findEpisode(numId, season, episode) : saimoStore.findMovie(numId))
+        : null;
+      if (!item) {
+        item = isTv
+          ? await resolveSaimoEpisodeLive(numId, season, episode, { name, signal })
+          : await resolveSaimoMovieLive(numId, { name, signal });
+      }
+      // Store local indisponível E modo live também falhou/sem resposta: transitório de infra.
+      if (!saimoStore && !item) return { state: 'unknown', reason: 'catalog_unavailable' };
       const dubUrls: string[] = (item?.servers?.saimo_dub || []).filter((u: string) => u && !u.includes('desativado.invalid') && !isServerBlacklisted(u));
       const legUrls: string[] = (item?.servers?.saimo_leg || []).filter((u: string) => u && !u.includes('desativado.invalid') && !isServerBlacklisted(u));
       const allUrls: string[] = [...dubUrls, ...legUrls];
