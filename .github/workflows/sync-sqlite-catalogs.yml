@@ -1,0 +1,184 @@
+name: Atualizar Catálogos SQLite (Oracle VPS)
+
+on:
+  workflow_dispatch:
+    inputs:
+      catalog:
+        description: 'Qual catálogo SQLite atualizar na VPS Oracle'
+        required: true
+        default: 'meusanimes'
+        type: choice
+        options:
+          - meusanimes
+          - saimo
+          - encontrei
+          - anidigital
+          - todos
+      workers:
+        description: 'Concorrência HTTP do scraper MeusAnimes (1-20, padrão: 10)'
+        required: false
+        default: '10'
+        type: string
+
+concurrency:
+  group: oracle-production
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  sync-sqlite-catalogs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    name: Atualizar SQLite (${{ inputs.catalog }}) na VPS Oracle
+
+    steps:
+      - name: 📥 Clonar Repositório
+        uses: actions/checkout@v4
+
+      - name: 🐍 Gerar SQLite(s) no runner (MeusAnimes / Saimo / Encontrei)
+        env:
+          CATALOG: ${{ inputs.catalog }}
+          WORKERS: ${{ inputs.workers || '10' }}
+        run: |
+          mkdir -p /tmp/sqlite-out
+          if ! [[ "$WORKERS" =~ ^[0-9]+$ ]] || (( WORKERS < 1 || WORKERS > 20 )); then
+            WORKERS=10
+          fi
+
+          if [[ "$CATALOG" == "meusanimes" || "$CATALOG" == "todos" ]]; then
+            echo "=== [1] Raspando e gerando meusanimes-catalog.db ==="
+            python3 scripts/scrape_meusanimes_catalog.py --full --workers "$WORKERS" --out /tmp/meusanimes-catalog.json
+            python3 scripts/build_meusanimes_sqlite.py --in /tmp/meusanimes-catalog.json --out /tmp/meusanimes-catalog.db --vacuum
+            gzip -c /tmp/meusanimes-catalog.db > /tmp/sqlite-out/meusanimes-catalog.db.gz
+          fi
+
+          if [[ "$CATALOG" == "saimo" || "$CATALOG" == "todos" ]]; then
+            echo "=== [2] Raspando e gerando saimo-catalog.db ==="
+            python3 scripts/build_saimo_sqlite.py --out /tmp/saimo-catalog.db
+            gzip -c /tmp/saimo-catalog.db > /tmp/sqlite-out/saimo-catalog.db.gz
+          fi
+
+          if [[ "$CATALOG" == "encontrei" || "$CATALOG" == "todos" ]]; then
+            echo "=== [3] Gerando encontrei-catalog.db a partir de data/encontrei-catalog.json ==="
+            python3 scripts/build_encontrei_sqlite.py --in data/encontrei-catalog.json --out /tmp/encontrei-catalog.db --vacuum
+            gzip -c /tmp/encontrei-catalog.db > /tmp/sqlite-out/encontrei-catalog.db.gz
+          fi
+
+          ls -lh /tmp/sqlite-out || true
+
+      - name: 🔑 Configurar Chave SSH
+        env:
+          ORACLE_HOST: ${{ secrets.ORACLE_HOST }}
+          ORACLE_SSH_KEY_VAL: ${{ secrets.ORACLE_SSH_KEY }}
+        run: |
+          if [ -z "$ORACLE_HOST" ]; then
+            echo "::error::Secret ORACLE_HOST não configurado."
+            exit 1
+          fi
+          if [ -z "$ORACLE_SSH_KEY_VAL" ]; then
+            echo "::error::Secret ORACLE_SSH_KEY não configurado."
+            exit 1
+          fi
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf "%s\n" "$ORACLE_SSH_KEY_VAL" > ~/.ssh/oracle_key
+          chmod 600 ~/.ssh/oracle_key
+          ssh-keyscan -T 15 -H "$ORACLE_HOST" > ~/.ssh/known_hosts
+          test -s ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
+
+      - name: 🚀 Instalar SQLite(s) na VPS Oracle, recarregar PM2 e validar
+        env:
+          CATALOG: ${{ inputs.catalog }}
+        run: |
+          HOST="${{ secrets.ORACLE_HOST }}"
+          USER="${{ secrets.ORACLE_USER || 'ubuntu' }}"
+          SSH_OPTS=(-o StrictHostKeyChecking=yes -o UserKnownHostsFile="$HOME/.ssh/known_hosts" -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=20 -o TCPKeepAlive=yes -i "$HOME/.ssh/oracle_key")
+          STAMP="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+
+          # Envia os bancos gerados no runner (se houver)
+          for gz in /tmp/sqlite-out/*.db.gz; do
+            if [[ -f "$gz" ]]; then
+              base=$(basename "$gz")
+              echo "Enviando $base para VPS..."
+              scp "${SSH_OPTS[@]}" "$gz" "${USER}@${HOST}:/tmp/${STAMP}-${base}"
+            fi
+          done
+
+          ssh "${SSH_OPTS[@]}" "${USER}@${HOST}" bash -s -- "$STAMP" "$CATALOG" <<'EOF'
+          set -Eeuo pipefail
+          STAMP="$1"
+          CATALOG="$2"
+          APP_ROOT="/home/ubuntu/play-infinity"
+          mkdir -p "$APP_ROOT/data"
+
+          install_gz() {
+            local db_name="$1"
+            local src="/tmp/${STAMP}-${db_name}.gz"
+            if [[ -f "$src" ]]; then
+              gunzip -c "$src" > "/tmp/${STAMP}-${db_name}"
+              rm -f "$src"
+              sudo mv -f "/tmp/${STAMP}-${db_name}" "$APP_ROOT/data/${db_name}"
+              sudo chmod 644 "$APP_ROOT/data/${db_name}"
+              echo "Instalado: $APP_ROOT/data/${db_name}"
+              ls -lh "$APP_ROOT/data/${db_name}"
+            fi
+          }
+
+          install_gz "meusanimes-catalog.db"
+          install_gz "saimo-catalog.db"
+          install_gz "encontrei-catalog.db"
+
+          # AnimesDigital precisa rodar na própria VPS (IP passa no WAF + usa TMDB_API_KEY do .env)
+          if [[ "$CATALOG" == "anidigital" || "$CATALOG" == "todos" ]]; then
+            echo "=== [4] Raspando e gerando anidigital-catalog.db na VPS ==="
+            set +u
+            for envfile in "$APP_ROOT/.env" "$APP_ROOT/.env.local"; do
+              if [[ -f "$envfile" ]]; then
+                # Carrega TMDB_API_KEY sem expor em logs
+                TMDB_LINE=$(grep -E '^(VITE_)?TMDB_API_KEY=' "$envfile" | head -n 1 || true)
+                if [[ -n "$TMDB_LINE" ]]; then
+                  export TMDB_API_KEY="${TMDB_LINE#*=}"
+                  export TMDB_API_KEY="${TMDB_API_KEY%\"}"
+                  export TMDB_API_KEY="${TMDB_API_KEY#\"}"
+                  break
+                fi
+              fi
+            done
+            set -u
+            if [[ -z "${TMDB_API_KEY:-}" ]]; then
+              echo "::error::TMDB_API_KEY não encontrada em $APP_ROOT/.env — necessária para scrape_anidigital_catalog.py"
+              exit 1
+            fi
+            cd "$APP_ROOT/current"
+            python3 scripts/scrape_anidigital_catalog.py --full
+            python3 scripts/build_anidigital_sqlite.py --in data/anidigital-catalog.json --out "/tmp/${STAMP}-anidigital-catalog.db" --vacuum
+            sudo mv -f "/tmp/${STAMP}-anidigital-catalog.db" "$APP_ROOT/data/anidigital-catalog.db"
+            sudo chmod 644 "$APP_ROOT/data/anidigital-catalog.db"
+            ls -lh "$APP_ROOT/data/anidigital-catalog.db"
+          fi
+
+          if [[ -f "$APP_ROOT/deploy-tools/reload-app.sh" ]]; then
+            sudo bash "$APP_ROOT/deploy-tools/reload-app.sh" "$APP_ROOT"
+          fi
+
+          if [[ "$CATALOG" == "meusanimes" || "$CATALOG" == "todos" ]]; then
+            RESP=$(curl -fsS "http://127.0.0.1:3000/api/meusanimes-lookup?type=tv&tmdb_id=73223&s=2&e=1&name=Black%20Clover")
+            echo "Lookup MeusAnimes: $RESP"
+            echo "$RESP" | grep -q '"available":true'
+            echo "$RESP" | grep -q '"source":"sqlite"'
+          fi
+          if [[ "$CATALOG" == "saimo" || "$CATALOG" == "todos" ]]; then
+            RESP=$(curl -fsS "http://127.0.0.1:3000/api/saimo-lookup?type=movie&id=157336")
+            echo "Lookup Saimo: $RESP"
+            echo "$RESP" | grep -q '"available":true'
+          fi
+          if [[ "$CATALOG" == "anidigital" || "$CATALOG" == "todos" ]]; then
+            RESP=$(curl -fsS "http://127.0.0.1:3000/api/anidigital-lookup?type=tv&tmdb_id=37854&s=1&e=324&name=One%20Piece")
+            echo "Lookup AnimesDigital: $RESP"
+            echo "$RESP" | grep -q '"available":true'
+          fi
+          echo "Atualização de SQLite ($CATALOG) concluída e validada!"
+          EOF
