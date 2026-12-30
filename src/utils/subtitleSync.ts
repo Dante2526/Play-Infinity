@@ -159,6 +159,32 @@ export function subtitleAutoEnabled(ctx: SubtitleAutoContext): boolean {
   return ctx.preferredEnabled ?? Boolean(ctx.isAnime);
 }
 
+export type ConfirmedServerAudio = "dub" | "leg" | "unknown";
+
+export interface StableActiveAudio {
+  /** Titulo/episodio + servidor: troca de contexto zera a trava. */
+  key: string;
+  audio: ConfirmedServerAudio;
+}
+
+/**
+ * Audio ativo estavel p/ o auto da legenda: evidencia transitoria
+ * some (serversList esvazia no skeleton do seletor, health expira
+ * p/ unknown) e o auto piscava leg->unknown->leg, ligando/desligando
+ * a legenda no meio do filme. No mesmo titulo+servidor, unknown/nulo
+ * nao apaga o ultimo audio CONFIRMADO; audio novo confirmado
+ * (dub<->leg) troca na hora; contexto novo comeca unknown.
+ */
+export function stableActiveAudio(
+  previous: StableActiveAudio | null,
+  key: string,
+  audio: ConfirmedServerAudio | null | undefined,
+): StableActiveAudio {
+  if (audio === "dub" || audio === "leg") return { key, audio };
+  if (previous && previous.key === key) return previous;
+  return { key, audio: "unknown" };
+}
+
 export interface SubtitlePreferenceSnapshot {
   identity: string;
   preferredEnabled?: boolean;

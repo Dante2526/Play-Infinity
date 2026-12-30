@@ -1,4 +1,39 @@
 import type { ClientUser } from "../types/admin";
+import { isAdminEmail } from "./subscriptionStatus";
+
+/**
+ * "Assistindo Agora" = lease de reproducao VIVO (player aberto agora,
+ * /api/admin/playback-now), nunca presenca/lastActive: atividade nos
+ * ultimos 5min so prova que o app esteve aberto, nao que assiste.
+ * Fonte unica do contador (adminUsersService), do modal (AdminPage)
+ * e da tag da lista (AdminUsersList) — antes contador/modal contavam
+ * presenca e a lista chamava a mesma pessoa de "Ativo agora".
+ * Admin fora, como sempre. Presenca recente segue existindo na lista
+ * como "Ativo agora", rotulo distinto.
+ */
+export function isWatchingNow(user: {
+  email?: string | null;
+  playbackNowDevices?: readonly unknown[] | null;
+}): boolean {
+  return !isAdminEmail(user.email) && (user.playbackNowDevices?.length ?? 0) > 0;
+}
+
+/** Presenca recente (app aberto nos ultimos 5min), sem lease: rotulo
+ * "Ativo agora" na lista — nunca "Assistindo agora". Admin fora. */
+export function isRecentlyActive(
+  user: { email?: string | null; lastActive?: string | null },
+  now: number = Date.now(),
+): boolean {
+  if (isAdminEmail(user.email) || !user.lastActive) return false;
+  const t = new Date(user.lastActive).getTime();
+  return Number.isFinite(t) && now - t <= 5 * 60 * 1000;
+}
+
+export function countWatchingNow(
+  users: readonly { email?: string | null; playbackNowDevices?: readonly unknown[] | null }[],
+): number {
+  return users.filter(isWatchingNow).length;
+}
 
 export type ExpirationFilterType = "all" | "active" | "expiring_soon" | "expired";
 

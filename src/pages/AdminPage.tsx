@@ -35,6 +35,7 @@ import {
   buildReferralCounts,
   buildReferralNetworks,
   buildCredentialWhatsAppMessage,
+  isWatchingNow,
   type ExpirationFilterType,
 } from "../utils/adminUsers";
 
@@ -786,18 +787,15 @@ export function AdminPage({ onBack }: AdminPageProps) {
                     {stats.watchingNow}
                   </span>
                 </h3>
-                <p className="text-xs text-white/50">Usuários com atividade nos últimos 5 minutos</p>
+                <p className="text-xs text-white/50">Player aberto agora</p>
               </div>
             </div>
 
             {/* Lista dos Usuários Ativos (Apenas Nome + Bolinha Verde) */}
             <div className="max-h-[360px] overflow-y-auto space-y-2 pr-1 custom-scrollbar">
               {(() => {
-                const adminEmails = ["naylanmoreira350@gmail.com", "cbeth761@gmail.com"];
-                const activeUsers = usersList.filter(u => {
-                  const isUserAdmin = adminEmails.includes((u.email || "").toLowerCase());
-                  return !isUserAdmin && u.lastActive && (Date.now() - new Date(u.lastActive).getTime()) <= 5 * 60 * 1000;
-                });
+                // Mesma regra do contador e da lista: lease vivo.
+                const activeUsers = usersList.filter(isWatchingNow);
 
                 if (activeUsers.length === 0) {
                   return (
@@ -825,9 +823,7 @@ export function AdminPage({ onBack }: AdminPageProps) {
                             {user.name || user.email.split("@")[0] || "Usuário"}
                           </span>
                           <span className="block text-[11px] text-white/50 truncate">
-                            {user.playbackNowDevices?.length
-                              ? `Assistindo em ${user.playbackNowDevices.map((d) => d.label).join(" + ")}`
-                              : "Atividade recente, sem player confirmado"}
+                            {`Assistindo em ${(user.playbackNowDevices || []).map((d) => d.label).join(" + ")}`}
                           </span>
                         </span>
                       </div>

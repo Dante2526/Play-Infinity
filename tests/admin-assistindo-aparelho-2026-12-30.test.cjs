@@ -33,5 +33,5 @@ test('rota admin + badge/drawer/modal nomeiam aparelho', () => {
   const list = read('src/components/admin/AdminUsersList.tsx');
   assert.match(list, /Assistindo agora · \$\{playbackLabel\}/);
   assert.match(list, /Reproduzindo agora/);
-  assert.match(read('src/pages/AdminPage.tsx'), /Assistindo em \$\{user\.playbackNowDevices/);
+  assert.match(read('src/pages/AdminPage.tsx'), /Assistindo em \$\{\(user\.playbackNowDevices \|\| \[\]\)/);
 });

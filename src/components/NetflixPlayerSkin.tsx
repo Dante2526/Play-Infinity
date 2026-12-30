@@ -31,7 +31,7 @@ import { computeNextEpisode, formatTime, previousAvailableEpisodeNumber } from "
 import { useControlsVisibility } from "../hooks/useControlsVisibility";
 import { useVerticalSlider } from "../hooks/useVerticalSlider";
 import { useSubtitleCues } from "../hooks/useSubtitleCues";
-import { subtitlePreferenceSnapshot, type SubtitleAlternative, type SubtitlePreferenceSnapshot } from "../utils/subtitleSync";
+import { stableActiveAudio, subtitlePreferenceSnapshot, type StableActiveAudio, type SubtitleAlternative, type SubtitlePreferenceSnapshot } from "../utils/subtitleSync";
 import { usePlayerGestures } from "../hooks/usePlayerGestures";
 import { useProgressScrubber } from "../hooks/useProgressScrubber";
 import { useScrubThumbnails } from "../hooks/useScrubThumbnails";
@@ -141,6 +141,13 @@ export interface NetflixPlayerSkinProps {
   onRequestNativeFullscreen?: () => void;
   onDismissNativeFullscreenPrompt?: () => void;
   activeServerKey?: string;
+  /** Audio confirmado do servidor ATIVO, direto do modal
+   * (knownServerAudio(selectedServerKey)): estavel durante a
+   * verificacao do seletor, quando serversList esvazia ([]/skeleton)
+   * e o find nela devolvia null — o auto da legenda piscava
+   * leg->null->leg a cada refresh de evidência. Ausente (standalone)
+   * cai pro audio da serversList, comportamento historico. */
+  activeServerAudio?: 'dub' | 'leg' | 'unknown' | null;
   onServerChange?: (serverKey: string) => void;
   serversList?: Array<{
     key: string;
@@ -340,6 +347,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   serverHasOwnSubtitle = false,
   onSubtitleDurationKnown,
   activeServerKey = "srv_watchplay",
+  activeServerAudio,
   onServerChange,
   serversList,
   serversLoading = false,
@@ -825,6 +833,16 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     preferredSubtitleEnabled,
   );
   subtitlePrefSnapshotRef.current = subtitlePrefSnapshot;
+  // Audio ativo estavel: prop do modal (knownServerAudio) e a fonte;
+  // a trava segura o ultimo confirmado do mesmo titulo+servidor
+  // quando a evidencia some transitoriamente (skeleton/health).
+  const stableAudioRef = useRef<StableActiveAudio | null>(null);
+  const stableAudio = stableActiveAudio(
+    stableAudioRef.current,
+    `${currentIdentity}:${activeServerKey}`,
+    activeServerAudio ?? serversList?.find(srv => srv.key === activeServerKey)?.audio ?? null,
+  );
+  stableAudioRef.current = stableAudio;
   // Legendas: seleção, cues VTT, offset e snap em useSubtitleCues
   const {
     selectedSubtitle,
@@ -847,7 +865,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     hasEmbeddedSubtitle: serverHasOwnSubtitle,
     // Áudio confirmado do servidor ativo: trocar pra Legendado liga
     // a legenda PT sozinho; Dublado respeita a preferência.
-    activeAudio: serversList?.find(srv => srv.key === activeServerKey)?.audio ?? null,
+    activeAudio: stableAudio.audio,
     subtitleFpsMilli: subtitleAlternatives[activeSubtitleIndex]?.fpsMilli ?? null,
     subtitleUrl,
     tmdbId,

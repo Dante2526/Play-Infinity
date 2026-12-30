@@ -97,7 +97,7 @@ export function AdminUsersDashboard({ stats, loadingUsers, onWatchingNowClick }:
             <span className="motion-safe:animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
             <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500"></span>
           </span>
-          Ativos nos últimos 5 minutos
+          Player aberto agora
         </p>
       </div>
 

@@ -9,7 +9,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const root = path.resolve(__dirname, '..');
-const { splitFileSections, packParts, MAX_PART_BYTES, PART_OVERHEAD_BYTES } =
+const { splitFileSections, packParts, MAX_PART_BYTES, PART_OVERHEAD_BYTES, isIgnored } =
   require('../scripts/generate-drive-markdown.cjs');
 
 const byteLen = (s) => Buffer.byteLength(s, 'utf8');
@@ -66,4 +66,16 @@ test('sync envia a lista dinâmica (índice + partes), sem os 3 gigantes fixos n
   const gen = fs.readFileSync(path.join(root, 'scripts/generate-drive-markdown.cjs'), 'utf8');
   assert.match(gen, /00_INDICE\.md/);
   assert.match(gen, /_parte-/);
+});
+
+test('snapshot inclui tests/scripts/.github/android/public/data sem segredo nem catálogo', () => {
+  for (const f of ['tests/a.cjs','scripts/x.py','.github/workflows/main.yml','android/app/src/main/java/A.java','public/offline.html','public/manifest.json','data/external-channels.clean.txt','android/gradlew']) {
+    assert.equal(isIgnored(f), false, f);
+  }
+  for (const f of ['android/app/google-services.json','android/app/src/main/assets/public/server.cjs','data/encontrei-catalog.json','public/data/vizer-movie-ids.json','x.keystore','.env','node_modules/a.js']) {
+    assert.equal(isIgnored(f), true, f);
+  }
+  const gen = fs.readFileSync(path.join(root, 'scripts/generate-drive-markdown.cjs'), 'utf8');
+  for (const prefix of ['4_Testes','5_Scripts_e_CI','6_Android_Nativo','7_Public_e_Data']) assert.match(gen, new RegExp(prefix));
+  assert.match(gen, /Fora do snapshot \(listados, sem conteúdo\)/);
 });

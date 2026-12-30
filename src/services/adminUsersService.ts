@@ -13,6 +13,7 @@ import type { ClientUser } from "../types/admin";
 import { fetchAdminPasswords } from "./passwordVaultClient";
 import { adminFetch } from "./adminApi";
 import type { PlaybackNowDevice } from "../types/admin";
+import { isWatchingNow } from "../utils/adminUsers";
 
 /**
  * Atualiza o(s) doc(s) EXISTENTE(s) do cliente (usuarios e/ou legado
@@ -80,9 +81,6 @@ export async function loadAdminUsers(
   let totalDevices = 0;
   const list: ClientUser[] = [];
   
-  const fiveMinutesAgo = new Date();
-  fiveMinutesAgo.setMinutes(fiveMinutesAgo.getMinutes() - 5);
-
   userDocs.forEach((docSnap) => {
     total++;
     const data = docSnap.data();
@@ -145,16 +143,16 @@ export async function loadAdminUsers(
       } catch(e){console.warn("Silenced error:", e);}
     }
 
-    // Pessoas assistindo nos últimos 5 minutos (exclui administradores)
-    const adminEmails = ["naylanmoreira350@gmail.com", "cbeth761@gmail.com"];
-    const userEmailLower = (data.email || "").toLowerCase();
-    const isAdminUser = adminEmails.includes(userEmailLower);
-
-    if (!isAdminUser && (data.lastActive || data.ultimoAcesso)) {
-      const lastActiveDate = new Date(data.lastActive || data.ultimoAcesso);
-      if (lastActiveDate >= fiveMinutesAgo) {
-        watchingNow++;
-      }
+    // Assistindo Agora = lease vivo (mesma regra do modal e da lista,
+    // isWatchingNow). Presenca/lastActive nao conta: app aberto nao e
+    // player tocando. Falha do playback-now = 0 honesto, sem inventar.
+    if (isWatchingNow({
+      email: data.email,
+      playbackNowDevices: Array.isArray((playbackNow as any)[docSnap.id])
+        ? (playbackNow as any)[docSnap.id]
+        : [],
+    })) {
+      watchingNow++;
     }
 
     const rawFee = data.valorMensalidade ?? data.valor ?? data.monthlyFee;

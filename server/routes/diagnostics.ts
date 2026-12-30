@@ -20,6 +20,30 @@ export function lookupStageTimeoutMs(deadlineAt: number, capMs: number, nowMs: n
   return Math.max(1, Math.min(capMs, deadlineAt - nowMs));
 }
 
+/**
+ * URL de player extraída de HTML/Ajax de terceiro só sai da rota se for
+ * http/https de verdade, sem credencial embutida, fora da blacklist e
+ * sem marca Superflix/sfapi (host, caminho ou query). Antes o iframe/
+ * script/Ajax mandava e javascript:/data:/superflix voltavam como
+ * playerUrl/availablePlayers p/ o cliente embutir. Relativa resolve
+ * contra a página de origem; inválida = undefined (segue procurando
+ * outro candidato, nunca devolve a proibida).
+ */
+export function normalizeExtractedPlayerUrl(raw: unknown, baseUrl: string): string | undefined {
+  if (typeof raw !== "string" || !raw.trim()) return undefined;
+  let parsed: URL;
+  try {
+    parsed = new URL(raw.trim(), baseUrl);
+  } catch {
+    return undefined;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return undefined;
+  if (parsed.username || parsed.password) return undefined;
+  if (isServerBlacklisted(parsed.href)) return undefined;
+  if (isSuperflixDetected(parsed.href, parsed.href)) return undefined;
+  return parsed.toString();
+}
+
 const speedtestLimiter = rateLimit({
   windowMs: 1 * 60 * 1000,
   max: 15, // Max 15 req/min por IP
@@ -75,7 +99,7 @@ const speedtestLimiter = rateLimit({
         if (playerUrl) return;
         const src = $(el).attr("src") || $(el).attr("data-src") || $(el).attr("data-lazy-src");
         if (src && !src.includes("googletagmanager") && !src.includes("ads") && !src.includes("recaptcha") && !src.includes("cloudflare")) {
-          playerUrl = src;
+          playerUrl = normalizeExtractedPlayerUrl(src, targetUrl);
         }
       });
 
@@ -87,7 +111,7 @@ const speedtestLimiter = rateLimit({
           if (container.length) {
             const ifr = container.find("iframe");
             if (ifr.length) {
-              playerUrl = ifr.attr("src") || ifr.attr("data-src");
+              playerUrl = normalizeExtractedPlayerUrl(ifr.attr("src") || ifr.attr("data-src"), targetUrl);
               if (playerUrl) break;
             }
           }
@@ -100,18 +124,15 @@ const speedtestLimiter = rateLimit({
         for (const script of scriptTags) {
           const match = script.match(/https?:\/\/[^\s"'<>]+\/(?:embed|player|video|v)\/[^\s"'<>]+/i);
           if (match) {
-            playerUrl = match[0];
-            break;
+            playerUrl = normalizeExtractedPlayerUrl(match[0], targetUrl);
+            if (playerUrl) break;
           }
         }
       }
 
-      // 4. Resolve relative URLs if needed
-      if (playerUrl && playerUrl.startsWith("//")) {
-        playerUrl = "https:" + playerUrl;
-      } else if (playerUrl && playerUrl.startsWith("/")) {
-        playerUrl = new URL(playerUrl, targetUrl).toString();
-      }
+      // 4. Relativa/protocol-relative já resolvida na normalização de
+      // cada estratégia; revalida aqui como trava final pré-Ajax.
+      playerUrl = normalizeExtractedPlayerUrl(playerUrl, targetUrl);
 
       // 5. If playerUrl or targetUrl is playerflix.ink or myembed.biz, resolve the 1st direct video player
       let availablePlayers: Array<{ id: string; label: string; url: string; lang?: string }> = [];
@@ -144,7 +165,9 @@ const speedtestLimiter = rateLimit({
               },
             });
 
-            if (ajaxRes.ok) {
+            if (!ajaxRes.ok) {
+              try { await ajaxRes.body?.cancel(); } catch {}
+            } else {
               const ajaxData = await readJsonWithCap(ajaxRes, 2 * 1024 * 1024);
               if (ajaxData?.status && Array.isArray(ajaxData?.data?.options) && ajaxData.data.options.length > 0) {
                 // Sem embed/blacklisted nunca entra (url undefined na lista
@@ -152,7 +175,12 @@ const speedtestLimiter = rateLimit({
                 // dublado PT-BR primeiro, "sem popups" só desempata no
                 // mesmo idioma (selectPlayerflixOptions, mesmo contrato
                 // do /api/myembed-stream).
-                const sortedOptions = selectPlayerflixOptions(ajaxData.data.options, isServerBlacklisted);
+                // Blacklist já filtrava; protocolo/superflix/credencial
+                // também: opção proibida não entra nem em
+                // availablePlayers nem como playerUrl escolhido.
+                const sortedOptions = selectPlayerflixOptions(ajaxData.data.options, isServerBlacklisted)
+                  .map((opt: any) => ({ ...opt, embed: normalizeExtractedPlayerUrl(opt?.embed, targetUrl) }))
+                  .filter((opt: any) => Boolean(opt.embed));
 
                 availablePlayers = sortedOptions.map((opt: any, idx: number) => {
                   const isClean = opt.embed.includes("watchplay");
@@ -182,6 +210,14 @@ const speedtestLimiter = rateLimit({
       }
 
       const pageTitle = $("title").text() || $("h1").first().text() || "Player";
+
+      // Trava final na saída (defesa em profundidade): nada proibido
+      // volta, mesmo se um caminho novo esquecer de normalizar.
+      playerUrl = normalizeExtractedPlayerUrl(playerUrl, targetUrl);
+      availablePlayers = availablePlayers
+        .map((player) => ({ ...player, url: normalizeExtractedPlayerUrl(player.url, targetUrl) || "" }))
+        .filter((player) => Boolean(player.url));
+      if (!playerUrl && availablePlayers.length) playerUrl = availablePlayers[0].url;
 
       if (playerUrl) {
         return res.json({

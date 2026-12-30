@@ -7,6 +7,8 @@ import {
 } from "../../utils/subscriptionHistory";
 import {
   getClientExpirationStatus,
+  isWatchingNow,
+  isRecentlyActive,
   type countExpirationFilters,
   type buildReferralCounts,
   type buildReferralNetworks,
@@ -335,17 +337,14 @@ export function AdminUsersList({
                   const isExpiredClient = expirationStatus === "expired";
                   const isExpiringSoonClient = expirationStatus === "expiring_soon";
 
-                  // Verifica se o usuário está ativo/assistindo nos últimos 5 minutos (ignora administradores)
-                  const adminEmails = ["naylanmoreira350@gmail.com", "cbeth761@gmail.com"];
-                  const isUserAdmin = adminEmails.includes((client.email || "").toLowerCase());
-                  const isOnlineNow = Boolean(
-                    !isUserAdmin &&
-                    client.lastActive &&
-                    (Date.now() - new Date(client.lastActive).getTime()) <= 5 * 60 * 1000
-                  );
-                  // Player aberto agora (lease vivo) nomeia o aparelho;
-                  // presença sem lease é só atividade recente, não prova.
-                  const playbackNow = !isUserAdmin ? (client.playbackNowDevices || []) : [];
+                  // Presenca recente (5min) = "Ativo agora", rotulo
+                  // distinto; "Assistindo agora" e so lease vivo, mesma
+                  // regra do contador/modal (isWatchingNow).
+                  const watchingNow = isWatchingNow(client);
+                  // Bolinha verde tambem com lease mesmo se o heartbeat
+                  // de presenca atrasou: assistindo nao some da lista.
+                  const isOnlineNow = watchingNow || isRecentlyActive(client);
+                  const playbackNow = watchingNow ? (client.playbackNowDevices || []) : [];
                   const playbackLabel = playbackNow.map((d) => d.label).join(" + ");
 
                   return (

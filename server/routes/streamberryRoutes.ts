@@ -423,6 +423,7 @@ streamberryRouter.get("/api/streamberry-hls", async (req: Request, res: Response
       if (!upstream.ok && upstream.status !== 206) {
         if (timer) clearTimeout(timer);
         invalidateStreamberryDeadMedia(upstream.status, targetUrl);
+        try { await upstream.body?.cancel(); } catch {}
         return res.status(502).send(`Upstream HTTP ${upstream.status}`);
       }
       finalUrl = upstream.url || targetUrl;
@@ -502,6 +503,7 @@ streamberryRouter.get("/api/streamberry-hls", async (req: Request, res: Response
       if (!retry.ok && retry.status !== 206) {
         if (timer) clearTimeout(timer);
         invalidateStreamberryDeadMedia(retry.status, targetUrl);
+        try { await retry.body?.cancel(); } catch {}
         return res.status(502).send(`Upstream HTTP ${retry.status}`);
       }
       const { text, exceeded } = await readTextWithCap(retry, 2 * 1024 * 1024);

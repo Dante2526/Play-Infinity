@@ -6795,6 +6795,7 @@ export function VideoPlayerModal({
                 totalEpisodes={totalSeasonEpisodes}
                 availableSeasons={availableSeasons}
                 activeServerKey={isOfflineMediaUrl ? "srv_download" : selectedServerKey}
+                activeServerAudio={isOfflineMediaUrl || selectedServerKey === "srv_download" ? "unknown" : activeServerAudio}
                 onServerChange={handleServerSwitch}
                 onServersModalOpen={handleServersModalOpen}
                 onServersModalClose={handleServersModalClose}

@@ -525,7 +525,7 @@ async function fetchAllowedFonte(url: string, init: RequestInit): Promise<Respon
     const res = await fetch(url, { ...init, redirect: "manual" });
     if (![301, 302, 303, 307, 308].includes(res.status)) return res;
     const location = res.headers.get("location");
-    await res.body?.cancel();
+    try { await res.body?.cancel(); } catch {}
     if (!location || hop === 5) throw new Error("Redirect inválido");
     url = new URL(location, url).toString();
   }
@@ -547,7 +547,7 @@ async function readProbePrefix(res: Response, limit: number): Promise<{ bytes: U
     }
     return { bytes: Buffer.concat(chunks), complete: false };
   } finally {
-    await reader.cancel();
+    try { await reader.cancel(); } catch {}
   }
 }
 
@@ -565,7 +565,7 @@ export async function probeSegmentMagicBytes(
         ...(opts.referer ? { Referer: opts.referer } : {}),
       },
     });
-    if (res.status < 200 || res.status >= 400) return false;
+    if (res.status < 200 || res.status >= 400) { try { await res.body?.cancel(); } catch {} return false; }
     const { bytes: buf } = await readProbePrefix(res, 189);
     if (buf.length === 0) return false;
     // TS sync byte
@@ -675,6 +675,9 @@ export async function probeExternalFonteWithMeta(
           }
         }
       }
+    } else {
+      // Status fora de 2xx/3xx: corpo não lido prende a conexão.
+      try { await res.body?.cancel(); } catch {}
     }
   } catch {
     ok = false;

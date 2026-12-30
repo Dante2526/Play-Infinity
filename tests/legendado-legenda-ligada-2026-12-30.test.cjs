@@ -67,7 +67,10 @@ test("próximo episódio legendado pré-busca a externa; hardsub não", () => {
 
 test("skin passa o áudio confirmado do servidor ativo pro auto da legenda", () => {
   const skin = read("src/components/NetflixPlayerSkin.tsx");
-  assert.match(skin, /activeAudio: serversList\?\.find\(srv => srv\.key === activeServerKey\)\?\.audio/);
+  // v199 bug4: audio vem do modal (activeServerAudio) com trava
+  // estavel; a serversList (que esvazia no skeleton) e so fallback.
+  assert.match(skin, /activeServerAudio \?\? serversList\?\.find\(srv => srv\.key === activeServerKey\)\?\.audio/);
+  assert.match(skin, /activeAudio: stableAudio\.audio/);
   const hook = read("src/hooks/useSubtitleCues.ts");
   assert.match(hook, /subtitleAutoEnabled\(\{/);
   // Escolha manual no contexto continua vencendo o auto.

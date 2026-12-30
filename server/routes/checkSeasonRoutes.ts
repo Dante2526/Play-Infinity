@@ -2,7 +2,9 @@ import { Router } from "express";
 import { seasonAvailabilityCache, seasonAvailabilityCacheTtlMs, watchPlayerWorkingPrefixCache, WATCH_PLAYER_WORKING_PREFIX_TTL_MS as PREFIX_CACHE_TTL } from "../utils/caches";
 import { getEncontreiSeasonEpisodes } from "../services/catalogueStore";
 import { isWatchPlayerUnavailablePage, verifyWatchPlayerHtmlStreamVerdict } from "../services/playbackChecks";
-import { classifyHttpFailureStatus, readTextWithCap } from "../utils/httpSecurity";
+import { classifyHttpFailureStatus, fetchWithValidatedRedirects, readTextWithCap } from "../utils/httpSecurity";
+import { isPrivateOrLocalHost, isSuperflixDetected, validateSafeUrlAsync } from "../utils/helpers";
+import { isServerBlacklisted } from "../../src/data/serverBlacklist";
 
 /**
  * Catálogo local só é DEFINITIVO (front pode ocultar episódio) quando
@@ -176,39 +178,44 @@ const checkEpisodeInflight = new Map<string, Promise<boolean | null>>();
           "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
         };
 
+        // Redirect NUNCA seguido no escuro: cada salto revalidado
+        // (allowlist via validateSafeUrlAsync + blacklist/superflix +
+        // host privado via checkPrivateHost) — antes o Location era
+        // buscado direto, SSRF p/ rede interna/metadata e corpo do
+        // redirect sem cancel. Parede de login/admin/painel segue
+        // inconclusiva (validateUrl reprova -> RedirectBlockedError
+        // -> catch -> null, nunca ausência provada). timeoutMs é o
+        // deadline TOTAL (headers+redirects+corpo): o timer interno
+        // só limpa no fim/cancel do corpo (finally do helper), sem
+        // timer manual vazando nos returns antecipados.
+        const isAllowedCheckSeasonUrl = async (candidate: URL): Promise<boolean> => {
+          if (candidate.protocol !== "https:") return false;
+          if (/\/(?:login|admin|painel)(?:\/|$)/i.test(candidate.pathname)) return false;
+          if (isServerBlacklisted(candidate.href) || isSuperflixDetected(candidate.href, candidate.href)) return false;
+          return (await validateSafeUrlAsync(candidate.href)).valid;
+        };
         try {
-          const controller = new AbortController();
-          const timeoutId = setTimeout(() => controller.abort(), 8000);
-
-          let upstream = await fetch(url, {
+          if (!(await isAllowedCheckSeasonUrl(new URL(url)))) return null;
+          const upstream = await fetchWithValidatedRedirects(url, {
             headers: commonHeaders,
-            redirect: "manual",
-            signal: controller.signal,
+            timeoutMs: 8000,
+            maxRedirects: 4,
+            checkPrivateHost: isPrivateOrLocalHost,
+            validateUrl: isAllowedCheckSeasonUrl,
           });
 
-          if (upstream.status >= 300 && upstream.status < 400) {
-            const loc = upstream.headers.get("location") || "";
-            if (loc.includes("/login") || loc.includes("/admin") || loc.includes("/painel")) {
-              clearTimeout(timeoutId);
-              return null; // parede de login = recusa, não ausência provada
-            }
-            try {
-              const redirectedUrl = new URL(loc, url).toString();
-              upstream = await fetch(redirectedUrl, { headers: commonHeaders, signal: controller.signal });
-            } catch {
-              clearTimeout(timeoutId);
-              return null;
-            }
-          }
-
           if (upstream.status >= 400) {
-            clearTimeout(timeoutId);
             try { await upstream.body?.cancel(); } catch {}
             return classifyHttpFailureStatus(upstream.status) === "transient" ? null : false;
           }
+          // 3xx sem Location (ou não-seguível) não é página do episódio:
+          // inconclusivo, corpo cancelado p/ não prender a conexão.
+          if (upstream.status >= 300) {
+            try { await upstream.body?.cancel(); } catch {}
+            return null;
+          }
 
           const { text: html, exceeded: htmlExceeded } = await readTextWithCap(upstream, 1024 * 1024);
-          clearTimeout(timeoutId);
           if (htmlExceeded) return null;
           // Frase de ausência só decide sem URL de stream na página;
           // com stream, o veredito da playlist decide.

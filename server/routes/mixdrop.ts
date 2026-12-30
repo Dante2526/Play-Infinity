@@ -159,7 +159,7 @@ async function resolveFreshMixdropToken(fileId: string, host: string = "mxdrop.t
       upstream = null;
     }
     if (!upstream) return { token: null, transient: noteMixdropResolutionFailure(fileId, 502) };
-    if (!upstream.ok) { logMixdropFailure("embed", upstream.status); return { token: null, transient: noteMixdropResolutionFailure(fileId, upstream.status) }; }
+    if (!upstream.ok) { logMixdropFailure("embed", upstream.status); try { await upstream.body?.cancel(); } catch {} return { token: null, transient: noteMixdropResolutionFailure(fileId, upstream.status) }; }
 
     const { text: html, exceeded: htmlExceeded } = await readTextWithCap(upstream, 2 * 1024 * 1024);
     if (htmlExceeded) return { token: null, transient: noteMixdropResolutionFailure(fileId, 502) };

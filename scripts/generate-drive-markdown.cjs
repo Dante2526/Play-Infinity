@@ -22,7 +22,9 @@ const MAX_PART_BYTES = Math.max(
 // Reserva para cabeçalho + rodapé de cada parte ao empacotar.
 const PART_OVERHEAD_BYTES = 1536;
 
-const VALID_EXTENSIONS = new Set([".ts", ".tsx", ".js", ".jsx", ".cjs", ".mjs", ".css", ".json", ".md", ".html", ".rules", ".yml"]);
+const VALID_EXTENSIONS = new Set([".ts", ".tsx", ".js", ".jsx", ".cjs", ".mjs", ".css", ".json", ".md", ".html", ".rules", ".yml", ".yaml", ".java", ".gradle", ".xml", ".properties", ".py", ".sh", ".txt", ".svg", ".vtt", ".pro", ".bat", ".patch"]);
+// Arquivos de texto sem extensão que fazem parte do código/CI.
+const VALID_FILENAMES = new Set(["gradlew", ".gitignore", ".nvmrc"]);
 
 // Arquivos ou diretórios que NUNCA devem entrar (dados, binários, gerados).
 const IGNORED_PATHS = [
@@ -31,15 +33,16 @@ const IGNORED_PATHS = [
   ".git",
   ".tmp",
   "scratch",
-  "android",
-  "data",
-  "public",
   "brain",
   "graphify-out",
-  "tests",
-  "scripts",
-  ".github",
   "package-lock.json",
+  // Gerados/cópias dentro das pastas novas: assets do Capacitor é cópia
+  // do build web + catálogos (14 MB), não código nativo.
+  "android/app/src/main/assets",
+  "android/app/build",
+  "android/build",
+  "android/.gradle",
+  "android/capacitor-cordova-android-plugins/build",
 ];
 
 function isIgnored(relPath) {
@@ -50,12 +53,14 @@ function isIgnored(relPath) {
   // Bloquear JSON de dados (catálogos/cache), manter só config conhecida.
   if (
     norm.endsWith(".json") &&
-    !/(^|\/)(package|tsconfig[^/]*|firebase|capacitor\.config|metadata)\.json$/.test(norm)
+    !/(^|\/)(package|tsconfig[^/]*|firebase|capacitor\.config|metadata|manifest)\.json$/.test(norm)
   ) {
     return true;
   }
-  // HTML de captura/debug na raiz não é código do app.
-  if (norm.endsWith(".html") && norm !== "index.html") return true;
+  // HTML de captura/debug na raiz não é código do app; public/ entra.
+  if (norm.endsWith(".html") && norm !== "index.html" && !norm.startsWith("public/")) return true;
+  // Segredos e binários nunca entram, mesmo nas pastas novas.
+  if (/(^|\/)(google-services\.json|.*\.(keystore|jks|pem|key|p12|pfx)|\.env(\..*)?|credentials[^/]*|.*secret[^/]*)$/i.test(norm)) return true;
   return false;
 }
 
@@ -70,7 +75,7 @@ function collectFiles(dir, baseDir = ROOT_DIR) {
       results = results.concat(collectFiles(fullPath, baseDir));
     } else if (entry.isFile()) {
       const ext = path.extname(entry.name).toLowerCase();
-      if (VALID_EXTENSIONS.has(ext)) results.push({ fullPath, relPath });
+      if (VALID_EXTENSIONS.has(ext) || VALID_FILENAMES.has(entry.name)) results.push({ fullPath, relPath });
     }
   }
   return results;
@@ -238,6 +243,30 @@ function main() {
         ])
       ),
     },
+    {
+      filePrefix: "4_Testes",
+      title: "Play Infinity - Testes",
+      description: "Suíte de testes (tests/), guardas de regressão e simulações.",
+      files: allFiles.filter((f) => has(f, ["tests"])),
+    },
+    {
+      filePrefix: "5_Scripts_e_CI",
+      title: "Play Infinity - Scripts e CI",
+      description: "Scripts de operação/build (scripts/) e workflows do GitHub Actions (.github/).",
+      files: allFiles.filter((f) => has(f, ["scripts", ".github"])),
+    },
+    {
+      filePrefix: "6_Android_Nativo",
+      title: "Play Infinity - Android Nativo",
+      description: "Projeto Android/Capacitor: Java, Gradle, manifesto e recursos XML (sem binários nem assets gerados).",
+      files: allFiles.filter((f) => has(f, ["android"])),
+    },
+    {
+      filePrefix: "7_Public_e_Data",
+      title: "Play Infinity - Public e Data",
+      description: "Arquivos públicos (public/: offline, privacidade, engines) e dados em texto (data/); catálogos JSON grandes ficam listados no índice, sem despejar.",
+      files: allFiles.filter((f) => has(f, ["public", "data"])),
+    },
   ];
 
   const generatedAt = new Date().toISOString();
@@ -249,7 +278,8 @@ function main() {
   index += `> **Gerado em:** ${generatedAt} · **Base:** commit \`${baseInfo.head}\`${baseInfo.dirtyCount ? ` + ${baseInfo.dirtyCount} arquivo(s) modificado(s) não commitado(s) na árvore local` : " (árvore limpa)"}\n`;
   index += `> **Formato:** snapshot fatiado em partes de no máximo ${Math.round(MAX_PART_BYTES / 1024)} KB para nenhum arquivo truncar na leitura. Leia este índice primeiro, depois as partes em ordem numérica.\n`;
   index += `> **Arquivo-fonte dividido:** quando um arquivo passa do teto, ele aparece como \`(parte X de Y — linhas A–B)\` em partes consecutivas — junte os pedaços na ordem.\n`;
-  index += `> **Fora do snapshot (de propósito):** \`tests/\`, \`scripts/\`, \`.github/\`, \`android/\`, \`public/\`, \`data/\`, \`node_modules/\`, \`graphify-out/\`, lockfiles e JSON de dados/catálogo. O código do app (frontend, backend, serviços, tipos, configs e docs) está completo nas partes abaixo.\n\n`;
+  index += `> **Cobertura:** frontend, backend, serviços/tipos/configs/docs, \`tests/\`, \`scripts/\`, \`.github/\`, \`android/\` (código nativo), \`public/\` e \`data/\` (texto) — tudo fatiado no mesmo teto.\n`;
+  index += `> **Fora do snapshot (de propósito):** \`node_modules/\`, \`graphify-out/\`, lockfiles, binários (png/jar/map), assets gerados do Capacitor, segredos (google-services.json, keystores, .env) e JSON de dados/catálogo grande — estes últimos estão listados pelo nome no fim deste índice, sem conteúdo.\n\n`;
   let totalBytes = 0;
   let totalParts = 0;
   for (const cat of built) {
@@ -260,6 +290,29 @@ function main() {
       const first = part.files[0] || "-";
       const last = part.files[part.files.length - 1] || "-";
       index += `- \`${part.fileName}\` (${(part.bytes / 1024).toFixed(1)} KB) — \`${first}\`${part.files.length > 1 ? ` … \`${last}\`` : ""}\n`;
+    }
+    index += `\n`;
+  }
+  // Manifesto do que ficou fora por tamanho/binário/segredo nas pastas
+  // novas: o auditor sabe que existe sem o snapshot despejar catálogo.
+  const excluded = [];
+  const scanExcluded = (dir) => {
+    let entries = [];
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const e of entries) {
+      const full = path.join(dir, e.name);
+      const rel = norm(path.relative(ROOT_DIR, full));
+      if (e.isDirectory()) { if (!["node_modules", ".git", "build", ".gradle"].includes(e.name)) scanExcluded(full); continue; }
+      if (!/^(tests|scripts|\.github|android|public|data)\//.test(rel)) continue;
+      if (allFiles.some((f) => norm(f.relPath) === rel)) continue;
+      try { excluded.push({ rel, kb: fs.statSync(full).size / 1024 }); } catch {}
+    }
+  };
+  for (const d of ["tests", "scripts", ".github", "android", "public", "data"]) scanExcluded(path.join(ROOT_DIR, d));
+  if (excluded.length) {
+    index += `## Fora do snapshot (listados, sem conteúdo)\n\n`;
+    for (const e of excluded.sort((a, b) => a.rel.localeCompare(b.rel))) {
+      index += `- \`${e.rel}\` (${e.kb.toFixed(1)} KB)\n`;
     }
     index += `\n`;
   }
@@ -278,4 +331,4 @@ function main() {
 
 if (require.main === module) main();
 
-module.exports = { splitFileSections, packParts, MAX_PART_BYTES, PART_OVERHEAD_BYTES };
+module.exports = { splitFileSections, packParts, MAX_PART_BYTES, PART_OVERHEAD_BYTES, isIgnored, collectFiles };
