@@ -22,11 +22,11 @@ test('mobile: topo ao lado do AJUSTAR; desktop: barra inferior', () => {
   assert.match(skin, /autoplayNextToggle=\{renderAutoplayNextToggle\("hidden max-sm:flex \[@media\(max-height:500px\)\]:flex"\)\}/);
   // Inferior: visível no desktop, escondido no mesmo critério mobile.
   assert.match(skin, /\{renderAutoplayNextToggle\("flex max-sm:hidden \[@media\(max-height:500px\)\]:hidden"\)\}/);
-  // SkinTopBar renderiza o toggle logo depois do AJUSTAR, antes do PiP.
+  // SkinTopBar renderiza o toggle ANTES do AJUSTAR (inversao do Near), PiP depois.
   const ajustar = topBar.indexOf('aspectRatio === "cover" ? "Zoom"');
   const toggle = topBar.indexOf('{autoplayNextToggle}');
   const pip = topBar.indexOf('Botão Picture-in-Picture');
-  assert.ok(ajustar > -1 && toggle > ajustar && pip > toggle, 'toggle entre AJUSTAR e PiP');
+  assert.ok(ajustar > -1 && ajustar > toggle && pip > ajustar, 'toggle antes do AJUSTAR');
 });
 
 test('contrato intacto: fullscreen + série + transporte + há próximo', () => {

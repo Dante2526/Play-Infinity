@@ -67,7 +67,7 @@ import {
   type SkippableSegment,
 } from "../services/introSkip";
 import { SkinResumeCover } from "./player/SkinResumeCover";
-import { alignSkipButtonToProgressBar, skipButtonInsets, type AspectRatioMode } from "./player/skipButtonLayout";
+import { alignSkipButtonToProgressBar, centeredSkipBottomInset, skipButtonInsets, type AspectRatioMode } from "./player/skipButtonLayout";
 import {
   checkOptimisticSeekWatchdog,
   createOptimisticSeek,
@@ -640,11 +640,12 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   });
 
   // Alinhamento do botão pular com a barra de progresso real: mede o
-  // fim da barra e o topo da timeline em relação à skin. Controles
+  // fim da barra (borda direita exata) e, no mobile, centraliza entre
+  // o avançar 10s e a barra. Controles
   // ocultos deslocam o bloco 16px (translate-y-4); compensa pra o
   // botão não pular quando os controles somem/voltam. Sem barra
   // (externo/mini/rotação) fica o fallback da barra preta.
-  const [progressBarInsets, setProgressBarInsets] = useState<{ rightInsetPx: number; bottomInsetPx: number } | null>(null);
+  const [progressBarInsets, setProgressBarInsets] = useState<{ rightInsetPx: number; bottomInsetPx: number; centeredBottomInsetPx: number | null } | null>(null);
   useEffect(() => {
     const measure = () => {
       const root = skinRootRef.current;
@@ -656,11 +657,37 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
       const rootRect = root.getBoundingClientRect();
       const barRect = bar.getBoundingClientRect();
       if (!rootRect.width || !barRect.width) return;
+      // Mobile (mesmo critério do topo: <640px OU altura ≤500px): o
+      // botão desce pra ficar centralizado entre a base do avançar 10s
+      // e o topo da barra, sem encostar em nenhum dos dois. Controles
+      // ocultos: barra desloca 16px e o centro escala 0.95 — compensa
+      // os dois pra posição não pular quando somem/voltam.
+      const isMobileSkin = rootRect.width < 640 || rootRect.height <= 500;
+      const progressTopPx = barRect.top - rootRect.top - (controlsVisible ? 0 : 16);
+      let centeredBottomInsetPx: number | null = null;
+      if (isMobileSkin) {
+        const forward = root.querySelector('[aria-label="Avançar 10 segundos"]');
+        if (forward) {
+          const forwardRect = forward.getBoundingClientRect();
+          const centerY = rootRect.height / 2;
+          const forwardBottomPx = controlsVisible
+            ? forwardRect.bottom - rootRect.top
+            : centerY + (forwardRect.bottom - rootRect.top - centerY) / 0.95;
+          centeredBottomInsetPx = centeredSkipBottomInset({
+            containerHeight: rootRect.height,
+            forwardBottomPx,
+            progressTopPx,
+            // Altura real das classes do botão (py-3 + texto + borda).
+            buttonHeightPx: rootRect.width >= 640 ? 48 : 44,
+          });
+        }
+      }
       const next = {
         rightInsetPx: Math.round(rootRect.right - barRect.right),
         bottomInsetPx: Math.round(rootRect.bottom - barRect.top + 8 + (controlsVisible ? 0 : 16)),
+        centeredBottomInsetPx,
       };
-      setProgressBarInsets((prev) => (prev && prev.rightInsetPx === next.rightInsetPx && prev.bottomInsetPx === next.bottomInsetPx ? prev : next));
+      setProgressBarInsets((prev) => (prev && prev.rightInsetPx === next.rightInsetPx && prev.bottomInsetPx === next.bottomInsetPx && prev.centeredBottomInsetPx === next.centeredBottomInsetPx ? prev : next));
     };
     measure();
     const timer = window.setTimeout(measure, 340);

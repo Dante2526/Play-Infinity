@@ -48,7 +48,7 @@ interface SkinTopBarProps {
    * antes de fullscreen/X com a mesma geometria dos demais ícones. */
   extraRight?: React.ReactNode;
   /** Toggle "Auto Próx." — só aparece no mobile (classes na skin),
-   * ao lado do AJUSTAR; no desktop ele fica na barra inferior. */
+   * antes do AJUSTAR; no desktop ele fica na barra inferior. */
   autoplayNextToggle?: React.ReactNode;
 }
 
@@ -129,6 +129,10 @@ export const SkinTopBar = React.memo(function SkinTopBar({
 
     {/* Direita: Botão Aspect Ratio (Apenas em Tela Cheia) + Botão PiP + Botão Girar Tela + Botão Tela Cheia + Botão Fechar X */}
     <div className="flex items-center justify-end gap-1 sm:gap-2 ml-auto z-20">
+      {/* Auto Próx. ANTES do AJUSTAR no mobile (inversão pedida pelo
+          Near em 2026-12-31; no desktop o toggle do topo é display:none). */}
+      {autoplayNextToggle}
+
       {/* Botão Aspect Ratio (Zoom / Preencher / Esticar) - Exibido exclusivamente em TELA CHEIA */}
       {isFullscreen && onToggleAspectRatio && (
         <button
@@ -154,8 +158,6 @@ export const SkinTopBar = React.memo(function SkinTopBar({
           </span>
         </button>
       )}
-
-      {autoplayNextToggle}
 
       {/* Botão Picture-in-Picture (Mini-Player Flutuante) */}
       <button

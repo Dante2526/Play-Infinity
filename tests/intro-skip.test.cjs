@@ -499,24 +499,21 @@ test('layout: pillarbox/letterbox somam a barra; cover/stretch e 16:9 exato não
   );
 });
 
-test('layout: alinhado a barra de progresso, fallback da barra preta vence quando maior', () => {
-  const { alignSkipButtonToProgressBar } = layout;
-  // Desktop 16:9: fim da barra ~94px da borda, timeline topo ~116px.
+test('layout: barra manda na direita; mobile centraliza entre avancar e barra', () => {
+  const { alignSkipButtonToProgressBar, centeredSkipBottomInset } = layout;
   assert.deepEqual(
     alignSkipButtonToProgressBar({ rightPx: 32, bottomPx: 128 }, { rightInsetPx: 94, bottomInsetPx: 124 }),
-    { rightPx: 94, bottomPx: 128 },
+    { rightPx: 94, bottomPx: 124 },
   );
-  // Mobile: base sobe pra logo acima da timeline.
+  // Pillarbox (Naruto 4:3): fallback nao empurra pra esquerda/cima.
   assert.deepEqual(
-    alignSkipButtonToProgressBar({ rightPx: 16, bottomPx: 112 }, { rightInsetPx: 59, bottomInsetPx: 120 }),
-    { rightPx: 59, bottomPx: 120 },
-  );
-  // Ultrawide/letterbox: barra preta exige inset maior, nao invade.
-  assert.deepEqual(
-    alignSkipButtonToProgressBar({ rightPx: 216, bottomPx: 200 }, { rightInsetPx: 94, bottomInsetPx: 124 }),
-    { rightPx: 216, bottomPx: 200 },
+    alignSkipButtonToProgressBar({ rightPx: 216, bottomPx: 200 }, { rightInsetPx: 59, bottomInsetPx: 120, centeredBottomInsetPx: 96 }),
+    { rightPx: 59, bottomPx: 96 },
   );
   assert.deepEqual(alignSkipButtonToProgressBar({ rightPx: 32, bottomPx: 128 }, null), { rightPx: 32, bottomPx: 128 });
+  assert.equal(centeredSkipBottomInset({ containerHeight: 412, forwardBottomPx: 240, progressTopPx: 307, buttonHeightPx: 48 }), 115);
+  assert.equal(centeredSkipBottomInset({ containerHeight: 360, forwardBottomPx: 250, progressTopPx: 290, buttonHeightPx: 48 }), 72);
+  assert.equal(centeredSkipBottomInset({ containerHeight: 412, forwardBottomPx: 307, progressTopPx: 307, buttonHeightPx: 48 }), null);
 });
 
 // ── Wiring (padrão string-based do repo) ──────────────────────────────────

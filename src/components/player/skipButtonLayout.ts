@@ -40,19 +40,48 @@ function positive(value: number | undefined): number {
  */
 /**
  * Alinha o botão à barra de progresso real (pedido do Near): borda
- * direita no fim da barra e base logo acima da timeline. O fallback
- * (barra preta pillarbox/letterbox) continua vencendo quando exige
- * inset maior, pra o botão nunca invadir a parte preta do vídeo.
+ * direita EXATAMENTE no fim da barra — mesmo com pillarbox (Naruto
+ * 4:3 no celular: o fallback da barra preta empurrava o botão pra
+ * esquerda e pra cima, encostando no avançar 10s). A barra de
+ * progresso manda; o fallback só vale sem barra medida
+ * (externo/mini/rotação). No mobile, `centeredBottomInsetPx` desce o
+ * botão pra ficar centralizado entre o avançar 10s e a barra.
  */
 export function alignSkipButtonToProgressBar(
   fallback: SkipButtonInsets,
-  progress: { rightInsetPx: number; bottomInsetPx: number } | null,
+  progress: { rightInsetPx: number; bottomInsetPx: number; centeredBottomInsetPx?: number | null } | null,
 ): SkipButtonInsets {
   if (!progress || !(progress.rightInsetPx >= 0) || !(progress.bottomInsetPx >= 0)) return fallback;
+  const centered = progress.centeredBottomInsetPx;
   return {
-    rightPx: Math.max(fallback.rightPx, Math.round(progress.rightInsetPx)),
-    bottomPx: Math.max(fallback.bottomPx, Math.round(progress.bottomInsetPx)),
+    rightPx: Math.round(progress.rightInsetPx),
+    bottomPx: Math.round(
+      typeof centered === "number" && Number.isFinite(centered) && centered >= 0
+        ? centered
+        : progress.bottomInsetPx,
+    ),
   };
+}
+
+/**
+ * Bottom inset que centraliza o botão verticalmente entre a base do
+ * avançar 10s e o topo da barra de progresso (mobile, print do Near
+ * 2026-12-31: encostava no avançar). Nunca desce sobre a barra:
+ * base fica pelo menos 2px acima do topo dela.
+ */
+export function centeredSkipBottomInset(input: {
+  containerHeight: number;
+  forwardBottomPx: number;
+  progressTopPx: number;
+  buttonHeightPx: number;
+}): number | null {
+  const { containerHeight, forwardBottomPx, progressTopPx, buttonHeightPx } = input;
+  if (!(containerHeight > 0) || !(buttonHeightPx > 0)) return null;
+  if (!(progressTopPx > forwardBottomPx)) return null;
+  const centerY = (forwardBottomPx + progressTopPx) / 2;
+  const bottomInset = containerHeight - (centerY + buttonHeightPx / 2);
+  const minBottomInset = containerHeight - progressTopPx + 2;
+  return Math.round(Math.max(bottomInset, minBottomInset));
 }
 
 export function skipButtonInsets(input: SkipButtonLayoutInput): SkipButtonInsets {
