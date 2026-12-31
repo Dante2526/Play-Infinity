@@ -148,5 +148,5 @@ test('fiação: Live sincroniza pausa do PiP/MediaSession e restaura fullscreen 
   assert.match(live, /onUserPausedChange: \(paused\) => \{ userPausedRef\.current = paused; \}/);
   assert.match(live, /useLiveFullscreen\(\{ containerRef, setIsFullscreen, isFullscreen \}\)/);
   const fsHook = read('src/hooks/useLiveFullscreen.ts');
-  assert.match(fsHook, /const isCurrentlyFullscreen = isFullscreen \|\| !!\(/);
+  assert.match(fsHook, /const isCurrentlyFullscreen = isFullscreen \|\| isNativeFullscreenActive\(\);/);
 });

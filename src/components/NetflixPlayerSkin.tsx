@@ -663,14 +663,15 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
       // ocultos: barra desloca 16px e o centro escala 0.95 — compensa
       // os dois pra posição não pular quando somem/voltam.
       const isMobileSkin = rootRect.width < 640 || rootRect.height <= 500;
-      const progressTopPx = barRect.top - rootRect.top - (controlsVisible ? 0 : 16);
+      const barVisible = controlsVisible && !isLocked;
+      const progressTopPx = barRect.top - rootRect.top - (barVisible ? 0 : 16);
       let centeredBottomInsetPx: number | null = null;
       if (isMobileSkin) {
         const forward = root.querySelector('[aria-label="Avançar 10 segundos"]');
         if (forward) {
           const forwardRect = forward.getBoundingClientRect();
           const centerY = rootRect.height / 2;
-          const forwardBottomPx = controlsVisible
+          const forwardBottomPx = barVisible
             ? forwardRect.bottom - rootRect.top
             : centerY + (forwardRect.bottom - rootRect.top - centerY) / 0.95;
           centeredBottomInsetPx = centeredSkipBottomInset({
@@ -684,7 +685,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
       }
       const next = {
         rightInsetPx: Math.round(rootRect.right - barRect.right),
-        bottomInsetPx: Math.round(rootRect.bottom - barRect.top + 8 + (controlsVisible ? 0 : 16)),
+        bottomInsetPx: Math.round(rootRect.bottom - barRect.top + 8 + (barVisible ? 0 : 16)),
         centeredBottomInsetPx,
       };
       setProgressBarInsets((prev) => (prev && prev.rightInsetPx === next.rightInsetPx && prev.bottomInsetPx === next.bottomInsetPx && prev.centeredBottomInsetPx === next.centeredBottomInsetPx ? prev : next));
@@ -696,7 +697,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     if (observer && progressBarRef.current) observer.observe(progressBarRef.current);
     window.addEventListener("resize", measure);
     return () => { window.clearTimeout(timer); observer?.disconnect(); window.removeEventListener("resize", measure); };
-  }, [controlsVisible, isEffectiveExternal, isMiniPlayer, isRotated, skinSize.width, skinSize.height]);
+  }, [controlsVisible, isLocked, isEffectiveExternal, isMiniPlayer, isRotated, skinSize.width, skinSize.height]);
   const alignedSkipInsets = alignSkipButtonToProgressBar(skipInsets, progressBarInsets);
 
   // Frame REAL da prévia do scrub: pedido ao wrapper same-origin com

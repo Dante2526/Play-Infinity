@@ -44,6 +44,24 @@ export function isHiddenByChain(
   return false;
 }
 
+/**
+ * Classe utilitária esconde de verdade p/ foco? Puro.
+ * `hidden` NUNCA conta sozinho: `hidden lg:flex` está visível na TV e
+ * display:none real já cai no rect 0. `opacity-0`/`invisible` só contam
+ * sem variante que revele (lg:opacity-100, group-hover/focus:opacity-100,
+ * lg:visible) — senão seta do hero/header some da navegação na TV antiga.
+ */
+export function classHidesForFocus(classes: Iterable<string>): boolean {
+  const list = Array.from(classes);
+  const revealsOpacity = list.some(
+    (c) => c.includes(":opacity-") && !c.endsWith(":opacity-0"),
+  );
+  const revealsVisibility = list.some((c) => c.endsWith(":visible"));
+  if (list.includes("opacity-0") && !revealsOpacity) return true;
+  if (list.includes("invisible") && !revealsVisibility) return true;
+  return false;
+}
+
 /** Próximo índice dentro do trap para Tab/Shift+Tab (com wrap). Puro. */
 export function resolveTrapIndex(
   currentIndex: number,
@@ -106,7 +124,7 @@ export function isFocusableVisible(el: HTMLElement): boolean {
   let node: HTMLElement | null = el;
   while (node && node !== document.body) {
     const cls = node.classList;
-    if (cls && (cls.contains("opacity-0") || cls.contains("invisible") || cls.contains("hidden"))) {
+    if (cls && classHidesForFocus(cls)) {
       return false;
     }
     const inline = node.style;

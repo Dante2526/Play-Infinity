@@ -4,6 +4,7 @@ import { buildRenewalUrl, buildResumeTelemetry, decideResumeWatchdog, isLongPaus
 import { getApiBaseUrl } from "../utils/apiBaseUrl";
 import { scrollWithinContainer } from "../utils/scrollWithinContainer";
 import { isSmartTvUserAgent } from "../utils/smartTvKeys";
+import { exitNativeFullscreen, hasNativeFullscreenSupport, isNativeFullscreenActive, requestNativeFullscreen } from "../utils/fullscreen";
 import { prewarmProviderForServerKey, triggerNextEpisodePrewarm } from "../services/nextEpisodePrewarm";
 import { buildTransitionTelemetry, canConsumePrepared, decideNextEpisodePreload, remainingSeconds, shouldAttemptPrepare, PREPARE_RENEW_MS, resolveTransitionResumeSeconds, shouldDiscardPrepared, shouldStartCountdown, nextSeekBackStreak, isSeekBackConfirmed, shouldFreezeCountdown, countdownSecondsForRemaining, shouldRearmDismissedCountdown, isInCredits, decideNextEpisodeInteraction, shouldAcceptEnded, shouldResendAdvanceAutoplayPlay, transitionCoverLabel, COUNTDOWN_LEAD_SECONDS, TRANSITION_TELEMETRY_EVENT, type PreparedNextStartup, type TransitionOutcome, type TransitionTrigger } from "../services/nextEpisodeTransition";
 import { fetchEpisodeSegments, readEpisodeSegmentsCache, type SkippableSegment } from "../services/creditsMarker";
@@ -585,6 +586,9 @@ export function VideoPlayerModal({
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
   const [isWidescreen, setIsWidescreen] = useState<boolean>(() => Boolean(isOpen && autoFullscreen));
   const [nativeFsPending, setNativeFsPending] = useState<boolean>(false);
+  // Geração do aviso de fullscreen: dismiss/recolher invalida o
+  // .then atrasado de um pedido em voo (revisão Neon 2026-12-31).
+  const nativeFsPromptGenRef = useRef(0);
   const [isRotated, setIsRotated] = useState<boolean>(false);
   const isExpanded = isFullscreen || isWidescreen;
   const isExpandedRef = useRef<boolean>(false);
@@ -594,29 +598,19 @@ export function VideoPlayerModal({
     typeof navigator !== "undefined" && isSmartTvUserAgent(navigator.userAgent);
 
   const tryRequestDocumentFullscreen = async (): Promise<boolean> => {
-    if (Capacitor.isNativePlatform() || isSmartTvDevice) return true;
+    // App nativo já é tela cheia (CSS+paisagem): nada a pedir.
+    if (Capacitor.isNativePlatform()) return true;
     if (typeof document === "undefined") return false;
-    if (document.fullscreenElement) return true;
-    if ((document as any).fullscreenEnabled === false) return true;
-    const elem = document.documentElement;
-    const requestFS =
-      elem.requestFullscreen ||
-      (elem as any).webkitRequestFullscreen ||
-      (elem as any).mozRequestFullScreen ||
-      (elem as any).msRequestFullscreen;
-    if (!requestFS) return true;
-    try {
-      await requestFS.call(elem, { navigationUI: "hide" });
-      return true;
-    } catch {
-      try {
-        await requestFS.call(elem);
-        return true;
-      } catch (err) {
-        console.warn("Fullscreen request fallback:", err);
-        return Boolean(document.fullscreenElement);
-      }
-    }
+    if (isNativeFullscreenActive()) return true;
+    // Sem API de fullscreen (iPhone Safari, navegador de TV velho):
+    // expandido CSS é o máximo — retorna true pra não cobrar com
+    // aviso que nunca resolve. Com API, Smart TV pede igual ao PC:
+    // é o fullscreen nativo que some com a barra de endereço do
+    // navegador da TV (Samsung/LG); pular a TV deixava a barra.
+    if (!hasNativeFullscreenSupport()) return true;
+    // Só true se entrou de verdade; negado/ignorado -> aviso de
+    // tocar pra entrar (gesto fresco) via nativeFsPending.
+    return requestNativeFullscreen();
   };
 
   const enterExpandedLandscape = async (): Promise<boolean> => {
@@ -6170,12 +6164,11 @@ export function VideoPlayerModal({
 
   const setPlayerExpanded = async (expand: boolean) => {
     if (!expand) {
+      nativeFsPromptGenRef.current++;
       setNativeFsPending(false);
       setIsWidescreen(false);
       setIsRotated(false);
-      if (document.fullscreenElement) {
-        document.exitFullscreen().catch(() => { });
-      }
+      void exitNativeFullscreen();
       if (Capacitor.isNativePlatform()) {
         ScreenOrientation.unlock().catch(() => { });
       } else if (screen.orientation && typeof (screen.orientation as any).unlock === "function") {
@@ -6192,7 +6185,24 @@ export function VideoPlayerModal({
   setPlayerExpandedRef.current = setPlayerExpanded;
 
   const handleFullScreen = () => {
-    const isCurrentlyFull = isExpanded || !!document.fullscreenElement;
+    // Navegador da TV: expandido só no CSS, sem nativo, é a barra
+    // de endereço aparecendo. O botão pede o nativo com gesto
+    // fresco (OK do controle) em vez de recolher pra card — sair
+    // continua no Voltar/fechar, e com nativo ativo o botão sai
+    // dos dois. Sem API de fullscreen, toggle normal.
+    if (
+      isSmartTvDevice &&
+      isExpanded &&
+      !isNativeFullscreenActive() &&
+      hasNativeFullscreenSupport() &&
+      !nativeFsPending
+    ) {
+      void enterExpandedLandscape();
+      return;
+    }
+    // TV com nativo bloqueado/ignorado (aviso já aceso): o botão
+    // recolhe em vez de ficar preso tentando entrar pra sempre.
+    const isCurrentlyFull = isExpanded || isNativeFullscreenActive();
     void setPlayerExpanded(!isCurrentlyFull);
   };
 
@@ -6827,10 +6837,14 @@ export function VideoPlayerModal({
                 onSetFullscreen={(expand) => { void setPlayerExpanded(expand); }}
                 needsNativeFullscreenPrompt={nativeFsPending && isExpanded && !isFullscreen && !isMiniPlayer && !isNativePiP}
                 onRequestNativeFullscreen={() => {
-                  setNativeFsPending(false);
-                  void tryRequestDocumentFullscreen();
+                  // Se o gesto fresco também não entrar, o aviso
+                  // volta (antes sumia e a barra ficava sem caminho).
+                  const gen = ++nativeFsPromptGenRef.current;
+                  void tryRequestDocumentFullscreen().then((ok) => {
+                    if (nativeFsPromptGenRef.current === gen) setNativeFsPending(!ok);
+                  });
                 }}
-                onDismissNativeFullscreenPrompt={() => setNativeFsPending(false)}
+                onDismissNativeFullscreenPrompt={() => { nativeFsPromptGenRef.current++; setNativeFsPending(false); }}
                 iframeRef={iframeRef}
                 isRotated={isRotated}
                 onToggleRotate={handleToggleRotate}

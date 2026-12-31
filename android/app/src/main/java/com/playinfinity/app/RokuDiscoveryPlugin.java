@@ -162,6 +162,17 @@ public class RokuDiscoveryPlugin extends Plugin {
         }
         try {
             android.content.Intent intent = android.content.Intent.parseUri(urlString, android.content.Intent.URI_INTENT_SCHEME);
+            // Único uso: Web Video Caster. Intent arbitrário do JS não sai.
+            android.net.Uri data = intent.getData();
+            String dataScheme = data != null ? data.getScheme() : null;
+            boolean allowed = "com.instantbits.cast.webvideo".equals(intent.getPackage())
+                    && android.content.Intent.ACTION_VIEW.equals(intent.getAction())
+                    && ("https".equalsIgnoreCase(dataScheme) || "http".equalsIgnoreCase(dataScheme));
+            if (!allowed) {
+                call.reject("Intent não permitido");
+                return;
+            }
+            intent.addCategory(android.content.Intent.CATEGORY_BROWSABLE);
             intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
             getContext().startActivity(intent);
             call.resolve();
@@ -169,8 +180,13 @@ public class RokuDiscoveryPlugin extends Plugin {
             try {
                 android.content.Intent originalIntent = android.content.Intent.parseUri(urlString, android.content.Intent.URI_INTENT_SCHEME);
                 String fallbackUrl = originalIntent.getStringExtra("browser_fallback_url");
-                if (fallbackUrl != null) {
-                    android.content.Intent fallbackIntent = new android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(fallbackUrl));
+                android.net.Uri fallbackUri = fallbackUrl != null ? android.net.Uri.parse(fallbackUrl) : null;
+                if (fallbackUri != null
+                        && "https".equalsIgnoreCase(fallbackUri.getScheme())
+                        && "play.google.com".equals(fallbackUri.getHost())
+                        && fallbackUri.getUserInfo() == null) {
+                    android.content.Intent fallbackIntent = new android.content.Intent(android.content.Intent.ACTION_VIEW, fallbackUri);
+                    fallbackIntent.addCategory(android.content.Intent.CATEGORY_BROWSABLE);
                     fallbackIntent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
                     getContext().startActivity(fallbackIntent);
                     call.resolve();

@@ -82,6 +82,7 @@ import { isAiStudioOrDevEnvironment } from "./utils/envUtils";
 import { safeSessionStorage, safeLocalStorage, clearLocalUserData, LAST_UID_STORAGE_KEY, shouldPreserveLocalOnAuthNull, shouldClearLocalForIncomingUser } from "./utils/safeStorage";
 import { useSmartTV } from "./hooks/useSmartTV";
 import { isSmartTvRuntime, isSmartTvUserAgent } from "./utils/smartTvKeys";
+import { exitNativeFullscreen, requestNativeFullscreen } from "./utils/fullscreen";
 import { Capacitor } from "@capacitor/core";
 import { StatusBar } from "./utils/statusBar";
 import { applyNativeInsets } from "./utils/safeArea";
@@ -751,9 +752,7 @@ export default function App() {
   }, [activeProfile.kind, castSessionUi.active, castSessionUi.isLive, activeLiveChannel, endCastSessionBestEffort]);
 
   const closeLiveChannel = useCallback(() => {
-    if (document.fullscreenElement) {
-      document.exitFullscreen().catch(() => {});
-    }
+    void exitNativeFullscreen();
     // Cancela abertura em voo e libera a tela do Live na hora.
     liveOpenTokenRef.current++;
     releasePlaybackLease("live");
@@ -2105,40 +2104,17 @@ export default function App() {
     // fecha o player e abre o paywall assim que loading termina.
 
     // Quando autoFullscreen for solicitado (ex: ao clicar em Continue Assistindo),
-    // aciona a tela cheia nativa imediatamente no clique do usuário para ocultar as barras do navegador
+    // aciona a tela cheia nativa imediatamente no clique do usuário para ocultar as barras do navegador.
+    // Smart TV INCLUÍDA: no navegador da TV (Samsung Internet/Tizen,
+    // LG webOS) o expandido CSS não some com a barra de endereço —
+    // só o fullscreen nativo some. Pular a TV pressupunha app já em
+    // tela cheia e a barra ficava (Near, TV Samsung 2026-12-31).
     if (autoFullscreen) {
       const isSmartTV = isSmartTvUserAgent(navigator.userAgent);
-      const elem = document.documentElement;
-      const requestFS =
-        elem.requestFullscreen ||
-        (elem as any).webkitRequestFullscreen ||
-        (elem as any).mozRequestFullScreen ||
-        (elem as any).msRequestFullscreen;
+      if (!Capacitor.isNativePlatform()) void requestNativeFullscreen();
 
-      if (requestFS && !document.fullscreenElement && !isSmartTV) {
-        try {
-          const res = requestFS.call(elem, { navigationUI: "hide" });
-          if (res && typeof res.catch === "function") {
-            res.catch(() => {
-              try {
-                const fallbackPromise = requestFS.call(elem);
-                if (fallbackPromise && typeof fallbackPromise.catch === "function") {
-                  fallbackPromise.catch(() => {});
-                }
-              } catch(_){console.warn("Silenced error:", _);}
-            });
-          }
-        } catch (_) {
-          try {
-            const fallbackPromise = requestFS.call(elem);
-            if (fallbackPromise && typeof fallbackPromise.catch === "function") {
-              fallbackPromise.catch(() => {});
-            }
-          } catch(_){console.warn("Silenced error:", _);}
-        }
-      }
-
-      if (screen.orientation && typeof (screen.orientation as any).lock === "function") {
+      // Travar orientação é coisa de celular; na TV é inútil.
+      if (!isSmartTV && screen.orientation && typeof (screen.orientation as any).lock === "function") {
         try {
           const lockPromise = (screen.orientation as any).lock("landscape");
           if (lockPromise && typeof lockPromise.catch === "function") {

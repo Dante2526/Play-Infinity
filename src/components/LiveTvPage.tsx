@@ -31,6 +31,8 @@ import { LiveChannel, INITIAL_LIVE_CHANNELS, liveChannelMatchesSearch, mergeEdit
 import { subscribeLiveChannelSettings } from '../services/liveChannelService';
 import { fetchLiveCatalogue } from '../services/liveCatalogue';
 import { ChannelLogo } from './ChannelLogo';
+import { Capacitor } from '@capacitor/core';
+import { requestNativeFullscreen } from '../utils/fullscreen';
 import { 
   getAllChannels, 
   saveCustomChannel, 
@@ -480,16 +482,10 @@ export const LiveTvPage: React.FC<LiveTvPageProps> = ({ activeChannel, onPlayCha
     // Trava de assinatura (App): sem acesso, abre o paywall e NÃO entra
     // em tela cheia nem marca último canal — a página segue navegável.
     if (!onPlayChannel(channel, visibleChannelsRef.current)) return;
-    // Entra em tela cheia imediatamente após o clique do usuário
-    try {
-      if (document.documentElement.requestFullscreen) {
-        document.documentElement.requestFullscreen().catch(() => {});
-      } else if ((document.documentElement as any).webkitRequestFullscreen) {
-        (document.documentElement as any).webkitRequestFullscreen().catch(() => {});
-      }
-    } catch (e) {
-      console.warn("Fullscreen request failed", e);
-    }
+    // Entra em tela cheia nativa imediatamente após o clique do
+    // usuário (inclusive navegador da TV: some a barra de endereço;
+    // webkit antigo retorna undefined, nada de .catch em cima).
+    if (!Capacitor.isNativePlatform()) void requestNativeFullscreen();
 
     setLastPlayedChannelId(channel.id);
   }, [onPlayChannel, kidsProfile]);

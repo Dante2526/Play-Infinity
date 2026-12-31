@@ -277,7 +277,17 @@ public class StatusBarPlugin extends Plugin {
             return;
         }
         try {
-            Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(urlString));
+            Uri uri = Uri.parse(urlString);
+            String scheme = uri.getScheme();
+            boolean webScheme = "https".equalsIgnoreCase(scheme)
+                    || "http".equalsIgnoreCase(scheme);
+            boolean allowedScheme = webScheme || "market".equalsIgnoreCase(scheme);
+            if (!allowedScheme || (webScheme && uri.getUserInfo() != null)) {
+                call.reject("Esquema de URL não permitido");
+                return;
+            }
+            Intent intent = new Intent(Intent.ACTION_VIEW, uri);
+            intent.addCategory(Intent.CATEGORY_BROWSABLE);
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             getContext().startActivity(intent);
             call.resolve();

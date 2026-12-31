@@ -1,6 +1,7 @@
 import { useEffect, useState, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
 import { Capacitor } from '@capacitor/core';
 import { ScreenOrientation } from '@capacitor/screen-orientation';
+import { exitNativeFullscreen, hasNativeFullscreenSupport, isNativeFullscreenActive, requestNativeFullscreen } from '../utils/fullscreen';
 
 // Tela cheia + orientação do player ao vivo: sincronização com o navegador,
 // entrada automática em paisagem ao abrir e toggle manual.
@@ -64,35 +65,9 @@ export function useLiveFullscreen({ containerRef, setIsFullscreen, isFullscreen 
   // celular estiver na vertical a imagem já aparece girada, e volta ao normal sozinha se
   // o usuário girar o aparelho de verdade para paisagem.
   useEffect(() => {
-    const elem = document.documentElement;
-    const requestFS =
-      elem.requestFullscreen ||
-      (elem as any).webkitRequestFullscreen ||
-      (elem as any).mozRequestFullScreen ||
-      (elem as any).msRequestFullscreen;
-
-    if (requestFS && !document.fullscreenElement) {
-      try {
-        const fsPromise = requestFS.call(elem, { navigationUI: "hide" });
-        if (fsPromise && typeof fsPromise.catch === "function") {
-          fsPromise.catch(() => {
-            try {
-              const fallbackPromise = requestFS.call(elem);
-              if (fallbackPromise && typeof fallbackPromise.catch === "function") {
-                fallbackPromise.catch(() => {});
-              }
-            } catch(_){console.warn("Silenced error:", _);}
-          });
-        }
-      } catch (_) {
-        try {
-          const fallbackPromise = requestFS.call(elem);
-          if (fallbackPromise && typeof fallbackPromise.catch === "function") {
-            fallbackPromise.catch(() => {});
-          }
-        } catch(_){console.warn("Silenced error:", _);}
-      }
-    }
+    // Fullscreen nativo também na Smart TV: no navegador da TV é
+    // ele que some com a barra de endereço (mesmo contrato do VOD).
+    if (!Capacitor.isNativePlatform()) void requestNativeFullscreen();
 
     // Trava fisicamente a orientação em paisagem (landscape) no app Android Capacitor
     if (Capacitor.isNativePlatform()) {
@@ -133,31 +108,13 @@ export function useLiveFullscreen({ containerRef, setIsFullscreen, isFullscreen 
   }, []);
 
   const toggleFullscreen = async () => {
-    const isCurrentlyFullscreen = isFullscreen || !!(
-      document.fullscreenElement ||
-      (document as any).webkitFullscreenElement ||
-      (document as any).mozFullScreenElement ||
-      (document as any).msFullscreenElement
-    );
+    const isCurrentlyFullscreen = isFullscreen || isNativeFullscreenActive();
 
     if (!isCurrentlyFullscreen) {
       const elem = containerRef.current || document.documentElement;
-      const requestFS =
-        elem.requestFullscreen ||
-        (elem as any).webkitRequestFullscreen ||
-        (elem as any).mozRequestFullScreen ||
-        (elem as any).msRequestFullscreen;
 
-      if (requestFS) {
-        try {
-          await requestFS.call(elem, { navigationUI: "hide" });
-        } catch {
-          try {
-            await requestFS.call(elem);
-          } catch (_) {
-            console.warn("Silenced error:", _);
-          }
-        }
+      if (hasNativeFullscreenSupport(elem as any)) {
+        await requestNativeFullscreen(elem as any);
       } else {
         // iPhone Safari não tem fullscreen de elemento — só o nativo do
         // <video>. Sem este fallback o botão de tela cheia era morto.
@@ -176,7 +133,7 @@ export function useLiveFullscreen({ containerRef, setIsFullscreen, isFullscreen 
       // (request negado deixava estado mentindo e o voltar/Escape
       // "saía" de um fullscreen que não existia). Nativo: expandido
       // é CSS+landscape, estado vale mesmo sem document fullscreen.
-      setIsFullscreen(Boolean(document.fullscreenElement) || Capacitor.isNativePlatform());
+      setIsFullscreen(isNativeFullscreenActive() || Capacitor.isNativePlatform());
       if (Capacitor.isNativePlatform()) {
         ScreenOrientation.lock({ orientation: "landscape" }).catch(() => {});
       } else if (screen.orientation && typeof (screen.orientation as any).lock === "function") {
@@ -200,14 +157,8 @@ export function useLiveFullscreen({ containerRef, setIsFullscreen, isFullscreen 
         const video = containerRef.current?.querySelector('video') as any;
         if (video?.webkitDisplayingFullscreen && typeof video.webkitExitFullscreen === 'function') {
           video.webkitExitFullscreen();
-        } else if (document.exitFullscreen) {
-          await document.exitFullscreen();
-        } else if ((document as any).webkitExitFullscreen) {
-          await (document as any).webkitExitFullscreen();
-        } else if ((document as any).mozCancelFullScreen) {
-          await (document as any).mozCancelFullScreen();
-        } else if ((document as any).msExitFullscreen) {
-          await (document as any).msExitFullscreen();
+        } else {
+          await exitNativeFullscreen();
         }
       } catch (_) {
         console.warn("Silenced error:", _);
