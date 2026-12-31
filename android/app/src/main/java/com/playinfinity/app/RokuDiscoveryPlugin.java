@@ -165,6 +165,13 @@ public class RokuDiscoveryPlugin extends Plugin {
             // Único uso: Web Video Caster. Intent arbitrário do JS não sai.
             android.net.Uri data = intent.getData();
             String dataScheme = data != null ? data.getScheme() : null;
+            // component/selector embutidos têm precedência sobre
+            // package/action/data na resolução: sem rejeitar, o
+            // filtro abaixo era contornável via URI intent://.
+            if (intent.getComponent() != null || intent.getSelector() != null) {
+                call.reject("Intent não permitido");
+                return;
+            }
             boolean allowed = "com.instantbits.cast.webvideo".equals(intent.getPackage())
                     && android.content.Intent.ACTION_VIEW.equals(intent.getAction())
                     && ("https".equalsIgnoreCase(dataScheme) || "http".equalsIgnoreCase(dataScheme));

@@ -12,7 +12,7 @@ interface UseLiveFullscreenOptions {
   containerRef: MutableRefObject<HTMLDivElement | null>;
   setIsFullscreen: Dispatch<SetStateAction<boolean>>;
   /** Estado atual: no nativo fullscreen é CSS+paisagem e pode não
-   * existir document.fullscreenElement — sem ele o toggle/voltar
+   * existir fullscreen nativo do documento — sem ele o toggle/voltar
    * "entrava" de novo em vez de sair. */
   isFullscreen?: boolean;
 }
@@ -23,13 +23,7 @@ export function useLiveFullscreen({ containerRef, setIsFullscreen, isFullscreen 
   // Sincroniza estado de tela cheia do navegador
   useEffect(() => {
     const handleFullscreenStateChange = () => {
-      const isCurrentlyFullscreen = !!(
-        document.fullscreenElement ||
-        (document as any).webkitFullscreenElement ||
-        (document as any).webkitCurrentFullScreenElement ||
-        (document as any).mozFullScreenElement ||
-        (document as any).msFullscreenElement
-      );
+      const isCurrentlyFullscreen = isNativeFullscreenActive();
       setIsFullscreen(isCurrentlyFullscreen);
       if (!isCurrentlyFullscreen && screen.orientation && typeof (screen.orientation as any).unlock === "function") {
         try {

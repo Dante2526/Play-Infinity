@@ -125,6 +125,12 @@ export interface RemoteKeyContext {
    * aberto, a navegação espacial volta a ser dona.
    */
   playerOpen?: boolean;
+  /**
+   * Foco na opção Esquerda/Direita do controle virtual: setas/Enter/
+   * Voltar são dela (troca de lado, clique nativo, fecha o controle),
+   * nunca da navegação espacial da página atrás.
+   */
+  focusInVirtualRemoteSide?: boolean;
 }
 
 export type RemoteKeyDecision =
@@ -144,6 +150,9 @@ export function decideRemoteKey(
   const action = classifyRemoteKey(e);
   if (!action) return { handle: "ignore", reason: "not-remote-key" };
   if (ctx.isEditableTarget) return { handle: "ignore", reason: "editable-target" };
+  if (ctx.focusInVirtualRemoteSide) {
+    return { handle: "ignore", reason: "virtual-remote-side" };
+  }
 
   if (action === "back") {
     if (e.repeat) return { handle: "ignore", reason: "repeat" };

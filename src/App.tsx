@@ -82,7 +82,7 @@ import { isAiStudioOrDevEnvironment } from "./utils/envUtils";
 import { safeSessionStorage, safeLocalStorage, clearLocalUserData, LAST_UID_STORAGE_KEY, shouldPreserveLocalOnAuthNull, shouldClearLocalForIncomingUser } from "./utils/safeStorage";
 import { useSmartTV } from "./hooks/useSmartTV";
 import { isSmartTvRuntime, isSmartTvUserAgent } from "./utils/smartTvKeys";
-import { exitNativeFullscreen, requestNativeFullscreen } from "./utils/fullscreen";
+import { exitNativeFullscreen, isNativeFullscreenActive, requestNativeFullscreen } from "./utils/fullscreen";
 import { Capacitor } from "@capacitor/core";
 import { StatusBar } from "./utils/statusBar";
 import { applyNativeInsets } from "./utils/safeArea";
@@ -1120,7 +1120,7 @@ export default function App() {
     window.addEventListener("resize", syncInsets);
     window.addEventListener("orientationchange", syncInsets);
     const handleFullscreen = async () => {
-      if (document.fullscreenElement) {
+      if (isNativeFullscreenActive()) {
         await StatusBar.hide().catch(() => {});
       } else {
         await StatusBar.show().catch(() => {});

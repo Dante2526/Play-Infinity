@@ -775,6 +775,7 @@ function ContinueWatchingRowInner({
 
   return (
     <section
+      data-continue-watching-row="true"
       className={`relative group/row my-4 sm:my-6 ${animateEntrance ? "pi-site-row-in" : ""}`}
       style={animateEntrance ? ({ "--pi-delay": `${Math.min(300, Math.max(0, entranceDelayMs))}ms` } as React.CSSProperties) : undefined}
     >

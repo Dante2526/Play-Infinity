@@ -614,10 +614,16 @@ export function VideoPlayerModal({
   };
 
   const enterExpandedLandscape = async (): Promise<boolean> => {
+    // Geração desta tentativa: recolher/fechar/mini/PiP durante o
+    // await (até 700ms) invalida a retomada — sem isto ela
+    // reacendia o aviso, rotacionava e retravava paisagem por
+    // cima do estado já recolhido/fechado (auditoria v205).
+    const gen = ++nativeFsPromptGenRef.current;
     setIsMiniPlayer(false);
     setIsWidescreen(true);
 
     const nativeActive = await tryRequestDocumentFullscreen();
+    if (nativeFsPromptGenRef.current !== gen || !isOpenRef.current) return nativeActive;
     setNativeFsPending(!nativeActive);
 
     const isPortrait = typeof window !== "undefined" && window.innerHeight > window.innerWidth;
@@ -629,14 +635,14 @@ export function VideoPlayerModal({
 
     if (Capacitor.isNativePlatform()) {
       ScreenOrientation.lock({ orientation: 'landscape' }).then(() => {
-        setIsRotated(false);
+        if (nativeFsPromptGenRef.current === gen && isOpenRef.current) setIsRotated(false);
       }).catch(() => { });
     } else if (screen.orientation && typeof (screen.orientation as any).lock === "function" && !isSmartTvDevice) {
       try {
         const lockPromise = (screen.orientation as any).lock("landscape");
         if (lockPromise && typeof lockPromise.then === "function") {
           lockPromise.then(() => {
-            setIsRotated(false);
+            if (nativeFsPromptGenRef.current === gen && isOpenRef.current) setIsRotated(false);
           }).catch(() => { });
         }
       } catch {
@@ -927,13 +933,7 @@ export function VideoPlayerModal({
   // Sincroniza estado de tela cheia do navegador
   useEffect(() => {
     const handleFullscreenStateChange = () => {
-      const isCurrentlyFullscreen = !!(
-        document.fullscreenElement ||
-        (document as any).webkitFullscreenElement ||
-        (document as any).webkitCurrentFullScreenElement ||
-        (document as any).mozFullScreenElement ||
-        (document as any).msFullscreenElement
-      );
+      const isCurrentlyFullscreen = isNativeFullscreenActive();
       setIsFullscreen(isCurrentlyFullscreen);
 
       if (isCurrentlyFullscreen) {
@@ -1363,9 +1363,8 @@ export function VideoPlayerModal({
         setIsRotated(false);
         setIsWidescreen(false);
         setIsFullscreen(false);
-        if (document.fullscreenElement) {
-          document.exitFullscreen().catch(() => { });
-        }
+        nativeFsPromptGenRef.current++;
+        void exitNativeFullscreen();
         if (Capacitor.isNativePlatform()) {
           ScreenOrientation.unlock().catch(() => { });
         }
@@ -1472,9 +1471,8 @@ export function VideoPlayerModal({
     setIsNativePiP(false);
     setNativeFsPending(false);
     setPlayerShellState({ playerMini: false });
-    if (typeof document !== "undefined" && document.fullscreenElement) {
-      document.exitFullscreen().catch(() => { });
-    }
+    nativeFsPromptGenRef.current++;
+    void exitNativeFullscreen();
     if (Capacitor.isNativePlatform()) {
       clearPlayingSource('vod');
       StatusBar.show().catch(() => { });
@@ -1485,9 +1483,8 @@ export function VideoPlayerModal({
   }, [isOpen]);
   useEffect(() => () => {
     setPlayerShellState({ playerMini: false });
-    if (typeof document !== "undefined" && document.fullscreenElement) {
-      document.exitFullscreen().catch(() => { });
-    }
+    nativeFsPromptGenRef.current++;
+    void exitNativeFullscreen();
     if (Capacitor.isNativePlatform()) {
       clearPlayingSource('vod');
       ScreenOrientation.unlock().catch(() => { });
@@ -5970,6 +5967,7 @@ export function VideoPlayerModal({
     // Invalida já qualquer troca de episódio/servidor/startup em voo:
     // resposta tardia após fechar não remonta iframe/áudio.
     serverSelectionEpochRef.current++;
+    nativeFsPromptGenRef.current++;
     startupControllerRef.current?.abort();
     try { iframeRef.current?.contentWindow?.postMessage({ type: "PAUSE" }, "*"); } catch {}
     cancelExpandAnimation();
@@ -5977,25 +5975,10 @@ export function VideoPlayerModal({
     entranceAnimationRef.current = null;
     const immediate = skipExitAnimOnceRef.current;
     skipExitAnimOnceRef.current = false;
-    const hasFS = !!(
-      document.fullscreenElement ||
-      (document as any).webkitFullscreenElement ||
-      (document as any).mozFullScreenElement ||
-      (document as any).msFullscreenElement
-    );
-    if (hasFS) {
-      try {
-        if (document.exitFullscreen) {
-          document.exitFullscreen().catch(() => { });
-        } else if ((document as any).webkitExitFullscreen) {
-          (document as any).webkitExitFullscreen();
-        } else if ((document as any).mozCancelFullScreen) {
-          (document as any).mozCancelFullScreen();
-        } else if ((document as any).msExitFullscreen) {
-          (document as any).msExitFullscreen();
-        }
-      } catch (e) { console.warn("Silenced error:", e); }
-    }
+    // Saída pelo util único: cobre webkitCurrentFullScreenElement/
+    // webkitCancelFullScreen que a cópia manual omitia (TV prefixada
+    // ficava presa em tela cheia ao fechar).
+    void exitNativeFullscreen();
     if (Capacitor.isNativePlatform()) {
       reportPlaying('vod', false);
       StatusBar.show().catch(() => { });
@@ -6219,9 +6202,8 @@ export function VideoPlayerModal({
     }
 
     if (isExpanded) {
-      if (document.fullscreenElement) {
-        document.exitFullscreen().catch(() => { });
-      }
+      nativeFsPromptGenRef.current++;
+      void exitNativeFullscreen();
       setIsWidescreen(false);
       setIsRotated(false);
     }

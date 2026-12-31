@@ -5,6 +5,7 @@ import { enterPiP, getPipOwner, reportPlaying, clearPlayingSource, claimMediaSes
 import { decidePipRestore, setPlayerShellState, shouldHandlePipEvent, shouldPauseOnBackground } from '../utils/playerShellState';
 import { ScreenOrientation } from '@capacitor/screen-orientation';
 import { StatusBar } from '../utils/statusBar';
+import { exitNativeFullscreen, isNativeFullscreenActive } from '../utils/fullscreen';
 
 // Mini player flutuante + PiP nativo Android do player ao vivo: estado,
 // arrastar/redimensionar, listeners de PiP, StatusBar e fechamento.
@@ -86,12 +87,10 @@ export function useLiveMiniPlayer({
       setIsNativePiP(isPiP);
       if (isPiP) {
         wasMiniBeforePiPRef.current = isMiniPlayerRef.current;
-        wasFullscreenBeforePiPRef.current = isFullscreenRef.current || !!document.fullscreenElement;
+        wasFullscreenBeforePiPRef.current = isFullscreenRef.current || isNativeFullscreenActive();
         setIsMiniPlayer(false);
         setIsFullscreen(false);
-        if (document.fullscreenElement) {
-          document.exitFullscreen().catch(() => {});
-        }
+        void exitNativeFullscreen();
         if (Capacitor.isNativePlatform()) {
           ScreenOrientation.unlock().catch(() => {});
         }
@@ -404,9 +403,7 @@ export function useLiveMiniPlayer({
         ScreenOrientation.unlock().catch(() => {});
       }
       // Some da tela cheia nativa antes de encolher, senão o navegador mantém o vídeo preso em tela cheia
-      if (document.fullscreenElement) {
-        document.exitFullscreen().catch(() => {});
-      }
+      void exitNativeFullscreen();
       setShowChannelList(false);
       if (miniPosition) {
         // Idem VOD: container em tela cheia clampava o mini p/ (8,8).

@@ -2,17 +2,51 @@ import React, { useState, useEffect, useRef } from 'react';
 import { ChevronUp, ChevronDown, ChevronLeft, ChevronRight, Circle, Tv, X } from 'lucide-react';
 import { findActiveTrapContainer, getFocusableElements as queryFocusableElements, isFocusableVisible } from '../utils/focusTrap';
 import { isEditableTarget } from '../utils/playerKeyboardShortcuts';
+import { safeLocalStorage } from '../utils/safeStorage';
+import { isNativeFullscreenActive } from '../utils/fullscreen';
+import {
+  VIRTUAL_REMOTE_SIDE_STORAGE_KEY,
+  computeContinueAvoidanceLift,
+  parseVirtualRemoteSide,
+  virtualRemoteSideFromCenter,
+  type VirtualRemoteSide,
+} from '../utils/virtualRemoteSide';
 
 export function VirtualRemote({ isHidden }: { isHidden?: boolean }) {
   const [isOpen, setIsOpen] = useState(false);
   const [position, setPosition] = useState<{ x: number; y: number } | null>(null);
+  // Lado escolhido pelo cliente (Esquerda/Direita no modalzinho):
+  // persiste entre sessões; arrastar continua valendo e, ao soltar,
+  // o lado vira o da metade da tela onde o painel ficou.
+  const [side, setSide] = useState<VirtualRemoteSide>(() =>
+    parseVirtualRemoteSide(safeLocalStorage.getItem(VIRTUAL_REMOTE_SIDE_STORAGE_KEY)),
+  );
+  const positionRef = useRef<{ x: number; y: number } | null>(null);
+  positionRef.current = position;
+  const chooseSide = (next: VirtualRemoteSide) => {
+    setSide(next);
+    safeLocalStorage.setItem(VIRTUAL_REMOTE_SIDE_STORAGE_KEY, next);
+    // Escolha explícita reancora no canto do lado (sai do arrastado).
+    setPosition(null);
+  };
+  const syncSideFromDrag = () => {
+    const pos = positionRef.current;
+    if (!pos) return;
+    const next = virtualRemoteSideFromCenter(pos.x + 110, window.innerWidth);
+    setSide((prev) => {
+      if (prev !== next) {
+        safeLocalStorage.setItem(VIRTUAL_REMOTE_SIDE_STORAGE_KEY, next);
+      }
+      return next;
+    });
+  };
   const [isDragging, setIsDragging] = useState(false);
   const dragStartRef = useRef<{ startX: number; startY: number; posX: number; posY: number }>({ startX: 0, startY: 0, posX: 0, posY: 0 });
   const containerRef = useRef<HTMLDivElement | null>(null);
   const currentFocusedRef = useRef<HTMLElement | null>(null);
 
   // Oculta automaticamente se estiver em tela cheia ou se algum player (ao vivo ou VOD) estiver aberto
-  const [isFullscreen, setIsFullscreen] = useState(() => !!document.fullscreenElement);
+  const [isFullscreen, setIsFullscreen] = useState(() => isNativeFullscreenActive());
   const [isPlayerActive, setIsPlayerActive] = useState(() => {
     return typeof document !== 'undefined' && (
       document.body.classList.contains('live-player-open') ||
@@ -23,12 +57,7 @@ export function VirtualRemote({ isHidden }: { isHidden?: boolean }) {
 
   useEffect(() => {
     const handleFullscreenChange = () => {
-      setIsFullscreen(!!(
-        document.fullscreenElement ||
-        (document as any).webkitFullscreenElement ||
-        (document as any).mozFullScreenElement ||
-        (document as any).msFullscreenElement
-      ));
+      setIsFullscreen(isNativeFullscreenActive());
     };
 
     const handlePlayerState = (e: any) => {
@@ -109,6 +138,70 @@ export function VirtualRemote({ isHidden }: { isHidden?: boolean }) {
     };
   }, [position !== null]);
 
+  // Ancorado no canto, o botão/painel desvia do Continue Assistindo:
+  // ao rolar a home, ele sobe (ou desce) para não ficar em cima da
+  // fileira. Arrastado pelo cliente, a posição dele manda.
+  const [avoidLift, setAvoidLift] = useState(0);
+  const closedButtonRef = useRef<HTMLButtonElement | null>(null);
+  const baseBottomPx = isOpen
+    ? (typeof window !== 'undefined' && window.innerWidth >= 640 ? 80 : 112)
+    : (typeof window !== 'undefined' && window.innerWidth >= 640 ? 96 : 128);
+  useEffect(() => {
+    if (position) {
+      setAvoidLift(0);
+      return;
+    }
+    let raf = 0;
+    const measure = () => {
+      raf = 0;
+      const anchor = isOpen ? containerRef.current : closedButtonRef.current;
+      const row = document.querySelector<HTMLElement>('[data-continue-watching-row="true"]');
+      if (!anchor || !row) {
+        setAvoidLift(0);
+        return;
+      }
+      const anchorRect = anchor.getBoundingClientRect();
+      if (anchorRect.width === 0 || anchorRect.height === 0) {
+        setAvoidLift(0);
+        return;
+      }
+      const rowRect = row.getBoundingClientRect();
+      const lift = computeContinueAvoidanceLift({
+        side,
+        viewportWidth: window.innerWidth,
+        viewportHeight: window.innerHeight,
+        sideMarginPx: 16,
+        anchorWidthPx: anchorRect.width,
+        anchorHeightPx: anchorRect.height,
+        baseBottomPx: isOpen
+          ? (window.innerWidth >= 640 ? 80 : 112)
+          : (window.innerWidth >= 640 ? 96 : 128),
+        continueRect: { top: rowRect.top, bottom: rowRect.bottom, left: rowRect.left, right: rowRect.right },
+      });
+      setAvoidLift((prev) => (Math.abs(prev - lift) < 1 ? prev : lift));
+    };
+    const schedule = () => {
+      if (!raf) raf = requestAnimationFrame(measure);
+    };
+    schedule();
+    const timers = [window.setTimeout(schedule, 350), window.setTimeout(schedule, 1200)];
+    window.addEventListener('scroll', schedule, { passive: true });
+    window.addEventListener('resize', schedule);
+    window.addEventListener('orientationchange', schedule);
+    const bodyObserver = typeof ResizeObserver !== 'undefined'
+      ? new ResizeObserver(schedule)
+      : null;
+    bodyObserver?.observe(document.body);
+    return () => {
+      if (raf) cancelAnimationFrame(raf);
+      timers.forEach((timer) => window.clearTimeout(timer));
+      window.removeEventListener('scroll', schedule);
+      window.removeEventListener('resize', schedule);
+      window.removeEventListener('orientationchange', schedule);
+      bodyObserver?.disconnect();
+    };
+  }, [isOpen, position, side]);
+
   // Sincroniza interação do mouse para que nunca existam dois focos na tela
   useEffect(() => {
     if (!isOpen) {
@@ -169,6 +262,7 @@ export function VirtualRemote({ isHidden }: { isHidden?: boolean }) {
     const handleMouseUp = () => {
       if (isDragging) {
         setIsDragging(false);
+        syncSideFromDrag();
       }
     };
 
@@ -184,6 +278,7 @@ export function VirtualRemote({ isHidden }: { isHidden?: boolean }) {
     const handleTouchEnd = () => {
       if (isDragging) {
         setIsDragging(false);
+        syncSideFromDrag();
       }
     };
 
@@ -486,6 +581,35 @@ export function VirtualRemote({ isHidden }: { isHidden?: boolean }) {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.ctrlKey || e.metaKey || e.altKey) return;
       if (isEditableTarget(e.target) || isEditableTarget(document.activeElement)) return;
+      // Foco na opção de lado: setas trocam Esquerda/Direita, Enter/OK
+      // é o clique nativo do botão e Voltar fecha o controle — sem o
+      // handler global clicar no elemento da página atrás.
+      const activeEl = document.activeElement as HTMLElement | null;
+      if (activeEl?.closest('.virtual-remote-side')) {
+        if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+          e.preventDefault();
+          const buttons: HTMLButtonElement[] = containerRef.current
+            ? Array.from(containerRef.current.querySelectorAll<HTMLButtonElement>('.virtual-remote-side-btn'))
+            : [];
+          const idx = buttons.indexOf(activeEl as HTMLButtonElement);
+          const next = e.key === 'ArrowLeft'
+            ? buttons[Math.max(0, idx - 1)]
+            : buttons[Math.min(buttons.length - 1, idx + 1)];
+          next?.focus({ preventScroll: true });
+          return;
+        }
+        if (e.key === 'Enter' || e.key === ' ') return;
+        if (
+          e.key === 'Escape' || e.key === 'GoBack' || e.key === 'BrowserBack' ||
+          e.keyCode === 461 || e.keyCode === 10009
+        ) {
+          if (!e.repeat) {
+            e.preventDefault();
+            setIsOpen(false);
+          }
+          return;
+        }
+      }
       if (e.key === 'ArrowUp') {
         e.preventDefault();
         triggerNavigation('up');
@@ -515,14 +639,16 @@ export function VirtualRemote({ isHidden }: { isHidden?: boolean }) {
 
   if (!isOpen) {
     return (
-      <button 
+      <button
+        ref={closedButtonRef}
         tabIndex={-1}
         onMouseDown={(e) => e.preventDefault()}
         onClick={() => {
           setIsOpen(true);
           setTimeout(() => focusInitialElement(), 50);
         }}
-        className="virtual-remote-btn fixed bottom-32 sm:bottom-24 right-4 z-[9999] bg-gradient-to-r from-orange-600 to-amber-600 text-white p-3 sm:px-4 sm:py-2.5 rounded-full shadow-[0_0_25px_rgba(234,88,12,0.6)] hidden md:flex items-center gap-2 hover:scale-105 active:scale-95 transition-all border border-orange-400/60 cursor-pointer"
+        style={{ bottom: `${baseBottomPx + avoidLift}px` }}
+        className={`virtual-remote-btn fixed ${side === 'left' ? 'left-4' : 'right-4'} z-[9999] bg-gradient-to-r from-orange-600 to-amber-600 text-white p-3 sm:px-4 sm:py-2.5 rounded-full shadow-[0_0_25px_rgba(234,88,12,0.6)] hidden md:flex items-center gap-2 hover:scale-105 active:scale-95 transition-all border border-orange-400/60 cursor-pointer`}
         aria-label="Abrir controle remoto virtual da TV"
         title="Abrir Controle Remoto da TV para teste"
       >
@@ -540,11 +666,11 @@ export function VirtualRemote({ isHidden }: { isHidden?: boolean }) {
       style={
         position
           ? { left: `${position.x}px`, top: `${position.y}px`, bottom: 'auto', right: 'auto' }
-          : undefined
+          : { bottom: `${baseBottomPx + avoidLift}px` }
       }
       className={`virtual-remote-container hidden md:flex fixed ${
-        !position ? 'bottom-28 sm:bottom-20 right-4' : ''
-      } z-[9999] bg-[#141414]/95 border-2 border-orange-500/80 rounded-3xl p-4 shadow-[0_10px_40px_rgba(0,0,0,0.9),0_0_30px_rgba(234,88,12,0.4)] flex-col items-center gap-2.5 backdrop-blur-2xl select-none transition-shadow ${
+        !position ? (side === 'left' ? 'left-4' : 'right-4') : ''
+      } z-[9999] bg-[#141414]/95 border-2 border-orange-500/80 rounded-3xl p-4 shadow-[0_10px_40px_rgba(0,0,0,0.9),0_0_30px_rgba(234,88,12,0.4)] flex-col items-center gap-2.5 backdrop-blur-2xl select-none transition-[bottom,box-shadow] duration-200 ${
         isDragging ? 'cursor-grabbing shadow-[0_0_45px_rgba(234,88,12,0.7)] scale-[1.02]' : ''
       }`}
     >
@@ -582,6 +708,36 @@ export function VirtualRemote({ isHidden }: { isHidden?: boolean }) {
         >
           <X className="w-4 h-4" />
         </button>
+      </div>
+
+      {/* Lado do botão: na TV arrastar é difícil — escolha direta,
+          persistida. Arrastar pelo cabeçalho continua valendo. */}
+      <div className="virtual-remote-side w-full" role="group" aria-label="Lado do botão do controle">
+        <div className="text-[10px] font-bold text-neutral-400 uppercase tracking-widest text-center mb-1.5">
+          Lado do botão
+        </div>
+        <div className="flex rounded-xl overflow-hidden border border-white/15">
+          {([
+            { value: 'left', label: 'Esquerda' },
+            { value: 'right', label: 'Direita' },
+          ] as const).map((option) => (
+            <button
+              key={option.value}
+              type="button"
+              data-side={option.value}
+              aria-pressed={side === option.value}
+              onMouseDown={(e) => e.stopPropagation()}
+              onClick={() => chooseSide(option.value)}
+              className={`virtual-remote-side-btn flex-1 px-3 py-2.5 text-xs font-bold transition-colors cursor-pointer ${
+                side === option.value
+                  ? 'bg-orange-600 text-white'
+                  : 'bg-neutral-800 text-neutral-300 hover:bg-neutral-700 hover:text-white'
+              }`}
+            >
+              {option.label}
+            </button>
+          ))}
+        </div>
       </div>
 
       {/* D-Pad Direcional */}

@@ -399,6 +399,8 @@ export function useSmartTV(options: UseSmartTVOptions = {}) {
           // Player expandido (VOD ou Live; mini não conta): setas/Enter
           // são do player (seek/volume/canal), não da navegação.
           playerOpen: spatialNavSuspendedRef.current || !!findExpandedPlayerScope(),
+          focusInVirtualRemoteSide:
+            !!activeEl?.closest('.virtual-remote-side'),
         },
       );
 

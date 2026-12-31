@@ -286,6 +286,13 @@ body:not(.is-smart-tv) [tabindex="0"]:focus:not(:focus-visible):not([data-tv-foc
   box-shadow: none;
 }
 
+/* Exceção: opção Esquerda/Direita é focável de verdade (setas/OK na
+   TV) — o anel laranja mostra onde o foco está. */
+.virtual-remote-container .virtual-remote-side-btn:focus-visible {
+  outline: none !important;
+  box-shadow: inset 0 0 0 3px #f97316 !important;
+}
+
 body.is-smart-tv button,
 body.is-smart-tv [role="button"],
 body.is-smart-tv a,

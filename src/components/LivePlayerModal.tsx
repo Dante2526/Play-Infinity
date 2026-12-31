@@ -13,6 +13,7 @@ import {
   AlertCircle
 } from 'lucide-react';
 import { LiveChannel, dedupeLiveServers, decideLiveFreezeRecovery, resolveAdjacentChannelIndex } from '../data/liveChannels';
+import { exitNativeFullscreen, isNativeFullscreenActive } from '../utils/fullscreen';
 import { CastModal, controlCastMedia, endCastSession, getCastSessionState, reloadCastMedia, subscribeCastSession } from './CastModal';
 import {
   liveQualityOptions, resolvePreferredLevelIndex, effectiveQualityHeight,
@@ -2164,8 +2165,8 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
       }
       if (e.repeat && !e.key.startsWith('Arrow')) return; // toggle/Escape segurado não repete
       if (e.key === 'Escape') {
-        if (document.fullscreenElement) {
-          document.exitFullscreen().catch(() => {});
+        if (isNativeFullscreenActive()) {
+          void exitNativeFullscreen();
         } else {
           handleClose();
         }
@@ -2193,7 +2194,7 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
     // isEmbedStream/embedSuspended/isFullscreen entram nas deps: os
     // handlers chamados aqui (togglePlay/mudo/volume/fullscreen) leem
     // esse estado direto, não os refs — sem eles, trocar HLS↔embed ou
-    // entrar em fullscreen (nativo é CSS, sem document.fullscreenElement)
+    // entrar em fullscreen (nativo é CSS, sem fullscreen nativo do documento)
     // sem mudar nenhuma outra dep deixava o teclado agindo no estado
     // velho (espaço no embed novo tentava pausar <video> inexistente;
     // 'f' re-entrava em vez de sair).

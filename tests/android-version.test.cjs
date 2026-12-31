@@ -19,8 +19,8 @@ const root = path.resolve(__dirname, '..');
 const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
 const gradle = fs.readFileSync(path.join(root, 'android/app/build.gradle'), 'utf8');
 
-// Último versionCode gerado (v1.5.205). Nunca reutilizar nem descer.
-const VERSION_CODE_FLOOR = 231;
+// Último versionCode gerado (v1.5.206). Nunca reutilizar nem descer.
+const VERSION_CODE_FLOOR = 232;
 
 function gradleValue(re, label) {
   const m = re.exec(gradle);
