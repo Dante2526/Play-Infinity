@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback } from "react";
 import { adminFetch } from "../services/adminApi";
-import { filterVisibleDeployRuns, groupUpdateRuns, pickLatestDeployRun, type UpdateStageState } from "../utils/deployRuns";
+import { filterVisibleDeployRuns, groupUpdateRuns, isFailureConclusion, isQueuedStatus, pickLatestDeployRun, type UpdateStageState } from "../utils/deployRuns";
 import { ConfirmModal } from "./ConfirmModal";
 import {
   Server,
@@ -288,7 +288,41 @@ export function AdminDeployMonitor() {
   // Um card só por atualização: roda enquanto QUALQUER etapa do commit
   // mais novo estiver ativa (deploy, smoke, Drive, Android) — não só o
   // deploy, senão o smoke rodava com refresh lento e amarelo separado.
-  const isDeployRunning = groupUpdateRuns(githubData?.runs || [])[0]?.overall === "running";
+  // Relógio ÚNICO (auditoria v207): grupos, ticker e refresh derivam do
+  // mesmo currentTime — dois relógios travavam o card em amarelo após a
+  // janela de espera do smoke, exigindo reload manual.
+  const visibleRuns: GitHubRun[] = filterVisibleDeployRuns(githubData?.runs || []);
+  const updateGroups = groupUpdateRuns(visibleRuns, currentTime);
+  const latestGroup = updateGroups[0] || null;
+  // Sem deploy no grupo mais novo, o card é do run DESSE grupo — nunca
+  // do deploy de um commit anterior (misturava hash/autor/logs).
+  const latestRun = latestGroup?.deployRun || latestGroup?.runs[0] || pickLatestDeployRun(visibleRuns);
+  const historyGroups = updateGroups.slice(1, 5);
+  const deployStage = latestGroup?.stages.find((st) => st.kind === "deploy") || null;
+  const isDeployActive = deployStage?.state === "running" || deployStage?.state === "queued";
+  const isUpdateActive = latestGroup?.overall === "running";
+  const isDeployRunning = isUpdateActive;
+  const currentStage = latestGroup?.stages.find((st) => st.state === "running" || st.state === "queued" || st.state === "waiting");
+  const activeStageRun = currentStage?.run || null;
+  const isStageActive = Boolean(activeStageRun && (activeStageRun.status === "in_progress" || isQueuedStatus(activeStageRun.status)));
+
+  // Cálculo de duração decorrida ao vivo
+  const liveElapsedSeconds = latestRun && isUpdateActive
+    ? Math.max(0, Math.floor((currentTime - Math.min(...(latestGroup?.runs || [latestRun]).map((r) => new Date(r.created_at).getTime()))) / 1000))
+    : (latestRun?.durationSeconds || 0);
+
+  // Média de duração calculada de builds anteriores ou padrão de 85s
+  const avgDuration = githubData?.averageDurationSeconds || 85;
+
+  // Tempo restante estimado (só faz sentido pra etapa de deploy)
+  const liveRemainingSeconds = deployStage?.state === "queued"
+    ? avgDuration
+    : Math.max(5, avgDuration - liveElapsedSeconds);
+
+  // Porcentagem calculada para a barra de progresso (trava em 96% até ser finalizada)
+  const liveProgressPercent = deployStage?.state === "queued"
+    ? 6
+    : Math.min(96, Math.max(8, Math.round((liveElapsedSeconds / avgDuration) * 100)));
 
   // Ticker de 1 segundo para atualizar o cronômetro e a barra de progresso em tempo real quando houver deploy em andamento
   useEffect(() => {
@@ -368,6 +402,9 @@ export function AdminDeployMonitor() {
 
       setGithubError(null);
       setGithubData(data);
+      // Relógio anda junto com o dado novo: sem isto, currentTime
+      // congelado da montagem travava o card em amarelo (auditoria v207).
+      setCurrentTime(Date.now());
       setLastGithubRefresh(new Date());
     } catch (err: any) {
       if (!err?.message?.includes("JSON") && !err?.message?.includes("Failed to fetch")) {
@@ -470,35 +507,6 @@ export function AdminDeployMonitor() {
       setTriggerLoading(false);
     }
   };
-
-  // Android pulado pela trava nem aparece (servidor já filtra; aqui é
-  // a mesma regra de novo, pra cache/servidor antigo não ressuscitar).
-  const visibleRuns: GitHubRun[] = filterVisibleDeployRuns(githubData?.runs || []);
-  const updateGroups = groupUpdateRuns(visibleRuns, currentTime);
-  const latestGroup = updateGroups[0] || null;
-  const latestRun = latestGroup?.deployRun || pickLatestDeployRun(visibleRuns);
-  const historyGroups = updateGroups.slice(1, 5);
-  const isDeployActive = latestRun?.status === "in_progress" || latestRun?.status === "queued";
-  const isUpdateActive = latestGroup?.overall === "running";
-  const currentStage = latestGroup?.stages.find((st) => st.state === "running" || st.state === "queued" || st.state === "waiting");
-
-  // Cálculo de duração decorrida ao vivo
-  const liveElapsedSeconds = latestRun && isUpdateActive
-    ? Math.max(0, Math.floor((currentTime - Math.min(...(latestGroup?.runs || [latestRun]).map((r) => new Date(r.created_at).getTime()))) / 1000))
-    : (latestRun?.durationSeconds || 0);
-
-  // Média de duração calculada de builds anteriores ou padrão de 85s
-  const avgDuration = githubData?.averageDurationSeconds || 85;
-
-  // Tempo restante estimado
-  const liveRemainingSeconds = latestRun?.status === "queued"
-    ? avgDuration
-    : Math.max(5, avgDuration - liveElapsedSeconds);
-
-  // Porcentagem calculada para a barra de progresso (trava em 96% até ser finalizada)
-  const liveProgressPercent = latestRun?.status === "queued"
-    ? 6
-    : Math.min(96, Math.max(8, Math.round((liveElapsedSeconds / avgDuration) * 100)));
 
   // Formatação de data amigável
   const formatDateTime = (dateStr: string) => {
@@ -798,8 +806,10 @@ export function AdminDeployMonitor() {
                 </div>
               )}
 
-              {/* Painel ao Vivo de Progresso e Tempo Restante (quando deploy estiver em andamento) */}
-              {isDeployActive && (
+              {/* Painel ao vivo da etapa em execução — qualquer etapa
+                  (smoke/Drive/Android), não só o deploy: o servidor já
+                  busca os passos dela e descartar era desperdício. */}
+              {(isStageActive || (githubData?.activeRunDetails?.steps?.length ?? 0) > 0) && (
                 <div className="mt-4 p-4 sm:p-5 bg-black/25 border border-white/10 rounded-2xl space-y-3.5 animate-fade-in">
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                     <div className="flex items-center gap-2.5">
@@ -811,11 +821,14 @@ export function AdminDeployMonitor() {
                           Etapa em Execução
                         </span>
                         <span className="text-white font-bold text-sm">
-                          {githubData?.activeRunDetails?.currentStepName || (latestRun.status === "queued" ? "Preparando máquina virtual no GitHub..." : "Executando build e deploy na VPS...")}
+                          {githubData?.activeRunDetails?.currentStepName || (activeStageRun && isQueuedStatus(activeStageRun.status) ? "Preparando máquina virtual no GitHub..." : currentStage ? `Executando: ${currentStage.label}` : "Executando etapa da atualização...")}
                         </span>
                       </div>
                     </div>
 
+                    {/* Previsão/barra usam média histórica do DEPLOY:
+                        fora dele (smoke/Android) seria número inventado. */}
+                    {isDeployActive && (
                     <div className="flex flex-wrap items-center gap-2.5 text-xs">
                       <div className="px-3 py-1.5 bg-black/40 rounded-xl border border-white/10 flex items-center gap-2">
                         <Clock className="w-3.5 h-3.5 text-orange-400" />
@@ -829,9 +842,11 @@ export function AdminDeployMonitor() {
                         {liveProgressPercent}%
                       </div>
                     </div>
+                    )}
                   </div>
 
-                  {/* Barra de Progresso Visual */}
+                  {/* Barra de Progresso Visual (só deploy) */}
+                  {isDeployActive && (
                   <div className="space-y-1">
                     <div className="relative w-full h-3 bg-black/50 rounded-full overflow-hidden border border-white/10 p-0.5">
                       <div
@@ -845,6 +860,7 @@ export function AdminDeployMonitor() {
                       <span>Conclusão</span>
                     </div>
                   </div>
+                  )}
 
                   {/* Etapas / Steps do Workflow */}
                   {githubData?.activeRunDetails?.steps && githubData.activeRunDetails.steps.length > 0 && (
@@ -856,7 +872,7 @@ export function AdminDeployMonitor() {
                         {githubData.activeRunDetails.steps.map((st, idx) => {
                           const isDone = st.status === "completed" && st.conclusion === "success";
                           const isRunning = st.status === "in_progress";
-                          const isFailed = st.conclusion === "failure";
+                          const isFailed = isFailureConclusion(st.conclusion);
 
                           return (
                             <div

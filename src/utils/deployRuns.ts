@@ -38,6 +38,30 @@ export function isAndroidWorkflow(name?: string | null): boolean {
   return lower.includes("android") || lower.includes("apk") || lower.includes("aab");
 }
 
+/**
+ * Conclusões de falha reais da API do GitHub Actions. Sem isto,
+ * timed_out/startup_failure/action_required caíam em "unknown" e o
+ * card único mostrava verde "Atualização no ar" (auditoria v207).
+ */
+const FAILURE_CONCLUSIONS = new Set([
+  "failure",
+  "cancelled",
+  "timed_out",
+  "startup_failure",
+  "action_required",
+]);
+
+export function isFailureConclusion(conclusion?: string | null): boolean {
+  return FAILURE_CONCLUSIONS.has((conclusion || "").toLowerCase());
+}
+
+/** Status transitórios do GitHub que ainda estão na fila/esperando. */
+const QUEUED_STATUSES = new Set(["queued", "waiting", "pending", "requested"]);
+
+export function isQueuedStatus(status?: string | null): boolean {
+  return QUEUED_STATUSES.has((status || "").toLowerCase());
+}
+
 export function isDeployWorkflow(name?: string | null): boolean {
   const lower = (name || "").toLowerCase();
   if (lower.includes("catálogos") || lower.includes("catalogos")) return false;
@@ -59,7 +83,7 @@ export function classifyAndroidJobs(jobs?: WorkflowJobLike[] | null): boolean | 
   const decide = jobs.find((j) => (j.name || "").toLowerCase().includes("precisa de android novo"));
   if (decide && decide.status !== "completed") return false;
   // Decide falhou => build vem skipped, mas a falha é real e aparece.
-  if (decide && (decide.conclusion === "failure" || decide.conclusion === "cancelled")) return true;
+  if (decide && isFailureConclusion(decide.conclusion)) return true;
   if (build?.conclusion === "skipped") return false;
   if (build) return true;
   return false;
@@ -73,7 +97,7 @@ export function shouldShowDeployRun(run: DeployRunLike): boolean {
   // sucesso rápido demais pra ter compilado é a trava pulando (~20s;
   // build real leva minutos), e run em andamento ainda pode estar só
   // decidindo — esconde até provar que buildou.
-  if (run.conclusion === "failure" || run.conclusion === "cancelled") return true;
+  if (isFailureConclusion(run.conclusion)) return true;
   if (run.status === "completed" && (run.durationSeconds || 0) >= 120) return true;
   return false;
 }
@@ -138,9 +162,9 @@ const STAGE_LABELS: Record<UpdateStageKind, string> = {
 
 function stageState(run: DeployRunLike): UpdateStageState {
   if (run.status === "in_progress") return "running";
-  if (run.status === "queued") return "queued";
+  if (isQueuedStatus(run.status)) return "queued";
   if (run.conclusion === "success") return "success";
-  if (run.conclusion === "failure" || run.conclusion === "cancelled") return "failure";
+  if (isFailureConclusion(run.conclusion)) return "failure";
   return "unknown";
 }
 
@@ -186,7 +210,10 @@ export function groupUpdateRuns<T extends DeployRunLike & { head_sha?: string | 
     const anyActive = stages.some((s) => s.state === "running" || s.state === "queued" || s.state === "waiting");
     // Smoke falhando com deploy no ar é alerta dentro do card, não
     // "atualização falhou": o site novo já está servindo.
-    const anyFailure = stages.some((s) => s.state === "failure" && !(s.kind === "smoke" && deployState === "success"));
+    const anyFailure = stages.some((s) => s.state === "failure" && !(s.kind === "smoke" && deployState === "success"))
+      // Deploy terminou sem sucesso (skipped/neutral/stale): não é
+      // "atualização no ar", mesmo sem conclusão de falha clássica.
+      || (deployState === "unknown" && deployRun?.status === "completed");
     groups.push({
       sha,
       runs: groupRuns,
