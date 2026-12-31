@@ -1,6 +1,6 @@
 import React, { useState } from "react";
 import { ShieldAlert, Mail, Lock, Eye, EyeOff } from "lucide-react";
-import { auth } from "../../services/firebase";
+import { auth, firebaseConfig } from "../../services/firebase";
 import { getFriendlyErrorMessage } from "../../utils/errorTranslator";
 import { TurnstileWidget } from "../TurnstileWidget";
 import { isNativeAppOrWebView } from "../../utils/isNativeAppOrWebView";
@@ -23,24 +23,39 @@ export function AdminLogin({ onBack, onAuthenticated }: AdminLoginProps) {
     setError("");
     setLoading(true);
 
+    let tempApp: any = null;
     try {
-      const { signInWithEmailAndPassword } = await import("firebase/auth");
-      const userCredential = await signInWithEmailAndPassword(auth, email, password);
-      
+      // Verifica num app secundário em memória: tentar o painel com
+      // conta sem privilégio NÃO pode derrubar a sessão principal
+      // (todas as abas caíam no login). Só admin confirmado entra
+      // na sessão principal.
+      const { initializeApp, deleteApp } = await import("firebase/app");
+      const { getAuth, initializeAuth, inMemoryPersistence, signInWithEmailAndPassword } = await import("firebase/auth");
+      tempApp = initializeApp(firebaseConfig, `adminLogin_${Date.now()}`);
+      const tempAuth = (() => {
+        try { return initializeAuth(tempApp, { persistence: inMemoryPersistence }); }
+        catch { return getAuth(tempApp); }
+      })();
+      const verified = await signInWithEmailAndPassword(tempAuth, email, password);
       const adminEmails = ["naylanmoreira350@gmail.com", "cbeth761@gmail.com"];
-      if (userCredential.user.email && adminEmails.includes(userCredential.user.email)) {
+      const verifiedEmail = verified.user.email?.trim().toLowerCase() || "";
+      if (adminEmails.includes(verifiedEmail)) {
+        const userCredential = await signInWithEmailAndPassword(auth, email, password);
         onAuthenticated();
         sessionStorage.setItem("adminSessionToken", userCredential.user.uid);
-        sessionStorage.setItem("adminEmail", userCredential.user.email);
+        sessionStorage.setItem("adminEmail", verifiedEmail);
         sessionStorage.setItem("isAdmin", "true");
-        registerAdminFcmToken(userCredential.user.uid, userCredential.user.email).catch(() => {});
+        registerAdminFcmToken(userCredential.user.uid, verifiedEmail).catch(() => {});
       } else {
-        await auth.signOut();
         setError("Acesso negado. Este e-mail não possui privilégios de administrador.");
       }
     } catch (err: any) {
       setError(getFriendlyErrorMessage(err, "Erro ao autenticar. Verifique suas credenciais."));
     } finally {
+      if (tempApp) {
+        const { deleteApp } = await import("firebase/app").catch(() => ({ deleteApp: null as any }));
+        if (deleteApp) await deleteApp(tempApp).catch(() => {});
+      }
       setLoading(false);
     }
   };

@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from "react";
 import { X, Lock, Mail, AlertCircle, User } from "lucide-react";
 import { createUserWithEmailAndPassword, signInWithEmailAndPassword, signOut, updateProfile, sendPasswordResetEmail, deleteUser } from "firebase/auth";
-import { doc, getDoc, setDoc } from "firebase/firestore";
+import { doc, getDocFromServer, setDoc } from "firebase/firestore";
 import { auth, db } from "../services/firebase";
 import { clearLocalUserData, shouldClearLocalBeforeLogin } from "../utils/safeStorage";
 import { clearLocalPlaybackHistoryState } from "../services/playbackHistory";
@@ -151,12 +151,12 @@ export function AuthModal({ isOpen, onClose, isDismissible = true }: AuthModalPr
         const userCred = await signInWithEmailAndPassword(auth, email.trim(), password);
         // Verifica se a conta ainda existe no Firestore (não foi revogada/excluída)
         try {
-          let userSnap = await getDoc(doc(db, "usuarios", userCred.user.uid));
+          let userSnap = await getDocFromServer(doc(db, "usuarios", userCred.user.uid));
           if (!userSnap.exists()) {
-            userSnap = await getDoc(doc(db, "users", userCred.user.uid));
+            userSnap = await getDocFromServer(doc(db, "users", userCred.user.uid));
           }
           if (!userSnap.exists()) {
-            userSnap = await getDoc(doc(db, "administradores", userCred.user.uid));
+            userSnap = await getDocFromServer(doc(db, "administradores", userCred.user.uid));
           }
           if (!userSnap.exists()) {
             await signOut(auth);
@@ -164,19 +164,15 @@ export function AuthModal({ isOpen, onClose, isDismissible = true }: AuthModalPr
             throw new Error("Sua conta foi desativada ou removida. Entre em contato com o suporte.");
           }
         } catch (docErr: any) {
-          if (
-            docErr?.message?.toLowerCase().includes("client is offline") ||
-            docErr?.code === "unavailable" ||
-            (typeof navigator !== 'undefined' && !navigator.onLine)
-          ) {
-            console.warn("[Auth] Não foi possível verificar documento do usuário por estar offline:", docErr);
-          } else {
-            // Verificação falhou (ex.: permission-denied): sem signOut o
-            // Firebase continuava logado e o app abria atrás do erro.
-            await signOut(auth).catch(() => {});
-            localStorage.removeItem("playinfinity_logged_in");
-            throw docErr;
-          }
+          if (docErr?.message?.includes("desativada ou removida")) throw docErr;
+          // Erro de leitura (quota, permission-denied transitório,
+          // offline) NÃO prova conta removida e não derruba a sessão
+          // recém-autenticada — antes qualquer falha deslogava e a
+          // pessoa caía de volta no login (relato 2026-12-30). Conta
+          // removida de verdade é o exists()=false nos três docs
+          // acima; acesso segue barrado pelo gate de assinatura e
+          // pela revogação confirmada do App.
+          console.warn("[Auth] Verificação do documento inconclusiva, sessão mantida:", docErr);
         }
       } else {
         // Limpa resquícios locais de contas anteriores ANTES de criar a

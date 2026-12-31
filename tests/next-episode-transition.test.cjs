@@ -307,7 +307,7 @@ test('wiring: modal prepara antes do swap, cobre a transição e não re-proba c
   // Supressão do card centralizada em decideNextEpisodeInteraction
   // (latch/countdown/guest/transição), não pelo tick; avanço explícito
   // só bloqueia em transição/guest, navegação explícita só p/ guest.
-  assert.match(modal, /decideNextEpisodeInteraction\(\{[\s\S]{0,300}latchKey: nextCardLatchKey,[\s\S]{0,200}transitioning: Boolean\(transitionCover\),[\s\S]{0,80}guest: watchParty\.role === \"guest\",/, 'decisão de interação enxerga latch, transição e guest');
+  assert.match(modal, /decideNextEpisodeInteraction\(\{[\s\S]{0,500}autoplayNext: isSeries && playerPrefs\.autoplayNext,[\s\S]{0,200}latchKey: nextCardLatchKey,[\s\S]{0,200}transitioning: Boolean\(transitionCover\),[\s\S]{0,80}guest: watchParty\.role === \"guest\",/, 'decisão de interação enxerga toggle, latch, transição e guest');
   assert.match(modal, /nextEpisodePromptSuppressed=\{nextEpisodeInteraction\.promptSuppressed\}/, 'card da skin suprimido de forma estável (latch/guest), não pelo tick');
   assert.match(modal, /nextAdvanceBlocked=\{nextEpisodeInteraction\.advanceBlocked\}/, 'avanço bloqueado só em transição/guest');
   assert.match(modal, /nextExplicitNavBlocked=\{nextEpisodeInteraction\.explicitNavBlocked\}/, 'navegação explícita bloqueada só p/ guest');

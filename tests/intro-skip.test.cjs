@@ -499,6 +499,26 @@ test('layout: pillarbox/letterbox somam a barra; cover/stretch e 16:9 exato não
   );
 });
 
+test('layout: alinhado a barra de progresso, fallback da barra preta vence quando maior', () => {
+  const { alignSkipButtonToProgressBar } = layout;
+  // Desktop 16:9: fim da barra ~94px da borda, timeline topo ~116px.
+  assert.deepEqual(
+    alignSkipButtonToProgressBar({ rightPx: 32, bottomPx: 128 }, { rightInsetPx: 94, bottomInsetPx: 124 }),
+    { rightPx: 94, bottomPx: 128 },
+  );
+  // Mobile: base sobe pra logo acima da timeline.
+  assert.deepEqual(
+    alignSkipButtonToProgressBar({ rightPx: 16, bottomPx: 112 }, { rightInsetPx: 59, bottomInsetPx: 120 }),
+    { rightPx: 59, bottomPx: 120 },
+  );
+  // Ultrawide/letterbox: barra preta exige inset maior, nao invade.
+  assert.deepEqual(
+    alignSkipButtonToProgressBar({ rightPx: 216, bottomPx: 200 }, { rightInsetPx: 94, bottomInsetPx: 124 }),
+    { rightPx: 216, bottomPx: 200 },
+  );
+  assert.deepEqual(alignSkipButtonToProgressBar({ rightPx: 32, bottomPx: 128 }, null), { rightPx: 32, bottomPx: 128 });
+});
+
 // ── Wiring (padrão string-based do repo) ──────────────────────────────────
 
 test('wiring: skin botão flutuante/voz/tecla/auto; modal consenso+prefs; toggle no menu', () => {
@@ -512,8 +532,10 @@ test('wiring: skin botão flutuante/voz/tecla/auto; modal consenso+prefs; toggle
   // Visual Netflix + posição dentro do vídeo (fora da barra preta).
   assert.match(skin, /skipButtonInsets\(\{/, 'insets calculados pela barra preta real');
   assert.match(skin, /videoWidth: playerStatus\.videoWidth/, 'dimensões do vídeo no cálculo');
-  assert.match(skin, /right: `calc\(\$\{skipInsets\.rightPx\}px \+ env\(safe-area-inset-right/, 'right = barra + safe-area');
-  assert.match(skin, /bottom: `calc\(\$\{skipInsets\.bottomPx\}px \+ env\(safe-area-inset-bottom/, 'bottom = barra + safe-area');
+  assert.match(skin, /alignSkipButtonToProgressBar\(skipInsets, progressBarInsets\)/, 'botao alinhado a barra de progresso real');
+  assert.match(skin, /rootRect\.right - barRect\.right/, 'borda direita no fim da barra');
+  assert.match(skin, /rootRect\.bottom - barRect\.top \+ 8/, 'base logo acima da timeline');
+  assert.match(skin, /env\(safe-area-inset-right/, 'fallback mantem safe-area');
   assert.match(skin, /rounded-none border-2 border-white bg-black\/50/, 'retângulo Netflix: borda branca, fundo translúcido');
   assert.match(skin, /uppercase tracking-\[0\.18em\]/, 'caixa alta espaçada');
   assert.match(skin, /hover:bg-white hover:text-black focus-visible:bg-white focus-visible:text-black/, 'hover/foco inverte');

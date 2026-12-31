@@ -1,7 +1,7 @@
 import React, { useState } from "react";
 import { Users } from "lucide-react";
 import { doc, getDoc, setDoc } from "firebase/firestore";
-import { createUserWithEmailAndPassword, updateProfile, getAuth, signInWithEmailAndPassword } from "firebase/auth";
+import { createUserWithEmailAndPassword, updateProfile, getAuth, initializeAuth, inMemoryPersistence, signInWithEmailAndPassword } from "firebase/auth";
 import { initializeApp, deleteApp } from "firebase/app";
 import { db, firebaseConfig } from "../../services/firebase";
 import { CustomDatePicker } from "../CustomDatePicker";
@@ -82,7 +82,10 @@ export function AdminCreateUserForm({ onCreated }: AdminCreateUserFormProps) {
     try {
       const tempAppName = `createAuth_${Date.now()}`;
       tempApp = initializeApp(firebaseConfig, tempAppName);
-      const tempAuth = getAuth(tempApp);
+      const tempAuth = (() => {
+        try { return initializeAuth(tempApp, { persistence: inMemoryPersistence }); }
+        catch { return getAuth(tempApp); }
+      })();
 
       let userUid = "";
 

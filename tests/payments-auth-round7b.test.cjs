@@ -52,11 +52,15 @@ test('round7b: password recovery exists and does not enumerate accounts', () => 
   assert.match(auth, /auth\/user-not-found"\) \{\s*\n\s*\/\/ Mesma resposta de sucesso/);
 });
 
-test('round7b: failed signup doc rolls back the Auth account; failed login check signs out', () => {
+test('round7b: failed signup doc rolls back the Auth account; login read error keeps session', () => {
   const auth = read('src/components/AuthModal.tsx');
   assert.match(auth, /await deleteUser\(userCred\.user\)/);
+  // Conta removida de verdade (exists()=false nos três docs) desloga e barra.
+  assert.match(auth, /if \(!userSnap\.exists\(\)\) \{\s*\n\s*await signOut\(auth\);[\s\S]{0,220}desativada ou removida/);
+  // Erro de leitura (quota/offline/transitório) NÃO desloga: sessão mantida.
   const loginCatch = auth.slice(auth.indexOf('} catch (docErr: any) {'));
-  assert.match(loginCatch.slice(0, 900), /await signOut\(auth\)\.catch/);
+  assert.doesNotMatch(loginCatch.slice(0, 900), /signOut\(auth\)/);
+  assert.match(loginCatch.slice(0, 900), /sessão mantida/);
 });
 
 test('round7b: trial is transactional, legacy-aware and blocked for premium', () => {

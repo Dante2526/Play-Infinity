@@ -72,7 +72,8 @@ const AuthModal = lazyWithRetry(() => import("./components/AuthModal").then(m =>
 const PaywallModal = lazyWithRetry(() => import("./components/PaywallModal").then(m => ({ default: m.PaywallModal })));
 const AppPopup = lazyWithRetry(() => import("./components/AppPopup").then(m => ({ default: m.AppPopup })));
 import { useSubscription } from "./hooks/useSubscription";
-import { canStartPlayback, playbackCutDecision, type PlaybackAccessState } from "./utils/subscriptionStatus";
+import { canStartPlayback, isAdminEmail, playbackCutDecision, type PlaybackAccessState } from "./utils/subscriptionStatus";
+import { authBootTimeoutMs, shouldDeferBootNull, shouldRevokeAccount } from "./utils/authBootGate";
 import { reconcileSubscription } from "./services/subscriptionReconcile";
 import { onAuthStateChanged, User, signOut } from "firebase/auth";
 import { doc, onSnapshot, updateDoc } from "firebase/firestore";
@@ -1209,17 +1210,46 @@ export default function App() {
   }, [playerModal.isOpen, activeLiveChannel, isAuthModalOpen, isPaywallOpen, notificationModalOpen, webhookModalOpen, profileSwitcherOpen, viewState.type, closeLiveChannel, endCastSessionBestEffort]);
 
   useEffect(() => {
-    // Fallback de segurança para redes móveis: aguarda até 8s se houver indício de login prévio
     const wasLoggedIn = localStorage.getItem("playinfinity_logged_in") === "true";
-    const authTimeout = setTimeout(() => {
-      setIsAuthInitialized(true);
-    }, wasLoggedIn ? 8000 : 3500);
-
     // Uid anterior p/ detectar troca direta de conta (sem passar por
     // null): Live/VOD/concessão e dados locais da conta velha não
     // sobrevivem p/ conta nova.
     let previousUid: string | null = null;
-    const unsubscribe = onAuthStateChanged(auth, async (user) => {
+    // Null de boot de quem estava logado é transitório até
+    // authStateReady() assentar (mesma regra do useSubscription):
+    // sem isto, deploy/reload com restauração lenta caía na tela
+    // de login com a sessão viva (relato 2026-12-30).
+    let authReadySettled = false;
+    let deferredBootNull = false;
+    let disposed = false;
+    const authTimeout = setTimeout(() => {
+      // Teto duro: Auth travado de vez destrava p/ login; se a
+      // sessão restaurou nesse meio-tempo, ela manda.
+      if (auth.currentUser) void handleAuthState(auth.currentUser, true);
+      else setIsAuthInitialized(true);
+    }, authBootTimeoutMs(wasLoggedIn));
+    const settleAuthReady = () => {
+      authReadySettled = true;
+      if (disposed || !deferredBootNull) return;
+      deferredBootNull = false;
+      void handleAuthState(auth.currentUser, true);
+    };
+    if (typeof (auth as any).authStateReady === "function") {
+      (auth as any).authStateReady().then(settleAuthReady).catch(settleAuthReady);
+    } else {
+      authReadySettled = true;
+    }
+    const handleAuthState = async (user: User | null, force = false) => {
+      if (!force && shouldDeferBootNull({
+        userUid: user?.uid ?? null,
+        previousUid,
+        wasLoggedIn,
+        authReadySettled,
+      })) {
+        deferredBootNull = true;
+        return;
+      }
+      deferredBootNull = false;
       clearTimeout(authTimeout);
       const accountChanged = previousUid !== null && previousUid !== (user?.uid ?? null);
       const hadSessionThisRun = previousUid !== null;
@@ -1304,8 +1334,12 @@ export default function App() {
         clearLocalSmartDownloadsState();
         setActiveProfile(getActiveProfile());
       }
+    };
+    const unsubscribe = onAuthStateChanged(auth, (user) => {
+      void handleAuthState(user);
     });
     return () => {
+      disposed = true;
       clearTimeout(authTimeout);
       unsubscribe();
     };
@@ -1477,20 +1511,30 @@ export default function App() {
       const userCreationTime = currentUser.metadata?.creationTime ? new Date(currentUser.metadata.creationTime).getTime() : 0;
       if ((Date.now() - userCreationTime) < 60000) return;
       try {
-        const { getDoc } = await import("firebase/firestore");
-        const directCheck = await getDoc(userRef);
+        // Do servidor, nos três docs: cache ausente/quota/token não
+        // provam revogação (erro cai no catch e mantém a sessão).
+        const { getDocFromServer } = await import("firebase/firestore");
+        const directCheck = await getDocFromServer(userRef);
         if (directCheck.exists()) {
           missingConfirmations = 0;
           return;
         }
-        const legacySnap = await getDoc(legacyRef);
+        const legacySnap = await getDocFromServer(legacyRef);
         if (legacySnap.exists()) {
           missingConfirmations = 0;
           attachLegacyListener();
           return;
         }
-        const adminEmails = ["naylanmoreira350@gmail.com", "cbeth761@gmail.com"];
-        if (currentUser.email && adminEmails.includes(currentUser.email)) return;
+        const adminSnap = await getDocFromServer(doc(db, "administradores", currentUser.uid));
+        if (!shouldRevokeAccount({
+          primaryExists: false,
+          legacyExists: false,
+          adminDocExists: adminSnap.exists(),
+          isAdmin: isAdminEmail(currentUser.email),
+        })) {
+          missingConfirmations = 0;
+          return;
+        }
       } catch (e) {
         return;
       }

@@ -59,7 +59,7 @@ test("App: listener legado único, limpo no principal/cleanup, revogação confi
   assert.match(app, /return \(\) => \{\s*isSubscribed = false;\s*clearLegacyListener\(\);\s*unsubscribeUserDoc\(\);\s*\};/);
   // legado que existia e sumiu -> confirma nos dois docs antes de deslogar
   assert.match(app, /const wasLegacy = legacyExists === true;\s*legacyExists = false;\s*if \(wasLegacy\) void confirmAndRevokeIfMissing\(\);/);
-  assert.match(app, /const directCheck = await getDoc\(userRef\);[\s\S]*?const legacySnap = await getDoc\(legacyRef\);/);
+  assert.match(app, /const directCheck = await getDocFromServer\(userRef\);[\s\S]*?const legacySnap = await getDocFromServer\(legacyRef\);[\s\S]*?const adminSnap = await getDocFromServer\(doc\(db, "administradores", currentUser\.uid\)\);/);
 });
 
 // 2. [MÉDIO] hash persiste e prefsFetchedUid só após a rede

@@ -4858,7 +4858,7 @@ export function VideoPlayerModal({
           // trocar de episódio (a sincronia traz o guest junto).
           setAutoplayCountdown(null);
           setShowEndScreen(false);
-        } else if (target && autoplayCountdownRef.current?.identity === nextEpisodeIdentityKey) {
+        } else if (target && playerPrefsRef.current.autoplayNext && autoplayCountdownRef.current?.identity === nextEpisodeIdentityKey) {
           // Countdown já estava contando nos últimos segundos reais e o
           // episódio acabou: swap imediato, sem esperar o resto da conta.
           const counting = autoplayCountdownRef.current;
@@ -5804,7 +5804,7 @@ export function VideoPlayerModal({
     // Countdown de outro título/episódio (troca sem desmontar) ou de
     // convidado: descarta em vez de avançar pela conta anterior. Antes
     // do guard de congelado: countdown frozen nunca era descartado.
-    if (autoplayCountdown.identity !== nextEpisodeIdentityKey || watchParty.role === "guest") {
+    if (autoplayCountdown.identity !== nextEpisodeIdentityKey || watchParty.role === "guest" || !playerPrefs.autoplayNext) {
       setAutoplayCountdown(null);
       return;
     }
@@ -5832,7 +5832,7 @@ export function VideoPlayerModal({
     // incluí-los reiniciaria o countdown a cada render do modal. Papel/
     // identidade entram p/ o descarte acima reagir à troca sem tick novo.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [autoplayCountdown, countdownFrozen, watchParty.role, nextEpisodeIdentityKey]);
+  }, [autoplayCountdown, countdownFrozen, watchParty.role, nextEpisodeIdentityKey, playerPrefs.autoplayNext]);
 
 
   // Frente C: restaura a legenda preferida (por rótulo) uma vez por
@@ -6255,6 +6255,10 @@ export function VideoPlayerModal({
     : (backdropUrl || posterUrl || imageUrl);
   // Card suprimido ≠ navegação explícita bloqueada (ver helper).
   const nextEpisodeInteraction = decideNextEpisodeInteraction({
+    // Dois cards, um por situação: toggle ligado = só countdown com
+    // barra; desligado = só card estático. Filme de saga não tem
+    // toggle/countdown, então o estático dele nunca é suprimido aqui.
+    autoplayNext: isSeries && playerPrefs.autoplayNext,
     countdownActive: Boolean(autoplayCountdown),
     latchKey: nextCardLatchKey,
     currentKey: nextEpisodeIdentityKey,
@@ -6421,7 +6425,7 @@ export function VideoPlayerModal({
                   <button onClick={() => { const t = autoplayCountdown; setAutoplayCountdown(null); if (t.isNextSeason) void handleSeasonChange(t.season, t.episode); else void handleEpisodeChange(t.episode); }} className="flex-1 py-2 bg-white text-black text-xs font-extrabold rounded-xl cursor-pointer active:scale-95">Assistir agora</button>
                   <button onClick={() => { countdownDismissedForRef.current = nextEpisodeIdentityKey; setNextCardLatchKey(nextEpisodeIdentityKey); setAutoplayCountdown(null); }} className="flex-1 min-h-[44px] py-2 bg-white/10 hover:bg-white/20 text-xs font-semibold rounded-xl cursor-pointer active:scale-95">Cancelar</button>
                 </div>
-                <button onClick={() => { updatePrefs({ autoplayNext: false }); countdownDismissedForRef.current = nextEpisodeIdentityKey; setNextCardLatchKey(nextEpisodeIdentityKey); setAutoplayCountdown(null); }} className="mt-2 text-[11px] text-neutral-400 hover:text-white underline cursor-pointer">Não reproduzir automaticamente</button>
+                <button onClick={() => { updatePrefs({ autoplayNext: false }); countdownDismissedForRef.current = ""; setNextCardLatchKey(""); setAutoplayCountdown(null); }} className="mt-2 text-[11px] text-neutral-400 hover:text-white underline cursor-pointer">Não reproduzir automaticamente</button>
               </div>
             )}
             {showEndScreen && watchParty.role !== "guest" && !autoplayCountdown && (
@@ -6440,7 +6444,7 @@ export function VideoPlayerModal({
                 </div>
                 {isSeries && (
                   <label className="flex items-center gap-2 text-[11px] text-neutral-300 cursor-pointer mt-1">
-                    <input type="checkbox" checked={playerPrefs.autoplayNext} onChange={(e) => updatePrefs({ autoplayNext: e.target.checked })} className="accent-orange-500" />
+                    <input type="checkbox" checked={playerPrefs.autoplayNext} onChange={(e) => { const enabled = e.target.checked; updatePrefs({ autoplayNext: enabled }); if (!enabled) { setAutoplayCountdown(null); countdownDismissedForRef.current = ""; setNextCardLatchKey(""); } else { const t = nextEpisodeNavTarget(); if (t && watchParty.role !== "guest") { countdownDismissedForRef.current = ""; setAutoplayCountdown({ ...t, secondsLeft: AUTOPLAY_COUNTDOWN_SECONDS, identity: nextEpisodeIdentityKey }); setNextCardLatchKey(nextEpisodeIdentityKey); setCountdownFrozenStable(false); setShowEndScreen(false); prepareNextEpisodeRef.current(t); } } }} className="accent-orange-500" />
                     Reproduzir o próximo episódio automaticamente
                   </label>
                 )}
@@ -6879,6 +6883,24 @@ export function VideoPlayerModal({
                 skipSegments={effectiveSkipSegments}
                 autoSkipIntro={playerPrefs.autoSkipIntro}
                 onAutoSkipIntroChange={(enabled) => updatePrefs({ autoSkipIntro: enabled })}
+                autoplayNext={playerPrefs.autoplayNext}
+                onAutoplayNextChange={(enabled) => {
+                  updatePrefs({ autoplayNext: enabled });
+                  if (!enabled) {
+                    // Desligar cancela a conta em curso na hora e o card
+                    // estático assume (limpa latch/dispensar que seguravam
+                    // o estático enquanto a conta era a dona do anúncio).
+                    if (autoplayCountdownRef.current) setAutoplayCountdown(null);
+                    countdownDismissedForRef.current = "";
+                    setNextCardLatchKey("");
+                  } else if (countdownDismissedForRef.current === nextEpisodeIdentityKey) {
+                    // Religar desfaz o "cancelar/dispensar" deste episódio:
+                    // sem limpar, o countdown nunca renascia contra a
+                    // vontade explícita de ligar de novo.
+                    countdownDismissedForRef.current = "";
+                    setNextCardLatchKey((prev) => (prev === nextEpisodeIdentityKey ? "" : prev));
+                  }
+                }}
                 onSkipSegment={({ kind, fromSec, toSec }) => {
                   setLastSkippedSeconds(Math.max(1, Math.round(toSec - fromSec)));
                   setSkipNotice(kind === "recap" ? "Recap pulado" : kind === "preview" ? "Prévia pulada" : "Abertura pulada");

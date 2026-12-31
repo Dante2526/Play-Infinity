@@ -35,7 +35,7 @@ import android.Manifest;
 import java.util.Collections;
 
 public class MainActivity extends BridgeActivity {
-    public static boolean isVideoPlaying = false;
+    public static volatile boolean isVideoPlaying = false;
     // JS (App.tsx) registrou o dono do botão voltar. Sem isso (WebView
     // ainda carregando/morto), o voltar cai no comportamento padrão —
     // nunca prender o usuário num app sem resposta ao voltar.
@@ -47,6 +47,8 @@ public class MainActivity extends BridgeActivity {
     private static final int REQUEST_CODE_PLAY = 1001;
     private static final int REQUEST_CODE_PAUSE = 1002;
     private static final int RECORD_AUDIO_REQUEST_CODE = 101;
+    private PermissionRequest pendingAudioPermissionRequest = null;
+    private String[] pendingAudioPermissionResources = null;
     private boolean pipReceiverRegistered = false;
     private boolean noisyReceiverRegistered = false;
     private long lastBackHandledAtMs = 0;
@@ -195,9 +197,10 @@ public class MainActivity extends BridgeActivity {
         // Permissão de microfone na abertura SÓ fora de TV: na Fire TV/
         // Android TV o diálogo na abertura (sem o usuário pedir voz)
         // trava a primeira tela no controle remoto. Na TV, a permissão
-        // é pedida quando a voz é acionada (getUserMedia no WebView
-        // dispara onPermissionRequest; o sistema pede RECORD_AUDIO
-        // nesse momento). Celular mantém o comportamento atual.
+        // é pedida quando a voz é acionada: onPermissionRequest guarda
+        // o pedido do WebView e chama requestPermissions do SO; só
+        // concede ao WebView depois da resposta. Celular mantém o
+        // comportamento atual e também ganha novo pedido após recusa.
         if (!isTelevisionDevice()
                 && ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             ActivityCompat.requestPermissions(this, new String[]{Manifest.permission.RECORD_AUDIO}, RECORD_AUDIO_REQUEST_CODE);
@@ -254,6 +257,25 @@ public class MainActivity extends BridgeActivity {
                             }
                             if (allowed.isEmpty()) {
                                 request.deny();
+                            } else if (allowed.contains(PermissionRequest.RESOURCE_AUDIO_CAPTURE)
+                                    && ContextCompat.checkSelfPermission(MainActivity.this,
+                                            Manifest.permission.RECORD_AUDIO)
+                                            != PackageManager.PERMISSION_GRANTED) {
+                                // Conceder só no WebView não concede no SO:
+                                // sem RECORD_AUDIO o Chromium falha calado,
+                                // sobretudo na TV (sem pedido no boot) e no
+                                // celular após recusa inicial. Guarda este
+                                // pedido e pergunta ao sistema agora, no
+                                // gesto de usar a voz.
+                                if (pendingAudioPermissionRequest != null) {
+                                    pendingAudioPermissionRequest.deny();
+                                }
+                                pendingAudioPermissionRequest = request;
+                                pendingAudioPermissionResources =
+                                        allowed.toArray(new String[0]);
+                                ActivityCompat.requestPermissions(MainActivity.this,
+                                        new String[]{Manifest.permission.RECORD_AUDIO},
+                                        RECORD_AUDIO_REQUEST_CODE);
                             } else {
                                 request.grant(allowed.toArray(new String[0]));
                             }
@@ -264,8 +286,21 @@ public class MainActivity extends BridgeActivity {
                 // Captura downloads no WebView (ex: APK de atualização) e delega para o navegador do Android
                 webView.setDownloadListener((url, userAgent, contentDisposition, mimetype, contentLength) -> {
                     try {
-                        android.content.Intent i = new android.content.Intent(android.content.Intent.ACTION_VIEW);
-                        i.setData(android.net.Uri.parse(url));
+                        // Vale pra todos os frames: iframe de terceiro não
+                        // pode disparar intent:/market:/tel:/APK externo.
+                        // Só download https de host nosso/Play Store sai.
+                        android.net.Uri uri = android.net.Uri.parse(url);
+                        String scheme = uri.getScheme();
+                        String host = uri.getHost();
+                        boolean trustedHost = "play-infinity.stream".equals(host)
+                                || "play.google.com".equals(host);
+                        if (!"https".equalsIgnoreCase(scheme) || !trustedHost
+                                || uri.getUserInfo() != null) {
+                            return;
+                        }
+                        android.content.Intent i = new android.content.Intent(
+                                android.content.Intent.ACTION_VIEW, uri);
+                        i.addCategory(android.content.Intent.CATEGORY_BROWSABLE);
                         startActivity(i);
                     } catch (Exception ignored) {}
                 });
@@ -333,6 +368,27 @@ public class MainActivity extends BridgeActivity {
         return model.startsWith("AFT") && model.length() > 3;
     }
 
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions,
+            int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode != RECORD_AUDIO_REQUEST_CODE
+                || pendingAudioPermissionRequest == null) {
+            return;
+        }
+        PermissionRequest request = pendingAudioPermissionRequest;
+        String[] resources = pendingAudioPermissionResources;
+        pendingAudioPermissionRequest = null;
+        pendingAudioPermissionResources = null;
+        boolean granted = grantResults.length > 0
+                && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+        if (granted && resources != null && resources.length > 0) {
+            request.grant(resources);
+        } else {
+            request.deny();
+        }
+    }
+
     private void handleAndroidBack() {
         if (!jsBackHandlerReady || bridge == null) {
             super.onBackPressed();
@@ -390,6 +446,11 @@ public class MainActivity extends BridgeActivity {
                 unregisterReceiver(audioNoisyReceiver);
             } catch (Exception ignored) {}
             noisyReceiverRegistered = false;
+        }
+        if (pendingAudioPermissionRequest != null) {
+            pendingAudioPermissionRequest.deny();
+            pendingAudioPermissionRequest = null;
+            pendingAudioPermissionResources = null;
         }
         jsBackHandlerReady = false;
         isVideoPlaying = false;

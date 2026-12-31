@@ -38,6 +38,23 @@ function positive(value: number | undefined): number {
  * já somando a barra preta daquele lado + a margem interna padrão.
  * Safe-area é somada no CSS (env()) por cima destes valores.
  */
+/**
+ * Alinha o botão à barra de progresso real (pedido do Near): borda
+ * direita no fim da barra e base logo acima da timeline. O fallback
+ * (barra preta pillarbox/letterbox) continua vencendo quando exige
+ * inset maior, pra o botão nunca invadir a parte preta do vídeo.
+ */
+export function alignSkipButtonToProgressBar(
+  fallback: SkipButtonInsets,
+  progress: { rightInsetPx: number; bottomInsetPx: number } | null,
+): SkipButtonInsets {
+  if (!progress || !(progress.rightInsetPx >= 0) || !(progress.bottomInsetPx >= 0)) return fallback;
+  return {
+    rightPx: Math.max(fallback.rightPx, Math.round(progress.rightInsetPx)),
+    bottomPx: Math.max(fallback.bottomPx, Math.round(progress.bottomInsetPx)),
+  };
+}
+
 export function skipButtonInsets(input: SkipButtonLayoutInput): SkipButtonInsets {
   const width = positive(input.containerWidth);
   const height = positive(input.containerHeight);

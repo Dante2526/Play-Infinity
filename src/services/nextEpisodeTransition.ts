@@ -386,6 +386,15 @@ export function shouldRearmDismissedCountdown(remainingSec: number | null, inCre
  * Card da skin suprimido de forma estável: countdown ativo, latch deste
  * episódio (countdown já assumiu/cancelado/dispensado), tela de fim ou
  * transição em andamento. Não depende do tick atual.
+ *
+ * Dois cards, um por situação (pedido do Near 2026-12-30): toggle
+ * "Auto Próx." LIGADO = só o card com barra de progresso/countdown do
+ * modal, o card estático da skin nunca aparece (nem cedo, na janela de
+ * créditos, antes da conta começar); DESLIGADO = só o card estático
+ * anunciando o próximo, sem countdown (shouldStartCountdown/ended já
+ * exigem a pref). Cancelar a conta com o toggle ligado não reabre o
+ * estático (latch); desligar o toggle limpa latch/dispensar no wiring
+ * e o estático assume.
  */
 export function shouldSuppressSkinNextPrompt(input: {
   countdownActive: boolean;
@@ -414,13 +423,15 @@ export function decideNextEpisodeInteraction(input: {
   endScreen?: boolean;
   transitioning?: boolean;
   guest?: boolean;
+  /** Toggle "Auto Próx." ligado (só série): suprime o card estático. */
+  autoplayNext?: boolean;
 }): {
   promptSuppressed: boolean;
   advanceBlocked: boolean;
   explicitNavBlocked: boolean;
 } {
   return {
-    promptSuppressed: Boolean(input.guest) || shouldSuppressSkinNextPrompt(input),
+    promptSuppressed: Boolean(input.guest || input.autoplayNext) || shouldSuppressSkinNextPrompt(input),
     advanceBlocked: Boolean(input.guest || input.transitioning),
     explicitNavBlocked: Boolean(input.guest),
   };

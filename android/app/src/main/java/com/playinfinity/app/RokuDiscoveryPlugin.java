@@ -111,7 +111,12 @@ public class RokuDiscoveryPlugin extends Plugin {
 
         new Thread(() -> {
             try {
-                String format = call.getString("format", "mp4");
+                if (!ip.matches("^(?:25[0-5]|2[0-4][0-9]|1?[0-9]{1,2})(?:\\.(?:25[0-5]|2[0-4][0-9]|1?[0-9]{1,2})){3}$")) {
+                    call.reject("Invalid Roku IP");
+                    return;
+                }
+                String format = java.net.URLEncoder.encode(
+                        call.getString("format", "mp4"), "UTF-8");
                 String encodedUrl = java.net.URLEncoder.encode(urlString, "UTF-8");
                 String[] endpoints = {
                     "/input/15985?t=v&videoFormat=" + format + "&u=" + encodedUrl, 
@@ -123,13 +128,15 @@ public class RokuDiscoveryPlugin extends Plugin {
                 for (String endpoint : endpoints) {
                     URL url = new URL("http://" + ip + ":8060" + endpoint);
                     HttpURLConnection conn = (HttpURLConnection) url.openConnection();
-                    conn.setRequestMethod("POST");
-                    conn.setConnectTimeout(3000);
-                    conn.setReadTimeout(3000);
-                    
-                    responseCode = conn.getResponseCode();
-                    Log.d(TAG, "Roku attempt " + endpoint + " -> " + responseCode);
-                    
+                    try {
+                        conn.setRequestMethod("POST");
+                        conn.setConnectTimeout(3000);
+                        conn.setReadTimeout(3000);
+                        responseCode = conn.getResponseCode();
+                        Log.d(TAG, "Roku attempt " + endpoint + " -> " + responseCode);
+                    } finally {
+                        conn.disconnect();
+                    }
                     if (responseCode == 200) {
                         break;
                     }

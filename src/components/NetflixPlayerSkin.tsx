@@ -67,7 +67,7 @@ import {
   type SkippableSegment,
 } from "../services/introSkip";
 import { SkinResumeCover } from "./player/SkinResumeCover";
-import { skipButtonInsets, type AspectRatioMode } from "./player/skipButtonLayout";
+import { alignSkipButtonToProgressBar, skipButtonInsets, type AspectRatioMode } from "./player/skipButtonLayout";
 import {
   checkOptimisticSeekWatchdog,
   createOptimisticSeek,
@@ -261,6 +261,10 @@ export interface NetflixPlayerSkinProps {
    * Ausente = skin lê/persiste sozinha via playerPrefs (standalone). */
   autoSkipIntro?: boolean;
   onAutoSkipIntroChange?: (enabled: boolean) => void;
+  /** Pref "reproduzir próximo episódio automaticamente" (playerPrefs).
+   * Ausente = skin lê/persiste sozinha via playerPrefs (standalone). */
+  autoplayNext?: boolean;
+  onAutoplayNextChange?: (enabled: boolean) => void;
   /** Aviso ao modal de pulo por segmento (notice/desfazer). O seek em si
    * é da skin (SEEK_ABSOLUTE pro end exato). */
   onSkipSegment?: (detail: {
@@ -369,6 +373,8 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   skipSegments = EMPTY_SKIP_SEGMENTS,
   autoSkipIntro,
   onAutoSkipIntroChange,
+  autoplayNext,
+  onAutoplayNextChange,
   onSkipSegment,
   onResumeIntent,
   onResumeTelemetry,
@@ -632,6 +638,39 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
       setPlayerStatus((p) => ({ ...p, currentTime: time }));
     },
   });
+
+  // Alinhamento do botão pular com a barra de progresso real: mede o
+  // fim da barra e o topo da timeline em relação à skin. Controles
+  // ocultos deslocam o bloco 16px (translate-y-4); compensa pra o
+  // botão não pular quando os controles somem/voltam. Sem barra
+  // (externo/mini/rotação) fica o fallback da barra preta.
+  const [progressBarInsets, setProgressBarInsets] = useState<{ rightInsetPx: number; bottomInsetPx: number } | null>(null);
+  useEffect(() => {
+    const measure = () => {
+      const root = skinRootRef.current;
+      const bar = progressBarRef.current;
+      if (!root || !bar || isEffectiveExternal || isMiniPlayer || isRotated) {
+        setProgressBarInsets((prev) => (prev === null ? prev : null));
+        return;
+      }
+      const rootRect = root.getBoundingClientRect();
+      const barRect = bar.getBoundingClientRect();
+      if (!rootRect.width || !barRect.width) return;
+      const next = {
+        rightInsetPx: Math.round(rootRect.right - barRect.right),
+        bottomInsetPx: Math.round(rootRect.bottom - barRect.top + 8 + (controlsVisible ? 0 : 16)),
+      };
+      setProgressBarInsets((prev) => (prev && prev.rightInsetPx === next.rightInsetPx && prev.bottomInsetPx === next.bottomInsetPx ? prev : next));
+    };
+    measure();
+    const timer = window.setTimeout(measure, 340);
+    const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(measure) : null;
+    if (observer && skinRootRef.current) observer.observe(skinRootRef.current);
+    if (observer && progressBarRef.current) observer.observe(progressBarRef.current);
+    window.addEventListener("resize", measure);
+    return () => { window.clearTimeout(timer); observer?.disconnect(); window.removeEventListener("resize", measure); };
+  }, [controlsVisible, isEffectiveExternal, isMiniPlayer, isRotated, skinSize.width, skinSize.height]);
+  const alignedSkipInsets = alignSkipButtonToProgressBar(skipInsets, progressBarInsets);
 
   // Frame REAL da prévia do scrub: pedido ao wrapper same-origin com
   // dwell por bucket de 10s (ver hooks/useScrubThumbnails). WatchPlay
@@ -964,6 +1003,16 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
       setLocalAutoSkipIntro(enabled);
     }
   }, [onAutoSkipIntroChange]);
+  const [localAutoplayNext, setLocalAutoplayNext] = useState<boolean>(() => loadPlayerPrefs().autoplayNext);
+  const autoplayNextEnabled = autoplayNext ?? localAutoplayNext;
+  const handleToggleAutoplayNext = useCallback(() => {
+    const next = !autoplayNextEnabled;
+    if (onAutoplayNextChange) onAutoplayNextChange(next);
+    else {
+      updatePlayerPrefs({ autoplayNext: next });
+      setLocalAutoplayNext(next);
+    }
+  }, [autoplayNextEnabled, onAutoplayNextChange]);
 
   // ---------------------------------------------------------------------
   // Confiabilidade da sincronização com o player real (dentro do iframe)
@@ -3385,6 +3434,18 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     onNextEpisodePromptDismissed?.();
   }, [onNextEpisodePromptDismissed]);
 
+  // Desligar o "Auto Próx." troca a situação: sai o countdown, entra o
+  // card estático. Um dispensar anterior (X no estático ou cancelar a
+  // conta) não pode segurar o estático depois da troca explícita de
+  // toggle — limpa só na virada ligado→desligado (dispensar com o
+  // toggle já desligado continua valendo até seek p/ trás).
+  const prevAutoplayNextRef = useRef(autoplayNextEnabled);
+  useEffect(() => {
+    const wasEnabled = prevAutoplayNextRef.current;
+    prevAutoplayNextRef.current = autoplayNextEnabled;
+    if (wasEnabled && !autoplayNextEnabled) setIsPromptDismissed(false);
+  }, [autoplayNextEnabled]);
+
   // Dispensado não é p/ sempre: seek p/ trás p/ longe do fim rearma o
   // card (o monitor abaixo retorna cedo com isPromptDismissed e nunca
   // rearmava — quem voltava p/ rever o fim perdia o "A seguir").
@@ -3406,10 +3467,15 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     if (isPromptDismissed || !hasValidDuration) return;
 
     if (isSeries && nextEpisode) {
-      // Card discreto bem mais cedo (sem countdown automático): janela
-      // adaptativa faltando ~2min ou no início real dos créditos
-      // (marcador). A fonte já está preparada/renovada pelo modal, então
-      // clique, tecla N ou comando de voz passam na hora.
+      // Card ESTÁTICO bem mais cedo (sem countdown): janela adaptativa
+      // faltando ~2min ou no início real dos créditos (marcador). Só
+      // aparece com o toggle "Auto Próx." DESLIGADO — ligado, quem
+      // anuncia é só o card com barra/countdown do modal (guarda no
+      // render + decideNextEpisodeInteraction). O estado continua
+      // acompanhando a janela p/ o estático assumir na hora se o
+      // usuário desligar o toggle já nos créditos. A fonte já está
+      // preparada/renovada pelo modal, então clique, tecla N ou
+      // comando de voz passam na hora.
       const isNearEnd = shouldShowNextEpisodePrompt({
         currentTime: displayCurrentTime,
         duration,
@@ -3829,7 +3895,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
         )}
 
         {/* LINHA DE AÇÕES INFERIORES: DISCRETA, ELEGANTE E PROPORCIONAL EM TELAS MÓVEIS E DESKTOP */}
-        <div className="w-full flex items-center justify-center gap-3 xs:gap-4 sm:gap-7 md:gap-11 text-white text-xs px-2">
+        <div className="w-full flex flex-wrap items-center justify-center gap-x-3 xs:gap-x-4 sm:gap-x-7 md:gap-x-11 gap-y-0 text-white text-xs px-2">
           {/* 1. Velocidade (Apenas em player integrado) */}
           {!isEffectiveExternal && canControlTransport && (
             <button
@@ -3905,6 +3971,49 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
               <span className="font-normal text-[11px] sm:text-xs whitespace-nowrap">
                 {nextEpisode?.isNextSeason ? "Próx. Temp." : "Próx. Ep."}
               </span>
+            </button>
+          )}
+
+          {/* 7. Autoplay do próximo episódio (Opção A — barra inferior):
+              mesmo contrato do botão 6 (fullscreen + série + quem
+              controla transporte + há próximo); guest da watch party
+              não vê, filme/último episódio não têm o que automatizar. */}
+          {isFullscreen && isSeries && canControlTransport && Boolean(nextEpisode) && (
+            <button
+              type="button"
+              role="switch"
+              aria-checked={autoplayNextEnabled}
+              onClick={(e) => {
+                e.stopPropagation();
+                handleToggleAutoplayNext();
+              }}
+              className={`flex items-center gap-1.5 min-h-[44px] px-2.5 py-1 rounded-full border transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 ${
+                autoplayNextEnabled
+                  ? "bg-[#E50914]/15 border-[#E50914]/65 text-white"
+                  : "bg-white/10 border-white/25 text-white/70 hover:text-white"
+              }`}
+              title={autoplayNextEnabled
+                ? "Próximo episódio automático: LIGADO"
+                : "Próximo episódio automático: DESLIGADO"}
+              aria-label="Reprodução automática do próximo episódio"
+            >
+              <span
+                aria-hidden="true"
+                className={`relative inline-flex items-center w-7 h-4 rounded-full transition-colors shrink-0 ${
+                  autoplayNextEnabled ? "bg-[#E50914]" : "bg-neutral-600"
+                }`}
+              >
+                <span
+                  className={`inline-flex items-center justify-center w-3 h-3 rounded-full bg-white shadow transform transition-transform ${
+                    autoplayNextEnabled ? "translate-x-3.5" : "translate-x-0.5"
+                  }`}
+                >
+                  <svg className="w-2 h-2 text-black" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                    <polygon points="6,4 20,12 6,20" />
+                  </svg>
+                </span>
+              </span>
+              <span className="font-medium text-[11px] sm:text-xs whitespace-nowrap">Auto Próx.</span>
             </button>
           )}
         </div>
@@ -4000,8 +4109,8 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
           title={`${skipSegmentLabel(activeSkipSegment.kind)} - Tecla S`}
           className="absolute z-40 pointer-events-auto min-h-[44px] px-6 py-3 rounded-none border-2 border-white bg-black/50 text-white text-[13px] sm:text-sm font-medium uppercase tracking-[0.18em] whitespace-nowrap hover:bg-white hover:text-black focus-visible:bg-white focus-visible:text-black transition-colors cursor-pointer animate-in fade-in slide-in-from-bottom-2 duration-200 motion-reduce:animate-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white focus-visible:ring-offset-2 focus-visible:ring-offset-black"
           style={{
-            right: `calc(${skipInsets.rightPx}px + env(safe-area-inset-right, 0px))`,
-            bottom: `calc(${skipInsets.bottomPx}px + env(safe-area-inset-bottom, 0px))`,
+            right: progressBarInsets ? `${alignedSkipInsets.rightPx}px` : `calc(${alignedSkipInsets.rightPx}px + env(safe-area-inset-right, 0px))`,
+            bottom: progressBarInsets ? `${alignedSkipInsets.bottomPx}px` : `calc(${alignedSkipInsets.bottomPx}px + env(safe-area-inset-bottom, 0px))`,
           }}
         >
           {skipSegmentLabel(activeSkipSegment.kind)}
@@ -4009,7 +4118,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
       )}
 
       <NextEpisodePrompt
-        showNextEpisodePrompt={canControlTransport && showNextEpisodePrompt && !nextEpisodePromptSuppressed}
+        showNextEpisodePrompt={canControlTransport && showNextEpisodePrompt && !nextEpisodePromptSuppressed && !(isSeries && autoplayNextEnabled)}
         isSeries={isSeries}
         isMovieContinuation={isMovieContinuation}
         nextEpisode={nextEpisode}

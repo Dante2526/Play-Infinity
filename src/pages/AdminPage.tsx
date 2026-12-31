@@ -91,23 +91,23 @@ export function AdminPage({ onBack }: AdminPageProps) {
         const { onAuthStateChanged } = await import("firebase/auth");
         if (cancelled) return;
 
-        let fired = false;
-        const unsub = onAuthStateChanged(auth, (user) => {
-          fired = true;
-          if (unsubscribeAuth) {
-            unsubscribeAuth();
-            unsubscribeAuth = null;
-          }
+        // Null de boot antes de authStateReady é transitório: não
+        // conclui "não é admin" nem desinscreve (senão a sessão
+        // restaurada logo depois nunca reabria o painel).
+        let authReadySettled = false;
+        let sawUser = false;
+        const applyAuth = (user: any) => {
           if (cancelled) return;
-
+          if (user) sawUser = true;
+          if (!user && !sawUser && !authReadySettled) return;
           const adminEmails = ["naylanmoreira350@gmail.com", "cbeth761@gmail.com"];
-
-          if (user && user.email && adminEmails.includes(user.email)) {
-            sessionStorage.setItem("adminEmail", user.email);
+          const email = user?.email?.trim().toLowerCase() || "";
+          if (user && adminEmails.includes(email)) {
+            sessionStorage.setItem("adminEmail", email);
             sessionStorage.setItem("adminSessionToken", user.uid);
             sessionStorage.setItem("isAdmin", "true");
             setIsAdmin(true);
-            registerAdminFcmToken(user.uid, user.email).catch(() => {});
+            registerAdminFcmToken(user.uid, email).catch(() => {});
           } else {
             sessionStorage.removeItem("adminSessionToken");
             sessionStorage.removeItem("adminEmail");
@@ -115,13 +115,17 @@ export function AdminPage({ onBack }: AdminPageProps) {
             setIsAdmin(false);
           }
           setIsCheckingAuth(false);
-        });
-
-        if (fired || cancelled) {
-          unsub();
+        };
+        const settle = () => {
+          authReadySettled = true;
+          applyAuth(auth.currentUser);
+        };
+        if (typeof (auth as any).authStateReady === "function") {
+          (auth as any).authStateReady().then(settle).catch(settle);
         } else {
-          unsubscribeAuth = unsub;
+          authReadySettled = true;
         }
+        unsubscribeAuth = onAuthStateChanged(auth, applyAuth);
       } catch (err) {
         if (cancelled) return;
         sessionStorage.removeItem("adminSessionToken");

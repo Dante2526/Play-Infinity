@@ -2,7 +2,7 @@ import React, { useState } from "react";
 import { Check, DollarSign, Key, Loader2, Percent, Plus, Timer, X } from "lucide-react";
 import { doc, arrayUnion, getDoc } from "firebase/firestore";
 import { updateAdminUserDocs } from "../../services/adminUsersService";
-import { getAuth, signInWithEmailAndPassword, updateEmail, updatePassword } from "firebase/auth";
+import { getAuth, initializeAuth, inMemoryPersistence, signInWithEmailAndPassword, updateEmail, updatePassword } from "firebase/auth";
 import { initializeApp, deleteApp } from "firebase/app";
 import { db, firebaseConfig } from "../../services/firebase";
 import { getFriendlyErrorMessage } from "../../utils/errorTranslator";
@@ -376,7 +376,10 @@ export function useAdminEditUser({ onUsersChanged, onActionSuccessToast, onActio
         try {
           const tempAppName = `editAuth_${Date.now()}`;
           tempApp = initializeApp(firebaseConfig, tempAppName);
-          const tempAuth = getAuth(tempApp);
+          const tempAuth = (() => {
+        try { return initializeAuth(tempApp, { persistence: inMemoryPersistence }); }
+        catch { return getAuth(tempApp); }
+      })();
 
           const userCred = await signInWithEmailAndPassword(tempAuth, editingUser.email, oldPass);
           
