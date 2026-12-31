@@ -142,7 +142,7 @@ test('Continue: fileira marcada e desvio aplicado ancorado (arrastado manda)', (
   const remote = read('src/components/VirtualRemote.tsx');
   assert.match(remote, /querySelector<HTMLElement>\('\[data-continue-watching-row="true"\]'\)/);
   assert.match(remote, /computeContinueAvoidanceLift\(\{/);
-  assert.match(remote, /if \(position\) \{\s*setAvoidLift\(0\)/);
+  assert.match(remote, /if \(position \|\| isSuppressed\) \{\s*setAvoidLift\(0\)/);
   assert.match(remote, /bottom: `\$\{baseBottomPx \+ avoidLift\}px`/);
 });
 

@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback } from "react";
 import { adminFetch } from "../services/adminApi";
-import { filterVisibleDeployRuns, pickLatestDeployRun } from "../utils/deployRuns";
+import { filterVisibleDeployRuns, groupUpdateRuns, pickLatestDeployRun, type UpdateStageState } from "../utils/deployRuns";
 import { ConfirmModal } from "./ConfirmModal";
 import {
   Server,
@@ -205,6 +205,15 @@ function getWorkflowBadge(name?: string) {
   };
 }
 
+const STAGE_STATE_TEXT: Record<UpdateStageState, string> = {
+  success: "pronto",
+  failure: "falhou",
+  running: "rodando agora",
+  queued: "na fila",
+  waiting: "aguardando começar",
+  unknown: "sem registro nesta lista",
+};
+
 export function AdminDeployMonitor() {
   const githubRepo = "Dante2526/Play-Infinity";
 
@@ -276,10 +285,10 @@ export function AdminDeployMonitor() {
     }
   };
 
-  const isDeployRunning = (() => {
-    const active = pickLatestDeployRun(githubData?.runs || []);
-    return active?.status === "in_progress" || active?.status === "queued";
-  })();
+  // Um card só por atualização: roda enquanto QUALQUER etapa do commit
+  // mais novo estiver ativa (deploy, smoke, Drive, Android) — não só o
+  // deploy, senão o smoke rodava com refresh lento e amarelo separado.
+  const isDeployRunning = groupUpdateRuns(githubData?.runs || [])[0]?.overall === "running";
 
   // Ticker de 1 segundo para atualizar o cronômetro e a barra de progresso em tempo real quando houver deploy em andamento
   useEffect(() => {
@@ -465,13 +474,17 @@ export function AdminDeployMonitor() {
   // Android pulado pela trava nem aparece (servidor já filtra; aqui é
   // a mesma regra de novo, pra cache/servidor antigo não ressuscitar).
   const visibleRuns: GitHubRun[] = filterVisibleDeployRuns(githubData?.runs || []);
-  const latestRun = pickLatestDeployRun(visibleRuns);
-  const historyRuns = visibleRuns.filter((run) => run.id !== latestRun?.id).slice(0, 4);
+  const updateGroups = groupUpdateRuns(visibleRuns, currentTime);
+  const latestGroup = updateGroups[0] || null;
+  const latestRun = latestGroup?.deployRun || pickLatestDeployRun(visibleRuns);
+  const historyGroups = updateGroups.slice(1, 5);
   const isDeployActive = latestRun?.status === "in_progress" || latestRun?.status === "queued";
+  const isUpdateActive = latestGroup?.overall === "running";
+  const currentStage = latestGroup?.stages.find((st) => st.state === "running" || st.state === "queued" || st.state === "waiting");
 
   // Cálculo de duração decorrida ao vivo
-  const liveElapsedSeconds = latestRun && isDeployActive
-    ? Math.max(0, Math.floor((currentTime - new Date(latestRun.created_at).getTime()) / 1000))
+  const liveElapsedSeconds = latestRun && isUpdateActive
+    ? Math.max(0, Math.floor((currentTime - Math.min(...(latestGroup?.runs || [latestRun]).map((r) => new Date(r.created_at).getTime()))) / 1000))
     : (latestRun?.durationSeconds || 0);
 
   // Média de duração calculada de builds anteriores ou padrão de 85s
@@ -630,19 +643,19 @@ export function AdminDeployMonitor() {
         ) : latestRun ? (
           <div className="space-y-6">
             <div className={`p-6 rounded-[24px] border transition-all ${
-              latestRun.status === "in_progress" || latestRun.status === "queued"
+              isUpdateActive
                 ? "bg-amber-500/10 border-amber-500/30 shadow-[0_0_25px_rgba(245,158,11,0.1)]"
-                : latestRun.conclusion === "success"
+                : latestGroup?.overall === "success"
                 ? "bg-emerald-500/10 border-emerald-500/30 shadow-[0_0_25px_rgba(16,185,129,0.1)]"
                 : "bg-red-500/10 border-red-500/30 shadow-[0_0_25px_rgba(239,68,68,0.1)]"
             }`}>
               <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pb-4 border-b border-white/10">
                 <div className="flex items-center gap-3">
-                  {latestRun.status === "in_progress" || latestRun.status === "queued" ? (
+                  {isUpdateActive ? (
                     <div className="p-2.5 bg-amber-500 text-black rounded-xl">
                       <RotateCw className="w-5 h-5 motion-safe:animate-spin" />
                     </div>
-                  ) : latestRun.conclusion === "success" ? (
+                  ) : latestGroup?.overall === "success" ? (
                     <div className="p-2.5 bg-emerald-500 text-white rounded-xl shadow-lg shadow-emerald-500/30">
                       <CheckCircle2 className="w-5 h-5" />
                     </div>
@@ -655,7 +668,7 @@ export function AdminDeployMonitor() {
                   <div>
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="text-xs uppercase tracking-wider font-extrabold text-white/50">
-                        Status do Deploy Atual
+                        Atualização atual
                       </span>
                       <span className="w-1.5 h-1.5 rounded-full bg-white/30 shrink-0"></span>
                       <span className="text-xs text-white/70 font-mono shrink-0">
@@ -673,17 +686,16 @@ export function AdminDeployMonitor() {
                     </div>
 
                     <div className="text-xl sm:text-2xl font-black text-white flex items-center gap-2 mt-0.5">
-                      {latestRun.status === "in_progress" ? (
-                        <span className="text-amber-400 flex items-center gap-2">
-                          <span className="w-3 h-3 rounded-full bg-amber-400 motion-safe:animate-ping"></span>
-                          🟡 Executando Deploy no Servidor Oracle...
+                      {isUpdateActive ? (
+                        <span className="text-amber-400">
+                          Atualizando…{currentStage ? ` ${currentStage.label.split(" — ")[0].toLowerCase()}` : ""}
                         </span>
-                      ) : latestRun.status === "queued" ? (
-                        <span className="text-amber-300">🟡 Deploy na fila do GitHub...</span>
-                      ) : latestRun.conclusion === "success" ? (
-                        <span className="text-emerald-400">🟢 Sucesso (Deploy Ativo)</span>
+                      ) : latestGroup?.smokeFailedAfterDeploy ? (
+                        <span className="text-emerald-400">Atualização no ar — smoke falhou</span>
+                      ) : latestGroup?.overall === "success" ? (
+                        <span className="text-emerald-400">Atualização no ar</span>
                       ) : (
-                        <span className="text-red-400">🔴 Falha no Deploy</span>
+                        <span className="text-red-400">Falha na atualização</span>
                       )}
                     </div>
                   </div>
@@ -719,14 +731,11 @@ export function AdminDeployMonitor() {
                 <div className="p-3 bg-black/20 rounded-xl border border-white/5">
                   <span className="text-white/40 block mb-1 flex items-center gap-1">
                     <RotateCw className="w-3 h-3 text-blue-400" />
-                    {isDeployActive ? "Tempo Decorrido" : "Tempo de Execução"}
+                    {isUpdateActive ? "Tempo Decorrido" : "Tempo de Execução"}
                   </span>
                   <span className="text-white font-bold text-sm">
-                    {isDeployActive ? (
-                      <span className="text-amber-400 flex items-center gap-1.5 font-mono">
-                        <span className="w-2 h-2 rounded-full bg-amber-400 motion-safe:animate-ping"></span>
-                        {formatDuration(liveElapsedSeconds)}
-                      </span>
+                    {isUpdateActive ? (
+                      <span className="text-amber-400 font-mono">{formatDuration(liveElapsedSeconds)}</span>
                     ) : (
                       formatDuration(latestRun.durationSeconds)
                     )}
@@ -751,18 +760,51 @@ export function AdminDeployMonitor() {
                     Hash Commit
                   </span>
                   <span className="text-white font-bold text-sm font-mono">
-                    {latestRun.head_sha}
+                    {latestRun.head_sha.slice(0, 7)}
                   </span>
                 </div>
               </div>
 
+              {/* Etapas da MESMA atualização, dentro do card único */}
+              {latestGroup && latestGroup.stages.length > 0 && (
+                <div className="mt-4 p-4 bg-black/25 rounded-2xl border border-white/5">
+                  <span className="text-[10px] uppercase tracking-wider font-extrabold text-white/40 block mb-2.5">
+                    Etapas desta atualização
+                  </span>
+                  <ul className="space-y-2">
+                    {latestGroup.stages.map((stage) => (
+                      <li key={stage.kind} className="flex items-center gap-2.5 text-xs sm:text-sm min-w-0">
+                        {stage.state === "success" ? (
+                          <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                        ) : stage.state === "failure" ? (
+                          <XCircle className="w-4 h-4 text-red-400 shrink-0" />
+                        ) : stage.state === "running" || stage.state === "queued" || stage.state === "waiting" ? (
+                          <Clock className="w-4 h-4 text-amber-400 shrink-0" />
+                        ) : (
+                          <Info className="w-4 h-4 text-white/30 shrink-0" />
+                        )}
+                        <span className="text-white/85 font-medium truncate">{stage.label}</span>
+                        <span className={`ml-auto shrink-0 font-semibold ${stage.state === "success" ? "text-emerald-400" : stage.state === "failure" ? "text-red-400" : stage.state === "unknown" ? "text-white/35" : "text-amber-400"}`}>
+                          {STAGE_STATE_TEXT[stage.state]}
+                        </span>
+                        {stage.run && (
+                          <a href={stage.run.html_url} target="_blank" rel="noopener noreferrer" className="shrink-0 text-white/40 hover:text-white" title={`Logs: ${stage.label}`}>
+                            <ExternalLink className="w-3.5 h-3.5" />
+                          </a>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
               {/* Painel ao Vivo de Progresso e Tempo Restante (quando deploy estiver em andamento) */}
               {isDeployActive && (
-                <div className="mt-4 p-4 sm:p-5 bg-gradient-to-r from-amber-500/15 via-orange-500/10 to-amber-500/15 border border-amber-500/30 rounded-2xl space-y-3.5 animate-fade-in shadow-[0_0_30px_rgba(245,158,11,0.08)]">
+                <div className="mt-4 p-4 sm:p-5 bg-black/25 border border-white/10 rounded-2xl space-y-3.5 animate-fade-in">
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                     <div className="flex items-center gap-2.5">
                       <div className="p-2 bg-amber-500/20 text-amber-400 rounded-lg">
-                        <RotateCw className="w-4 h-4 motion-safe:animate-spin" />
+                        <Clock className="w-4 h-4" />
                       </div>
                       <div>
                         <span className="text-[10px] uppercase tracking-wider font-extrabold text-amber-400/90 block">
@@ -783,7 +825,7 @@ export function AdminDeployMonitor() {
                         </strong>
                       </div>
                       <div className="px-3 py-1.5 bg-amber-500/20 text-amber-300 rounded-xl border border-amber-500/30 font-bold font-mono text-xs flex items-center gap-1.5">
-                        <span className="w-2 h-2 rounded-full bg-amber-400 motion-safe:animate-pulse"></span>
+                        <span className="w-2 h-2 rounded-full bg-amber-400"></span>
                         {liveProgressPercent}%
                       </div>
                     </div>
@@ -823,7 +865,7 @@ export function AdminDeployMonitor() {
                                 isDone
                                   ? "bg-emerald-500/10 border-emerald-500/30 text-emerald-300"
                                   : isRunning
-                                  ? "bg-amber-500/20 border-amber-500/50 text-amber-300 motion-safe:animate-pulse font-bold shadow-[0_0_10px_rgba(245,158,11,0.2)]"
+                                  ? "bg-amber-500/20 border-amber-500/50 text-amber-300 font-bold"
                                   : isFailed
                                   ? "bg-red-500/20 border-red-500/40 text-red-300 font-bold"
                                   : "bg-white/[0.03] border-white/5 text-white/40"
@@ -832,7 +874,7 @@ export function AdminDeployMonitor() {
                               {isDone ? (
                                 <CheckCircle2 className="w-3 h-3 text-emerald-400 shrink-0" />
                               ) : isRunning ? (
-                                <RotateCw className="w-3 h-3 text-amber-400 motion-safe:animate-spin shrink-0" />
+                                <Clock className="w-3 h-3 text-amber-400 shrink-0" />
                               ) : isFailed ? (
                                 <XCircle className="w-3 h-3 text-red-400 shrink-0" />
                               ) : (
@@ -912,11 +954,11 @@ export function AdminDeployMonitor() {
               })()}
 
               {/* Alerta de Erro com Passo Específico */}
-              {latestRun.conclusion === "failure" && (
+              {(latestGroup?.overall === "failure" || latestGroup?.smokeFailedAfterDeploy) && (
                 <div className="mt-4 p-4 bg-red-950/60 border border-red-500/40 rounded-xl text-xs space-y-2">
                   <div className="flex items-center gap-2 text-red-300 font-bold text-sm">
                     <AlertTriangle className="w-4 h-4 text-red-400 shrink-0" />
-                    Detalhes da Falha na Execução
+                    {latestGroup?.smokeFailedAfterDeploy ? "Smoke falhou (site novo segue no ar)" : "Detalhes da Falha na Execução"}
                   </div>
                   <p className="text-red-200/80">
                     {githubData?.latestFailedJobStep || "Ocorreu um erro durante uma das etapas do workflow (SSH, npm install, build ou reinicialização do PM2)."}
@@ -932,62 +974,50 @@ export function AdminDeployMonitor() {
             <div>
               <h4 className="text-sm font-bold text-white/80 mb-3 flex items-center gap-2">
                 <Clock className="w-4 h-4 text-orange-400" />
-                Histórico Recente de Deploys
+                Histórico Recente de Atualizações
               </h4>
 
               <div className="space-y-2">
-                {historyRuns.map((run) => (
+                {historyGroups.map((group) => {
+                  const run = group.deployRun || group.runs[0];
+                  return (
                   <div
-                    key={run.id}
+                    key={group.sha}
                     className="p-3.5 bg-white/[0.02] hover:bg-white/[0.05] border border-white/5 rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs transition-colors"
                   >
-                    <div className="flex items-center gap-3">
-                      {run.conclusion === "success" ? (
+                    <div className="flex items-center gap-3 min-w-0">
+                      {group.overall === "success" ? (
                         <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
-                      ) : run.conclusion === "failure" ? (
+                      ) : group.overall === "failure" ? (
                         <XCircle className="w-4 h-4 text-red-400 shrink-0" />
-                      ) : run.conclusion === "cancelled" || run.conclusion === "skipped" ? (
-                        <XCircle className="w-4 h-4 text-neutral-500 shrink-0" />
                       ) : (
-                        <RotateCw className="w-4 h-4 text-amber-400 motion-safe:animate-spin shrink-0" />
+                        <Clock className="w-4 h-4 text-amber-400 shrink-0" />
                       )}
-
                       <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-2 flex-wrap">
-                          {(() => {
-                            const badge = getWorkflowBadge(run.name);
-                            return (
-                              <span className={`px-2 py-0.5 rounded-md text-[10px] font-bold border flex items-center gap-1.5 shrink-0 ${badge.className}`}>
-                                <span className={`w-1.5 h-1.5 rounded-full ${badge.dotClass}`}></span>
-                                {badge.label}
-                              </span>
-                            );
-                          })()}
-                          <span className="text-white font-medium truncate">
-                            {parseCommitMessage(run.commit.message).title}
-                          </span>
-                        </div>
-                        <div className="text-white/40 text-[11px] flex items-center gap-2 mt-0.5">
+                        <span className="text-white font-medium truncate block">
+                          {parseCommitMessage(run.commit.message).title}
+                        </span>
+                        <div className="text-white/40 text-[11px] flex items-center gap-2 mt-0.5 flex-wrap">
                           <span>{formatDateTime(run.created_at)}</span>
                           <span>•</span>
-                          <span>{run.actor.login}</span>
+                          <span className="font-mono text-orange-400/70">{group.sha.slice(0, 7)}</span>
                           <span>•</span>
-                          <span className="font-mono text-orange-400/70">{run.head_sha.slice(0, 7)}</span>
+                          <span>{group.stages.map((st) => `${st.label.split(" — ")[0]}: ${STAGE_STATE_TEXT[st.state]}`).join(" · ")}</span>
                         </div>
                       </div>
                     </div>
-
                     <a
                       href={run.html_url}
                       target="_blank"
                       rel="noopener noreferrer"
-                      className="text-orange-400 hover:text-orange-300 font-medium flex items-center gap-1 self-start sm:self-center text-[11px]"
+                      className="text-orange-400 hover:text-orange-300 font-medium flex items-center gap-1 self-start sm:self-center text-[11px] shrink-0"
                     >
                       Detalhes
                       <ChevronRight className="w-3 h-3" />
                     </a>
                   </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
           </div>

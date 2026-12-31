@@ -10,6 +10,10 @@
  */
 
 export interface DeployRunLike {
+  id?: number | null;
+  head_sha?: string | null;
+  created_at?: string | null;
+  updated_at?: string | null;
   name?: string | null;
   status?: string | null;
   conclusion?: string | null;
@@ -36,7 +40,8 @@ export function isAndroidWorkflow(name?: string | null): boolean {
 
 export function isDeployWorkflow(name?: string | null): boolean {
   const lower = (name || "").toLowerCase();
-  return lower.includes("oracle") || lower.includes("vps") || lower.includes("deploy");
+  if (lower.includes("catálogos") || lower.includes("catalogos")) return false;
+  return lower.includes("deploy");
 }
 
 /**
@@ -81,4 +86,122 @@ export function filterVisibleDeployRuns<T extends DeployRunLike>(runs: T[]): T[]
 export function pickLatestDeployRun<T extends DeployRunLike>(runs: T[]): T | null {
   const visible = filterVisibleDeployRuns(runs);
   return visible.find((r) => isDeployWorkflow(r.name)) || visible[0] || null;
+}
+
+/**
+ * Card único de atualização (pedido do Near, 31/12/2026): os workflows
+ * do MESMO commit (deploy no GitHub/VPS, smoke, Drive, Android real)
+ * são etapas de uma atualização só — um card, um estado geral, um
+ * amarelo. Antes cada workflow virava linha própria no histórico e o
+ * painel "carregava amarelo" várias vezes pro mesmo envio.
+ */
+export type UpdateStageKind = "deploy" | "smoke" | "drive" | "android" | "other";
+export type UpdateStageState = "success" | "failure" | "running" | "queued" | "waiting" | "unknown";
+
+export interface UpdateStage<T extends DeployRunLike = DeployRunLike> {
+  kind: UpdateStageKind;
+  label: string;
+  state: UpdateStageState;
+  run: T | null;
+}
+
+export interface UpdateGroup<T extends DeployRunLike = DeployRunLike> {
+  sha: string;
+  runs: T[];
+  deployRun: T | null;
+  stages: UpdateStage<T>[];
+  /** running = alguma etapa ativa ou smoke ainda esperado; failure =
+   * deploy (ou etapa) falhou; success = deploy ok e nada pendente. */
+  overall: "running" | "success" | "failure";
+  /** Deploy no ar mas smoke falhou: alerta, sem fingir que caiu. */
+  smokeFailedAfterDeploy: boolean;
+}
+
+export function classifyWorkflowKind(name?: string | null): UpdateStageKind {
+  const lower = (name || "").toLowerCase();
+  if (lower.includes("smoke")) return "smoke";
+  if (isAndroidWorkflow(lower)) return "android";
+  if (lower.includes("drive") || lower.includes("sincronizar código")) return "drive";
+  // Catálogos SQLite roda NA VPS mas não é deploy da atualização.
+  if (lower.includes("catálogos") || lower.includes("catalogos")) return "other";
+  if (lower.includes("deploy")) return "deploy";
+  return "other";
+}
+
+const STAGE_LABELS: Record<UpdateStageKind, string> = {
+  deploy: "GitHub — testes, build e envio pra VPS",
+  smoke: "Smoke — conferência rápida do site no ar",
+  drive: "Cópia do código pro Google Drive",
+  android: "Build Android (APK/AAB)",
+  other: "Outra etapa",
+};
+
+function stageState(run: DeployRunLike): UpdateStageState {
+  if (run.status === "in_progress") return "running";
+  if (run.status === "queued") return "queued";
+  if (run.conclusion === "success") return "success";
+  if (run.conclusion === "failure" || run.conclusion === "cancelled") return "failure";
+  return "unknown";
+}
+
+/** Smoke nasce do deploy concluído; sem registro logo depois é espera,
+ * muito depois é só ausência na lista (não inventa pendência eterna). */
+export const SMOKE_WAIT_WINDOW_MS = 10 * 60 * 1000;
+
+export function groupUpdateRuns<T extends DeployRunLike & { head_sha?: string | null; created_at?: string | null; updated_at?: string | null }>(
+  runs: T[],
+  nowMs: number = Date.now(),
+): UpdateGroup<T>[] {
+  const visible = filterVisibleDeployRuns(runs || []);
+  const bySha = new Map<string, T[]>();
+  for (const run of visible) {
+    const sha = (run.head_sha || "").trim() || `sem-sha-${run.name || "run"}`;
+    const list = bySha.get(sha) || [];
+    list.push(run);
+    bySha.set(sha, list);
+  }
+  const groups: UpdateGroup<T>[] = [];
+  for (const [sha, groupRuns] of bySha) {
+    const byKind = new Map<UpdateStageKind, T>();
+    for (const run of groupRuns) {
+      const kind = classifyWorkflowKind(run.name);
+      if (!byKind.has(kind)) byKind.set(kind, run);
+    }
+    const deployRun = byKind.get("deploy") || null;
+    const stages: UpdateStage<T>[] = [];
+    const order: UpdateStageKind[] = ["deploy", "smoke", "drive", "android", "other"];
+    for (const kind of order) {
+      const run = byKind.get(kind) || null;
+      if (run) {
+        stages.push({ kind, label: kind === "other" ? (run.name || STAGE_LABELS.other) : STAGE_LABELS[kind], state: stageState(run), run });
+      } else if (kind === "smoke" && deployRun?.status === "completed" && deployRun.conclusion === "success") {
+        const finishedMs = Date.parse(deployRun.updated_at || deployRun.created_at || "");
+        const waiting = Number.isFinite(finishedMs) && nowMs - finishedMs < SMOKE_WAIT_WINDOW_MS;
+        stages.push({ kind, label: STAGE_LABELS.smoke, state: waiting ? "waiting" : "unknown", run: null });
+      }
+    }
+    const deployState = deployRun ? stageState(deployRun) : null;
+    const smokeStage = stages.find((s) => s.kind === "smoke");
+    const smokeFailedAfterDeploy = deployState === "success" && smokeStage?.state === "failure";
+    const anyActive = stages.some((s) => s.state === "running" || s.state === "queued" || s.state === "waiting");
+    // Smoke falhando com deploy no ar é alerta dentro do card, não
+    // "atualização falhou": o site novo já está servindo.
+    const anyFailure = stages.some((s) => s.state === "failure" && !(s.kind === "smoke" && deployState === "success"));
+    groups.push({
+      sha,
+      runs: groupRuns,
+      deployRun,
+      stages,
+      overall: anyActive ? "running" : anyFailure ? "failure" : "success",
+      smokeFailedAfterDeploy,
+    });
+  }
+  // Grupo da atualização mais recente primeiro (deploy manda; sem deploy,
+  // o run mais novo do grupo).
+  const groupTime = (g: UpdateGroup<T>) => Math.max(...g.runs.map((r) => Date.parse(r.created_at || "") || 0));
+  return groups.sort((a, b) => {
+    const aDeploy = a.deployRun ? Date.parse(a.deployRun.created_at || "") || 0 : 0;
+    const bDeploy = b.deployRun ? Date.parse(b.deployRun.created_at || "") || 0 : 0;
+    return (bDeploy || groupTime(b)) - (aDeploy || groupTime(a));
+  });
 }

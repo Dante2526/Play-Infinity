@@ -63,6 +63,6 @@ test("servidor filtra e cliente reaplica a regra", () => {
   assert.ok(server.includes("filterVisibleDeployRuns(allRuns)"));
   const client = read("src/components/AdminDeployMonitor.tsx");
   assert.ok(client.includes("pickLatestDeployRun(visibleRuns)"));
-  assert.ok(client.includes("historyRuns.map"));
+  assert.ok(client.includes("historyGroups.map"));
   assert.ok(!client.includes("runs.slice(1, 5)"));
 });

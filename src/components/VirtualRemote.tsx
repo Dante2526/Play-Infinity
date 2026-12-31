@@ -55,6 +55,8 @@ export function VirtualRemote({ isHidden }: { isHidden?: boolean }) {
     );
   });
 
+  const isSuppressed = Boolean(isHidden || isFullscreen || isPlayerActive);
+
   useEffect(() => {
     const handleFullscreenChange = () => {
       setIsFullscreen(isNativeFullscreenActive());
@@ -66,10 +68,10 @@ export function VirtualRemote({ isHidden }: { isHidden?: boolean }) {
       }
     };
 
-    window.addEventListener('fullscreenchange', handleFullscreenChange);
-    window.addEventListener('webkitfullscreenchange', handleFullscreenChange);
-    window.addEventListener('mozfullscreenchange', handleFullscreenChange);
-    window.addEventListener('MSFullscreenChange', handleFullscreenChange);
+    document.addEventListener('fullscreenchange', handleFullscreenChange);
+    document.addEventListener('webkitfullscreenchange', handleFullscreenChange);
+    document.addEventListener('mozfullscreenchange', handleFullscreenChange);
+    document.addEventListener('MSFullscreenChange', handleFullscreenChange);
     window.addEventListener('playinfinity:player_state', handlePlayerState);
 
     // Sem MutationObserver no documento inteiro (toda mutação do app
@@ -84,10 +86,10 @@ export function VirtualRemote({ isHidden }: { isHidden?: boolean }) {
     bodyObserver.observe(document.body, { attributes: true, attributeFilter: ['class'] });
 
     return () => {
-      window.removeEventListener('fullscreenchange', handleFullscreenChange);
-      window.removeEventListener('webkitfullscreenchange', handleFullscreenChange);
-      window.removeEventListener('mozfullscreenchange', handleFullscreenChange);
-      window.removeEventListener('MSFullscreenChange', handleFullscreenChange);
+      document.removeEventListener('fullscreenchange', handleFullscreenChange);
+      document.removeEventListener('webkitfullscreenchange', handleFullscreenChange);
+      document.removeEventListener('mozfullscreenchange', handleFullscreenChange);
+      document.removeEventListener('MSFullscreenChange', handleFullscreenChange);
       window.removeEventListener('playinfinity:player_state', handlePlayerState);
       bodyObserver.disconnect();
     };
@@ -147,7 +149,7 @@ export function VirtualRemote({ isHidden }: { isHidden?: boolean }) {
     ? (typeof window !== 'undefined' && window.innerWidth >= 640 ? 80 : 112)
     : (typeof window !== 'undefined' && window.innerWidth >= 640 ? 96 : 128);
   useEffect(() => {
-    if (position) {
+    if (position || isSuppressed) {
       setAvoidLift(0);
       return;
     }
@@ -200,12 +202,14 @@ export function VirtualRemote({ isHidden }: { isHidden?: boolean }) {
       window.removeEventListener('orientationchange', schedule);
       bodyObserver?.disconnect();
     };
-  }, [isOpen, position, side]);
+  }, [isOpen, position, side, isSuppressed]);
 
   // Sincroniza interação do mouse para que nunca existam dois focos na tela
   useEffect(() => {
-    if (!isOpen) {
-      // Se fechar, garante que remove o foco atual
+    if (!isOpen || isSuppressed) {
+      // Fechado ou oculto (player/fullscreen): sem listener e sem
+      // marca de foco vazando pro player.
+      currentFocusedRef.current = null;
       document.querySelectorAll('[data-tv-focused="true"]').forEach(prev => {
         prev.removeAttribute('data-tv-focused');
         prev.classList.remove('tv-focused');
@@ -246,7 +250,7 @@ export function VirtualRemote({ isHidden }: { isHidden?: boolean }) {
     return () => {
       document.removeEventListener('pointerdown', handleDocumentPointerDown, true);
     };
-  }, [isOpen]);
+  }, [isOpen, isSuppressed]);
 
   // Arrastar o controle remoto pela tela
   useEffect(() => {
@@ -576,7 +580,7 @@ export function VirtualRemote({ isHidden }: { isHidden?: boolean }) {
 
   // Suporte aos botões do teclado físico também quando o controle estiver aberto
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen || isSuppressed) return;
 
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.ctrlKey || e.metaKey || e.altKey) return;
@@ -633,7 +637,7 @@ export function VirtualRemote({ isHidden }: { isHidden?: boolean }) {
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen]);
+  }, [isOpen, isSuppressed]);
 
   if (isHidden || isFullscreen || isPlayerActive) return null;
 
