@@ -68,6 +68,8 @@ jobs:
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
+        with:
+        fetch-depth: 0
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -179,11 +181,15 @@ jobs:
           fi
           # Guard anti-APK-velho: se a main avançou durante o build, este
           # run não publica por cima do novo; o run do commit novo publica.
-          git fetch --no-tags --depth=1 origin "${GITHUB_REF_NAME}" || true
+          git fetch --no-tags origin "${GITHUB_REF_NAME}" || true
           REMOTE_SHA="$(git rev-parse "origin/${GITHUB_REF_NAME}" 2>/dev/null || echo '')"
           if [ -n "$REMOTE_SHA" ] && [ "$REMOTE_SHA" != "$GITHUB_SHA" ]; then
-            echo "::warning::A branch ${GITHUB_REF_NAME} avançou (${REMOTE_SHA}) durante o build deste commit (${GITHUB_SHA}); não publicando APK velho. O run do commit novo publica."
-            exit 0
+            NEEDED="$(env -u GITHUB_OUTPUT node scripts/android-build-needed.cjs --event push --before "$GITHUB_SHA" --after "$REMOTE_SHA" | sed -n 's/^needed=//p')"
+            if [ "$NEEDED" = "true" ]; then
+              echo "::warning::A branch ${GITHUB_REF_NAME} avançou (${REMOTE_SHA}) com mudança nativa durante o build deste commit (${GITHUB_SHA}); não publicando APK velho. O run do commit novo publica."
+              exit 0
+            fi
+            echo "::notice::A branch ${GITHUB_REF_NAME} avançou (${REMOTE_SHA}) só com mudança web/servidor durante o build deste commit (${GITHUB_SHA}); publicando este APK."
           fi
           mkdir -p ~/.ssh
           chmod 700 ~/.ssh

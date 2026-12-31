@@ -113,15 +113,20 @@ jobs:
           CATALOG="$2"
           APP_ROOT="/home/ubuntu/play-infinity"
           mkdir -p "$APP_ROOT/data"
+          cleanup_sqlite_tmp() {
+            rm -f "$APP_ROOT"/data/.*.tmp
+          }
+          trap cleanup_sqlite_tmp EXIT
 
           install_gz() {
             local db_name="$1"
             local src="/tmp/${STAMP}-${db_name}.gz"
+            local tmp="$APP_ROOT/data/.${STAMP}-${db_name}.tmp"
             if [[ -f "$src" ]]; then
-              gunzip -c "$src" > "/tmp/${STAMP}-${db_name}"
+              gunzip -c "$src" > "$tmp"
               rm -f "$src"
-              sudo mv -f "/tmp/${STAMP}-${db_name}" "$APP_ROOT/data/${db_name}"
-              sudo chmod 644 "$APP_ROOT/data/${db_name}"
+              chmod 644 "$tmp"
+              sudo mv -f "$tmp" "$APP_ROOT/data/${db_name}"
               echo "Instalado: $APP_ROOT/data/${db_name}"
               ls -lh "$APP_ROOT/data/${db_name}"
             fi
@@ -154,9 +159,11 @@ jobs:
             fi
             cd "$APP_ROOT/current"
             python3 scripts/scrape_anidigital_catalog.py --full
-            python3 scripts/build_anidigital_sqlite.py --in data/anidigital-catalog.json --out "/tmp/${STAMP}-anidigital-catalog.db" --vacuum
-            sudo mv -f "/tmp/${STAMP}-anidigital-catalog.db" "$APP_ROOT/data/anidigital-catalog.db"
-            sudo chmod 644 "$APP_ROOT/data/anidigital-catalog.db"
+            out="$APP_ROOT/data/.${STAMP}-anidigital-catalog.db.tmp"
+          rm -f "$out"
+          python3 scripts/build_anidigital_sqlite.py --in data/anidigital-catalog.json --out "$out" --vacuum
+          chmod 644 "$out"
+          sudo mv -f "$out" "$APP_ROOT/data/anidigital-catalog.db"
             ls -lh "$APP_ROOT/data/anidigital-catalog.db"
           fi
 
