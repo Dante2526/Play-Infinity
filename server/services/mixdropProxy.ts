@@ -97,13 +97,16 @@ export async function proxyMixdropVideo(req: Request, res: Response, options: Op
     client.abort();
     currentController?.abort();
   };
+  // O evento close pode atrasar em relação ao socket destruído; sem esta
+  // checagem, o timeout de ociosidade retrya pra um cliente que já foi.
+  const clientGone = () => client.signal.aborted || res.destroyed;
   res.on("close", disconnect);
   res.on("error", disconnect);
   let renewed = false;
 
   try {
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
-      if (client.signal.aborted) return;
+      if (clientGone()) return;
       const controller = new AbortController();
       currentController = controller;
       let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
@@ -141,7 +144,7 @@ export async function proxyMixdropVideo(req: Request, res: Response, options: Op
           renewed = true;
           void response.body?.cancel().catch(() => {});
           const fresh = await options.renewUrl();
-          if (client.signal.aborted) return;
+          if (clientGone()) return;
           if (!fresh || !isMixdropMediaUrl(fresh)) throw new Error("Failed to renew video token");
           url = fresh;
           continue;
@@ -194,7 +197,7 @@ export async function proxyMixdropVideo(req: Request, res: Response, options: Op
         if (!response.body) throw new Error("Empty CDN response");
         reader = response.body.getReader();
         const expectedBytes = original!.end === null ? null : original!.end - original!.start + 1;
-        while (!client.signal.aborted) {
+        while (!clientGone()) {
           // Measure inactivity only while waiting for upstream bytes, not while
           // respecting downstream backpressure from a slower phone connection.
           let idleTimer: ReturnType<typeof setTimeout> | undefined;
@@ -228,7 +231,7 @@ export async function proxyMixdropVideo(req: Request, res: Response, options: Op
           }
         }
       } catch {
-        if (client.signal.aborted) return;
+        if (clientGone()) return;
         options.onStreamError?.();
         options.observe?.(false);
         const safeResume = bytesSent === 0 || !!original?.validator && original.end !== null;
@@ -241,7 +244,7 @@ export async function proxyMixdropVideo(req: Request, res: Response, options: Op
     }
     throw new Error("Video retries exhausted");
   } catch {
-    if (!client.signal.aborted) {
+    if (!clientGone()) {
       if (res.headersSent) res.destroy();
       else {
         for (const name of ["content-length", "content-range", "etag", "last-modified"]) res.removeHeader(name);

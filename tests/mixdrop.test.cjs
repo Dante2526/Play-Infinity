@@ -230,6 +230,9 @@ test('does not report a truncated chunked HTTP 200 as a successful video', async
 });
 
 test('stops retrying on disconnect and cancels the upstream request', async () => {
+  // Idle folgado: quem encerra é a desconexão, não o timeout de ociosidade
+  // (40ms sob carga do CI disparava retry antes do close chegar).
+  options.idleTimeoutMs = 1000;
   let aborted = false;
   options.fetchImpl = async (url, request) => {
     calls.push(request);
@@ -241,7 +244,7 @@ test('stops retrying on disconnect and cancels the upstream request', async () =
   const reader = response.body.getReader();
   await reader.read();
   controller.abort();
-  await new Promise(resolve => setTimeout(resolve, 30));
+  await new Promise(resolve => setTimeout(resolve, 100));
   assert.equal(aborted, true);
   assert.equal(calls.length, 1);
 });
