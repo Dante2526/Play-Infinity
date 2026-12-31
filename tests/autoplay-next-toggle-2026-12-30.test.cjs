@@ -20,7 +20,8 @@ test('skin expõe autoplayNext/onAutoplayNextChange com fallback standalone', ()
 });
 
 test('botão Auto Próx. só fullscreen + série + transporte + há próximo (guest/filme fora)', () => {
-  assert.match(skin, /\{isFullscreen && isSeries && canControlTransport && Boolean\(nextEpisode\) && \(\s*<button\s+type="button"\s+role="switch"\s+aria-checked=\{autoplayNextEnabled\}/);
+  assert.match(skin, /const showAutoplayNextToggle = isFullscreen && isSeries && canControlTransport && Boolean\(nextEpisode\);/);
+  assert.match(skin, /showAutoplayNextToggle \? \(\s*<button\s+type="button"\s+role="switch"\s+aria-checked=\{autoplayNextEnabled\}/);
   assert.match(skin, /aria-label="Reprodução automática do próximo episódio"/);
   assert.match(skin, />Auto Próx\.<\/span>/);
   // Altura alinhada aos vizinhos da barra (44px), não os 36px do trecho.

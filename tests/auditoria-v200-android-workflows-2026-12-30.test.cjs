@@ -22,7 +22,11 @@ test('mic: TV sem prompt no boot, pedido do SO ao acionar voz', () => {
 });
 
 test('APK: avanço só web publica, avanço nativo desiste', () => {
-  assert.match(buildYml, /fetch-depth: 0/);
+  // fetch-depth precisa estar indentado sob `with:` (10 espaços);
+  // indentação errada já quebrou o workflow uma vez (de6beb1).
+  const fetchDepths = buildYml.match(/^.*fetch-depth:.*$/gm) || [];
+  assert.ok(fetchDepths.length >= 2, 'fetch-depth nos dois checkouts');
+  for (const line of fetchDepths) assert.equal(line, '          fetch-depth: 0');
   assert.match(buildYml, /android-build-needed\.cjs --event push --before "\$GITHUB_SHA" --after "\$REMOTE_SHA"/);
   assert.match(buildYml, /if \[ "\$NEEDED" = "true" \]/);
   assert.doesNotMatch(buildYml, /REMOTE_SHA" != "\$GITHUB_SHA" \]; then\n\s+echo "::warning::A branch/);

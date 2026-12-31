@@ -47,6 +47,9 @@ interface SkinTopBarProps {
   /** Botão extra na fileira direita (ex.: Assistir junto), renderizado
    * antes de fullscreen/X com a mesma geometria dos demais ícones. */
   extraRight?: React.ReactNode;
+  /** Toggle "Auto Próx." — só aparece no mobile (classes na skin),
+   * ao lado do AJUSTAR; no desktop ele fica na barra inferior. */
+  autoplayNextToggle?: React.ReactNode;
 }
 
 export const SkinTopBar = React.memo(function SkinTopBar({
@@ -74,6 +77,7 @@ export const SkinTopBar = React.memo(function SkinTopBar({
   quality,
   isCam,
   extraRight,
+  autoplayNextToggle,
 }: SkinTopBarProps) {
   return (
     <>
@@ -150,6 +154,8 @@ export const SkinTopBar = React.memo(function SkinTopBar({
           </span>
         </button>
       )}
+
+      {autoplayNextToggle}
 
       {/* Botão Picture-in-Picture (Mini-Player Flutuante) */}
       <button

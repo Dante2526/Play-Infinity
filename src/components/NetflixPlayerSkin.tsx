@@ -1014,6 +1014,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     }
   }, [autoplayNextEnabled, onAutoplayNextChange]);
 
+
   // ---------------------------------------------------------------------
   // Confiabilidade da sincronização com o player real (dentro do iframe)
   // ---------------------------------------------------------------------
@@ -3333,6 +3334,55 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
     });
   }, [isSeries, episodesList, episode, season, availableSeasons, totalEpisodes, catalogVerifiedEpisodes, offlineNextEpisode]);
 
+  // Toggle "Auto Próx." — definição única, dois lugares por breakpoint
+  // (print do Near 2026-12-31: no mobile ele caía pra segunda linha da
+  // barra inferior). Mobile (largura <640px OU altura ≤500px, mesmo
+  // critério do título no topo — celular em paisagem passa de 640px):
+  // fileira superior, ao lado do AJUSTAR. Desktop: barra inferior, como
+  // estava. As classes de visibilidade são complementares (display:none
+  // tira o outro do layout e da árvore de acessibilidade), então nunca
+  // aparecem os dois nem corta botão.
+  const showAutoplayNextToggle = isFullscreen && isSeries && canControlTransport && Boolean(nextEpisode);
+  const renderAutoplayNextToggle = (visibilityClass: string) =>
+    showAutoplayNextToggle ? (
+      <button
+        type="button"
+        role="switch"
+        aria-checked={autoplayNextEnabled}
+        onClick={(e) => {
+          e.stopPropagation();
+          handleToggleAutoplayNext();
+        }}
+        className={`${visibilityClass} items-center gap-1.5 min-h-[44px] px-2.5 py-1 rounded-full border transition-all cursor-pointer shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 ${
+          autoplayNextEnabled
+            ? "bg-[#E50914]/15 border-[#E50914]/65 text-white"
+            : "bg-white/10 border-white/25 text-white/70 hover:text-white"
+        }`}
+        title={autoplayNextEnabled
+          ? "Próximo episódio automático: LIGADO"
+          : "Próximo episódio automático: DESLIGADO"}
+        aria-label="Reprodução automática do próximo episódio"
+      >
+        <span
+          aria-hidden="true"
+          className={`relative inline-flex items-center w-7 h-4 rounded-full transition-colors shrink-0 ${
+            autoplayNextEnabled ? "bg-[#E50914]" : "bg-neutral-600"
+          }`}
+        >
+          <span
+            className={`inline-flex items-center justify-center w-3 h-3 rounded-full bg-white shadow transform transition-transform ${
+              autoplayNextEnabled ? "translate-x-3.5" : "translate-x-0.5"
+            }`}
+          >
+            <svg className="w-2 h-2 text-black" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <polygon points="6,4 20,12 6,20" />
+            </svg>
+          </span>
+        </span>
+        <span className="font-medium text-[11px] sm:text-xs whitespace-nowrap">Auto Próx.</span>
+      </button>
+    ) : null;
+
 
   // Miniatura da cena correspondente ao ponto da timeline (hover ou touch)
   const previewThumbnail = useMemo(() => {
@@ -3709,6 +3759,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
         quality={quality}
         isCam={isCam}
         extraRight={topBarExtra}
+        autoplayNextToggle={renderAutoplayNextToggle("hidden max-sm:flex [@media(max-height:500px)]:flex")}
       />
 
       <SkinVoiceOverlays
@@ -3974,48 +4025,10 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
             </button>
           )}
 
-          {/* 7. Autoplay do próximo episódio (Opção A — barra inferior):
-              mesmo contrato do botão 6 (fullscreen + série + quem
-              controla transporte + há próximo); guest da watch party
-              não vê, filme/último episódio não têm o que automatizar. */}
-          {isFullscreen && isSeries && canControlTransport && Boolean(nextEpisode) && (
-            <button
-              type="button"
-              role="switch"
-              aria-checked={autoplayNextEnabled}
-              onClick={(e) => {
-                e.stopPropagation();
-                handleToggleAutoplayNext();
-              }}
-              className={`flex items-center gap-1.5 min-h-[44px] px-2.5 py-1 rounded-full border transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 ${
-                autoplayNextEnabled
-                  ? "bg-[#E50914]/15 border-[#E50914]/65 text-white"
-                  : "bg-white/10 border-white/25 text-white/70 hover:text-white"
-              }`}
-              title={autoplayNextEnabled
-                ? "Próximo episódio automático: LIGADO"
-                : "Próximo episódio automático: DESLIGADO"}
-              aria-label="Reprodução automática do próximo episódio"
-            >
-              <span
-                aria-hidden="true"
-                className={`relative inline-flex items-center w-7 h-4 rounded-full transition-colors shrink-0 ${
-                  autoplayNextEnabled ? "bg-[#E50914]" : "bg-neutral-600"
-                }`}
-              >
-                <span
-                  className={`inline-flex items-center justify-center w-3 h-3 rounded-full bg-white shadow transform transition-transform ${
-                    autoplayNextEnabled ? "translate-x-3.5" : "translate-x-0.5"
-                  }`}
-                >
-                  <svg className="w-2 h-2 text-black" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                    <polygon points="6,4 20,12 6,20" />
-                  </svg>
-                </span>
-              </span>
-              <span className="font-medium text-[11px] sm:text-xs whitespace-nowrap">Auto Próx.</span>
-            </button>
-          )}
+          {/* 7. Autoplay do próximo episódio: desktop fica aqui na barra
+              inferior; no mobile quem mostra é a fileira superior, ao
+              lado do AJUSTAR (classes complementares, sem duplicar). */}
+          {renderAutoplayNextToggle("flex max-sm:hidden [@media(max-height:500px)]:hidden")}
         </div>
       </div>
       )}
