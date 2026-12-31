@@ -24,7 +24,6 @@ import {
   type PendingSeek,
 } from "../hooks/playerProgressGuards";
 import React, { useState, useEffect, useLayoutEffect, useMemo, useRef, useCallback } from "react";
-import Hls from "hls.js";
 import {
   X, Play, AlertCircle, RefreshCw, ExternalLink,
   Check, Sparkles, Radio, ShieldCheck,
@@ -2083,7 +2082,7 @@ export function VideoPlayerModal({
           priority: 'high',
         });
       }
-    }, 8000);
+    }, 45000); // TV: nao competir com enchimento do buffer inicial; warm dura 2h
     return () => clearTimeout(timer);
   }, [isOpen, isSeries, isAnimeMedia, error, activeIframeUrl, effectiveMovieId, tmdbId, resolvedId, season, episode, totalSeasonEpisodes, episodeNumbers, availableSeasons, episodeListConfirmed, title, selectedServerKey]);
 
@@ -4740,7 +4739,13 @@ export function VideoPlayerModal({
               // autoplay mudo faz o navegador pausar (banner some, sem
               // awaitingGesture, pois playback já confirmou). Volume
               // salvo entra mudo; som só no gesto (banner/slider/tecla).
-              if (prefs.volume < 1) target?.postMessage({ type: "SET_VOLUME", volume: prefs.volume, preserveMuted: true }, "*");
+              // Smart TV: NÃO restaurar volume salvo <100% no elemento.
+              // Quem manda é o rocker da TV; elemento estrangulado
+              // (ex.: 30% salvo) fazia o controle da TV "não aumentar"
+              // e só o slider lateral resolvia (LG, Near 2026-12-31).
+              // Elemento nasce 100%, slider mostra 100% e acompanha.
+              const tvFullVolume = typeof navigator !== "undefined" && isSmartTvUserAgent(navigator.userAgent);
+              if (prefs.volume < 1 && !tvFullVolume) target?.postMessage({ type: "SET_VOLUME", volume: prefs.volume, preserveMuted: true }, "*");
             }
             setPlayerSkinReady(true);
             setIsLoading(false);

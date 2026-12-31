@@ -34,3 +34,12 @@ export function resizeTmdbImageUrl(
   if (currentRank <= targetRank) return url;
   return `${match[1]}${size}${match[3]}`;
 }
+
+/** Tamanho de card: na TV o card tem ~300px e a GPU/decode e fraca —
+ * w500/w342 bastam (metade do decode); desktop mantem o tamanho atual. */
+export function cardImageSize(desktop: TmdbImageSize, tv: TmdbImageSize): TmdbImageSize {
+  try {
+    if (typeof document !== "undefined" && document.documentElement.classList.contains("is-smart-tv")) return tv;
+  } catch { /* sem DOM */ }
+  return desktop;
+}

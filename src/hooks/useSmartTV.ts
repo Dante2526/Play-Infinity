@@ -138,7 +138,7 @@ export function useSmartTV(options: UseSmartTVOptions = {}) {
     // embaixo (drawer de episódios, Near 2026-12-26). Só a lista
     // rolável do overlay se move.
     if (el.closest('[role="dialog"], [data-player-open="true"], [data-live-player="true"]')) {
-      scrollWithinContainer(el, { block: 'nearest', inline: 'center', behavior: 'smooth' });
+      scrollWithinContainer(el, { block: 'nearest', inline: 'center', behavior: document.body.classList.contains('is-smart-tv') ? 'auto' : 'smooth' });
       return;
     }
 
@@ -151,22 +151,22 @@ export function useSmartTV(options: UseSmartTVOptions = {}) {
       const cardRect = el.getBoundingClientRect();
       const contRect = scrollContainer.getBoundingClientRect();
       if (cardRect.left < contRect.left + 20 || cardRect.right > contRect.right - 20) {
-        el.scrollIntoView({ block: 'nearest', inline: 'center', behavior: 'smooth' });
+        el.scrollIntoView({ block: 'nearest', inline: 'center', behavior: document.body.classList.contains('is-smart-tv') ? 'auto' : 'smooth' });
       }
     }
 
     if (rect.top < topOffset) {
       const targetScrollY = Math.max(0, window.scrollY + rect.top - topOffset);
-      window.scrollTo({ top: targetScrollY, behavior: 'smooth' });
+      window.scrollTo({ top: targetScrollY, behavior: document.body.classList.contains('is-smart-tv') ? 'auto' : 'smooth' });
     } else if (rect.bottom > window.innerHeight - bottomOffset) {
       const targetScrollY = window.scrollY + (rect.bottom - window.innerHeight) + bottomOffset;
-      window.scrollTo({ top: targetScrollY, behavior: 'smooth' });
+      window.scrollTo({ top: targetScrollY, behavior: document.body.classList.contains('is-smart-tv') ? 'auto' : 'smooth' });
     }
   }, []);
 
   const focusInitialElement = useCallback(() => {
     document.body.classList.add('using-keyboard');
-    if (isSmartTV) document.body.classList.add('is-smart-tv');
+    if (isSmartTV) { document.body.classList.add('is-smart-tv'); document.documentElement.classList.add('is-smart-tv'); }
 
     const trap = findActiveTrapContainer();
     const playerScope = trap ? null : findExpandedPlayerScope();
@@ -226,7 +226,7 @@ export function useSmartTV(options: UseSmartTVOptions = {}) {
 
   const triggerDirectionalNav = useCallback((direction: 'up' | 'down' | 'left' | 'right' | 'enter' | 'back'): boolean => {
     document.body.classList.add('using-keyboard');
-    if (isSmartTV) document.body.classList.add('is-smart-tv');
+    if (isSmartTV) { document.body.classList.add('is-smart-tv'); document.documentElement.classList.add('is-smart-tv'); }
 
     if (direction === 'back') return handleBack();
 
@@ -337,7 +337,7 @@ export function useSmartTV(options: UseSmartTVOptions = {}) {
   }, [findExpandedPlayerScope, focusInitialElement, getFocusableElements, handleBack, isSmartTV, setElementFocused]);
 
   useEffect(() => {
-    if (isSmartTV) document.body.classList.add('is-smart-tv');
+    if (isSmartTV) { document.body.classList.add('is-smart-tv'); document.documentElement.classList.add('is-smart-tv'); }
 
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented) return;

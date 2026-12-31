@@ -58,7 +58,8 @@ export default defineConfig(() => {
             if (/node_modules\/(react|react-dom|scheduler)\//.test(id)) return 'vendor_react';
             if (/node_modules\/(firebase\/(app|auth|firestore)|@firebase\/(app|auth|firestore|util|component|logger|webchannel-wrapper)|re2js|idb)\//.test(id)) return 'vendor_firebase';
             if (/node_modules\/(motion|motion-dom|motion-utils|framer-motion)\//.test(id)) return 'vendor_motion';
-            if (id.includes('node_modules/lucide-react/')) return 'vendor_icons';
+            // lucide SEM chunk forcado: forcava ~100 icones de paginas lazy
+            // (Admin/Player) no preload do boot; sem isso, icone segue o chunk dono.
             if (id.includes('node_modules/hls.js/')) return 'vendor_player';
             return undefined;
           }

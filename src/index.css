@@ -235,20 +235,45 @@ input[type="number"] {
   scrollbar-width: none !important;
 }
 
-/* Smart TV Navigation & Focus Ring Optimization */
+/* Smart TV Navigation & Focus Ring Optimization.
+   Regras SEPARADAS de propósito: webOS antigo (Chromium <86) não conhece
+   :focus-visible e um seletor desconhecido invalida a lista inteira —
+   junto, o anel laranja sumia em TODOS os componentes na TV antiga.
+   Na TV o :focus comum também ganha o anel: foco programático de modal/
+   trap (target.focus()) nem sempre casa :focus-visible, e seleção
+   invisível no controle é pior que anel após clique do Magic Remote.
+   Sem scale na TV: item de largura total (menu) escalado cortava nas
+   bordas do container e cada seta repintava a fileira. */
 [data-tv-focused="true"],
-.tv-focused,
-body.is-smart-tv *:focus-visible {
+.tv-focused {
   outline: none !important;
   box-shadow: 0 0 0 3px #f97316, 0 0 12px rgba(249, 115, 22, 0.75) !important;
   transform: scale(1.02) !important;
   transition: transform 0.2s cubic-bezier(0.4, 0, 0.2, 1), box-shadow 0.2s ease !important;
   z-index: 50 !important;
 }
+body.is-smart-tv [data-tv-focused="true"],
+body.is-smart-tv .tv-focused,
+body.is-smart-tv button:focus,
+body.is-smart-tv a:focus,
+body.is-smart-tv input:focus,
+body.is-smart-tv select:focus,
+body.is-smart-tv textarea:focus,
+body.is-smart-tv [role="button"]:focus,
+body.is-smart-tv [tabindex]:focus {
+  outline: none !important;
+  box-shadow: 0 0 0 3px #f97316, 0 0 12px rgba(249, 115, 22, 0.75) !important;
+  transform: none !important;
+  z-index: 50 !important;
+}
+body.is-smart-tv *:focus-visible {
+  outline: none !important;
+  box-shadow: 0 0 0 3px #f97316, 0 0 12px rgba(249, 115, 22, 0.75) !important;
+}
 
-/* Evita que cliques normais do mouse com :focus nativo criem um segundo contorno */
-body.is-smart-tv *:focus:not(:focus-visible):not([data-tv-focused="true"]):not(.tv-focused),
-[tabindex="0"]:focus:not(:focus-visible):not([data-tv-focused="true"]):not(.tv-focused) {
+/* Evita que cliques normais do mouse com :focus nativo criem um segundo
+   contorno — só fora da TV (na TV o anel acima é a seleção). */
+body:not(.is-smart-tv) [tabindex="0"]:focus:not(:focus-visible):not([data-tv-focused="true"]):not(.tv-focused) {
   outline: none !important;
   box-shadow: none !important;
   transform: none !important;
@@ -301,6 +326,52 @@ html.native-webview *::after {
 }
 
 /* ==========================================================================
+   Performance no navegador da TV (html.is-smart-tv nasce no index.html,
+   antes do primeiro paint — vale desde o boot, não só após o React).
+   GPU de TV é fraca: backdrop-blur em header fixo repinta a largura
+   inteira a cada rolagem/seta; pulso/ping infinitos e drop-shadow
+   animado disputam com o vídeo. Painéis seguem legíveis sem o blur
+   (mesma decisão do app nativo acima). Spinner de carregamento fica.
+   ========================================================================== */
+html.is-smart-tv *,
+html.is-smart-tv *::before,
+html.is-smart-tv *::after {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+html.is-smart-tv .animate-pulse,
+html.is-smart-tv .animate-ping,
+html.is-smart-tv .animate-bounce {
+  animation: none !important;
+}
+html.is-smart-tv .pi-nav-icon-pop,
+html.is-smart-tv .pi-nav-flame-ring {
+  animation: none !important;
+  filter: none !important;
+}
+/* Anel de foco instantaneo (animar box-shadow a cada seta repinta 2 cards),
+   sem animacao de entrada/shimmer e sem scroll-snap recalculando por passo. */
+html.is-smart-tv button,
+html.is-smart-tv [role="button"],
+html.is-smart-tv a,
+html.is-smart-tv [tabindex="0"] {
+  transition: none !important;
+}
+html.is-smart-tv .pi-site-page-in,
+html.is-smart-tv .pi-site-row-in,
+html.is-smart-tv .pi-site-card-in,
+html.is-smart-tv .pi-site-hero-in,
+html.is-smart-tv .pi-site-content-in,
+html.is-smart-tv .pi-site-empty-in,
+html.is-smart-tv .pi-site-skeleton {
+  animation: none !important;
+}
+html.is-smart-tv * {
+  scroll-snap-type: none !important;
+  scroll-snap-align: none !important;
+}
+
+/* ==========================================================================
    Otimização de Renderização (Offscreen Paint & GPU livre durante o Player)
    - .cv-auto-row: pula estilo/layout/paint de fileiras fora da viewport.
    - body.player-overlay-active: pausa animações CSS infinitas (animate-ping /
@@ -350,12 +421,13 @@ html.pi-high-contrast .opacity-70,
 html.pi-high-contrast .opacity-60 {
   opacity: 1 !important;
 }
-/* Foco visível reforçado: contorno sólido além da sombra (sombra some
-   sobre capas claras/recortes), vale p/ TV, teclado e contraste alto. */
-[data-tv-focused="true"],
-.tv-focused,
-body.is-smart-tv *:focus-visible,
-body.using-keyboard *:focus-visible {
+/* Foco visível reforçado no teclado (desktop): contorno sólido além
+   da sombra. Na TV NÃO: outline+offset por cima do box-shadow virava
+   anel duplo com cantos quadrados sobre card arredondado e cortado
+   pelo overflow da fileira (Continue Assistindo na LG, 2026-12-31).
+   Foco TV é só o box-shadow acima, que segue o border-radius do
+   componente certinho. */
+body.using-keyboard:not(.is-smart-tv) *:focus-visible {
   outline: 3px solid #fbbf24 !important;
   outline-offset: 2px !important;
 }

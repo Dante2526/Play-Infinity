@@ -105,7 +105,9 @@ describe("wiring: nenhum overlay do player usa scrollIntoView", () => {
   test("D-pad dentro de diálogo/player não rola a janela", () => {
     const tv = read("src/hooks/useSmartTV.ts");
     assert.match(tv, /closest\('\[role="dialog"\], \[data-player-open="true"\], \[data-live-player="true"\]'\)/);
-    assert.match(tv, /scrollWithinContainer\(el, \{ block: 'nearest', inline: 'center', behavior: 'smooth' \}\)/);
+    // TV: rolagem instantânea (smooth disputava com a navegação por setas);
+    // fora da TV segue smooth.
+    assert.match(tv, /scrollWithinContainer\(el, \{ block: 'nearest', inline: 'center', behavior: document\.body\.classList\.contains\('is-smart-tv'\) \? 'auto' : 'smooth' \}\)/);
   });
 
   test("palco expandido é fixed de verdade (sem relative junto)", () => {

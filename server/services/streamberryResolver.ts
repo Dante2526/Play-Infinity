@@ -16,6 +16,7 @@
  *   4. Lulu HD (srv_lulu): GET https://lplaygo.com/e/<id> → unpack Dean Edwards
  *      → master.m3u8 1080p Dublado PT-BR (exige Referer → proxy HLS assinado).
  */
+import { HLS_PLAYER_ASSET_URL } from "../utils/playerAssets";
 
 import { isServerBlacklisted } from "../../src/data/serverBlacklist";
 import { isPrivateOrLocalHost } from "../utils/helpers";
@@ -1324,7 +1325,7 @@ export function buildStreamberryWrapperHtml(
 <div id="container">
   <video id="video" playsinline webkit-playsinline></video>
 </div>
-<script src="/api/byse-hls.js"><\/script>
+<script src="${HLS_PLAYER_ASSET_URL}"><\/script>
 <script>
 (function() {
   var v = document.getElementById("video");
@@ -1673,6 +1674,7 @@ export function buildStreamberryWrapperHtml(
     nativeActive = false;
     hls = new window.Hls({
       enableWorker: true,
+      maxBufferLength: 30, maxMaxBufferLength: 60, backBufferLength: 30, maxBufferSize: 40 * 1000 * 1000,
       abrEwmaDefaultEstimate: ${ABR_ESTIMATE_EXPRESSION},
       startPosition: initialSeek > 0 ? initialSeek : -1,
       manifestLoadingTimeOut: 10000,

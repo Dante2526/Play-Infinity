@@ -2664,7 +2664,7 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
 
           // Evita re-renderizar toda a arvore da skin 4x-10x/s quando apenas
           // fracoes de segundo mudam e nenhum estado discreto foi alterado.
-          const timeTolerance = (controlsVisibleRef.current || hasActiveSubtitlesRef.current) ? 0.25 : 0.9;
+          const timeTolerance = (controlsVisibleRef.current || hasActiveSubtitlesRef.current) ? 0.25 : 1.9;
           const isFirstNonZeroTick = prev.currentTime === 0 && updatedTime > 0;
           const isUnchanged =
             prev.identity === currentIdentityRef.current &&
@@ -2739,7 +2739,8 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   useEffect(() => {
     if (playerStatus.paused) return;
     const syncInterval = setInterval(() => {
-      sendCommand({ type: "REQUEST_STATUS" });
+      // Wrapper ja empurra status a cada ~300ms; so pedir se calou.
+      if (Date.now() - lastRealStatusAtRef.current > 2000) sendCommand({ type: "REQUEST_STATUS" });
     }, 2500);
     return () => clearInterval(syncInterval);
   }, [playerStatus.paused, sendCommand]);
@@ -3235,6 +3236,14 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
   // handleSeekRelative e props do modal são recriados a cada render.
   const handleKeyDownRef = useRef<(e: KeyboardEvent) => void>(() => {});
   handleKeyDownRef.current = (e: KeyboardEvent) => {
+    // Tecla física de volume/mudo do controle da TV passa ANTES das
+    // guardas (modal/mini/lock/campo): volume é da TV, não do
+    // overlay. Sem preventDefault (ver viaVolumeKey abaixo) p/ o
+    // ganho da TV continuar mandando; elemento/slider acompanha e
+    // volume>0 desmuta autoplay mudo.
+    const volumeKeyAction = resolvePlayerShortcut(e, { isSeries });
+    const isVolumeKey = !!volumeKeyAction && "viaVolumeKey" in volumeKeyAction && volumeKeyAction.viaVolumeKey;
+    if (!isVolumeKey) {
     // Menu/modal aberto: atalhos do player não agem atrás dele
     // (N/espaço/setas etc.). Escape/Voltar fecha só o overlay via
     // focus-trap; Enter segue nativo no botão focado.
@@ -3258,12 +3267,15 @@ export const NetflixPlayerSkin: React.FC<NetflixPlayerSkinProps> = ({
       setShowShortcutsHelp(false);
       return;
     }
-    const action = resolvePlayerShortcut(e, {
+    }
+    const action = isVolumeKey ? volumeKeyAction : resolvePlayerShortcut(e, {
       isEditableTarget: !!document.activeElement && ["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement.tagName),
       isSeries,
     });
     if (!action) return;
-    e.preventDefault();
+    // Volume físico: NÃO consumir — preventDefault aqui podia
+    // travar o volume da própria TV (era "só o slider mexe").
+    if (!isVolumeKey) e.preventDefault();
     switch (action.type) {
       case "toggle-play": handleTogglePlay(); break;
       case "play": if (playerStatus.paused) handleTogglePlay(); break;

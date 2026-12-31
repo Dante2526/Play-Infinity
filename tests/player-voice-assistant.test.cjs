@@ -268,7 +268,7 @@ test('promotes widescreen -> native browser fullscreen on F, doubleClick or prom
   // Bateria Drive item 13: listener único registrado 1x via ref fresco (listener), sem recriar a cada tick.
   assert.equal((skinSrc.match(/window\.addEventListener\("keydown", listener\)/g) || []).length, 1);
   assert.match(skinSrc, /handleKeyDownRef\.current/);
-  assert.match(skinSrc, /const action = resolvePlayerShortcut\(e, \{/);
+  assert.match(skinSrc, /const action = isVolumeKey \? volumeKeyAction : resolvePlayerShortcut\(e, \{/);
   // F promove uma única vez: com prompt pendente pede fullscreen nativo,
   // senão alterna — nunca os dois.
   assert.match(skinSrc, /case "toggle-fullscreen":\s*if \(needsNativeFullscreenPrompt && onRequestNativeFullscreen\) onRequestNativeFullscreen\(\);\s*else onToggleFullscreen\(\);\s*break;/);

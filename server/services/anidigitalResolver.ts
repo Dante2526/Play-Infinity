@@ -26,6 +26,7 @@
  * de segmento do Saimo existe porque o CDN FirePlayer exige Referer — o
  * CDN do animesdigital nao exige nada.
  */
+import { HLS_PLAYER_ASSET_URL } from "../utils/playerAssets";
 
 import { isServerBlacklisted } from "../../src/data/serverBlacklist";
 import { SCRUB_CAPTURE_SCRIPT } from "./scrubCaptureScript";
@@ -1365,7 +1366,7 @@ export function buildAnidigitalWrapperHtml(streamUrl: string, initialTime: numbe
 <div id="container">
   <video id="video" playsinline webkit-playsinline></video>
 </div>
-<script src="/api/byse-hls.js"><\/script>
+<script src="${HLS_PLAYER_ASSET_URL}"><\/script>
 <script>
 (function() {
   var v = document.getElementById("video");
@@ -1688,6 +1689,7 @@ export function buildAnidigitalWrapperHtml(streamUrl: string, initialTime: numbe
     nativeActive = false;
     hls = new window.Hls({
       enableWorker: true,
+      maxBufferLength: 30, maxMaxBufferLength: 60, backBufferLength: 30, maxBufferSize: 40 * 1000 * 1000,
       abrEwmaDefaultEstimate: ${ABR_ESTIMATE_EXPRESSION},
       startPosition: initialSeek > 0 ? initialSeek : -1,
       manifestLoadingTimeOut: 10000,

@@ -24,8 +24,16 @@ import { acceptsGzip } from "./compression";
  * velha do hls.js depois de um bump.
  */
 
+// require pode existir sem .resolve (bundle de teste com stub): so usa
+// se resolve de verdade; senao createRequire a partir da raiz do projeto.
 const req =
-  typeof require !== "undefined" ? require : createRequire(import.meta.url);
+  typeof require !== "undefined" && typeof (require as any).resolve === "function"
+    ? require
+    : createRequire(
+        typeof import.meta !== "undefined" && (import.meta as any).url
+          ? (import.meta as any).url
+          : `${process.cwd()}/package.json`,
+      );
 
 export interface PlayerAsset {
   /** Nome do arquivo na URL (com versão + hash de conteúdo). */
@@ -43,7 +51,15 @@ function loadPlayerAsset(
   baseName: string,
   version: string
 ): PlayerAsset {
-  const body = readFileSync(req.resolve(packagePath));
+  let resolved: string;
+  try {
+    resolved = req.resolve(packagePath);
+  } catch {
+    // Bundle de teste compila p/ pseudo-arquivo sem nodeModulePaths:
+    // resolve a partir da raiz do projeto (cwd), onde node_modules mora.
+    resolved = createRequire(`${process.cwd()}/package.json`).resolve(packagePath);
+  }
+  const body = readFileSync(resolved);
   const hash = createHash("sha256").update(body).digest("hex");
   const fileName = `${baseName}-${version}-${hash.slice(0, 20)}.js`;
   return {

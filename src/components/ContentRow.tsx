@@ -1,7 +1,7 @@
 import React from "react";
 import { ChevronLeft, ChevronRight } from "lucide-react";
 import { isCamForItem, getAudioHint, getAudioHintVersion, getAvailabilitySnapshotVersion, subscribeAudioHints, subscribeAvailabilitySnapshot } from "../utils/mediaUtils";
-import { resizeTmdbImageUrl } from "../utils/tmdbImage";
+import { resizeTmdbImageUrl, cardImageSize } from "../utils/tmdbImage";
 import { audioBadgeLabel, resolveAudioHint } from "../services/availabilityHints";
 import { triggerBysePrewarm, cancelBysePrewarm } from "../services/bysePrewarm";
 
@@ -302,6 +302,7 @@ const ContentCardInner = ({ item, idx, startNumber, isTop10, aspect, onItemClick
   const entrance = animateEntrance && idx < 8;
   const prewarmCard = () => {
     if (hasDraggedRef.current) return;
+    if ((navigator as any)?.connection?.saveData) return;
     if (item?.type === "live" || item?.isLive || item?.type === "anime" || item?.isAnime) return;
     const targetId = Number(item?.tmdbId || item?.id);
     if (!Number.isInteger(targetId) || targetId < 1) return;
@@ -312,7 +313,9 @@ const ContentCardInner = ({ item, idx, startNumber, isTop10, aspect, onItemClick
       season: isSeries ? (Number(item?.season) || 1) : undefined,
       episode: isSeries ? (Number(item?.episodeNumber) || 1) : undefined,
       name: String(item?.title || ""),
-      debounceMs: 450,
+      // TV: D-pad pausando em card nao vira discovery em cadeia competindo
+      // com decode de capa; hover de mouse mantem 450ms.
+      debounceMs: document.documentElement.classList.contains("is-smart-tv") ? 1200 : 450,
       priority: "low",
     });
   };
@@ -373,7 +376,7 @@ const ContentCardInner = ({ item, idx, startNumber, isTop10, aspect, onItemClick
              )}
              <AudioBadge item={item} className="bottom-2 right-2" />
              <img
-               src={resizeTmdbImageUrl(item.backdropUrl || item.imageUrl, "w780")}
+               src={resizeTmdbImageUrl(item.backdropUrl || item.imageUrl, cardImageSize("w780", "w500"))}
                alt={item.title}
                draggable={false}
                className="w-full h-full object-cover pointer-events-none"
@@ -402,13 +405,13 @@ const ContentCardInner = ({ item, idx, startNumber, isTop10, aspect, onItemClick
             </span>
           )}
           <img 
-            src={resizeTmdbImageUrl(item.imageUrl, aspect === 'landscape' ? "w780" : "w500")}
+            src={resizeTmdbImageUrl(item.imageUrl, aspect === 'landscape' ? cardImageSize("w780", "w500") : cardImageSize("w500", "w342"))}
             alt={item.title} 
             draggable={false}
             className="w-full h-full object-cover motion-safe:[@media(hover:hover)]:group-hover:scale-110 transition-transform duration-500 motion-reduce:transition-none pointer-events-none" 
             loading="lazy" 
             decoding="async"
-            onError={(e) => handlePosterError(e, item.backdropUrl)}
+            onError={(e) => handlePosterError(e, resizeTmdbImageUrl(item.backdropUrl, "w500"))}
           />
           <div className="absolute inset-0 bg-gradient-to-t from-black/90 via-black/20 to-transparent pointer-events-none"></div>
           <span className={`absolute ${aspect === 'landscape' ? 'bottom-3 left-3' : 'bottom-4 inset-x-0 mx-4 text-center font-black'} uppercase text-white drop-shadow-lg pointer-events-none`}>

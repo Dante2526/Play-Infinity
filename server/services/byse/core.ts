@@ -1,4 +1,5 @@
 import { solveBysePowAsync } from "./pow";
+import { HLS_PLAYER_ASSET_URL } from "../../utils/playerAssets";
 
 import { buildSilentPlayerErrorPage } from "../playerErrorPage";
 import { SCRUB_CAPTURE_SCRIPT } from "../scrubCaptureScript";
@@ -2103,7 +2104,7 @@ export function buildByseWrapperHtml(streamUrl: string, fileId: string, initialT
 
 
 
-  <script src="/api/byse-hls.js"><\/script>
+  <script src="${HLS_PLAYER_ASSET_URL}"><\/script>
 
 
 

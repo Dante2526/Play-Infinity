@@ -29,7 +29,9 @@ const wrappers = {
 
 test('1: restauração automática manda SET_VOLUME com preserveMuted', () => {
   const modal = read('src/components/VideoPlayerModal.tsx');
-  assert.match(modal, /prefs\.volume < 1\) target\?\.postMessage\(\{ type: "SET_VOLUME", volume: prefs\.volume, preserveMuted: true \}/);
+  // Smart TV: elemento nasce 100% (rocker do controle manda no ganho);
+  // fora dela, restaura prefs com preserveMuted.
+  assert.match(modal, /prefs\.volume < 1 && !tvFullVolume\) target\?\.postMessage\(\{ type: "SET_VOLUME", volume: prefs\.volume, preserveMuted: true \}/);
   // Nenhum outro SET_VOLUME automático sem preserveMuted no modal.
   for (const line of modal.split('\n').filter((l) => l.includes('"SET_VOLUME"') && l.includes('postMessage'))) {
     assert.ok(line.includes('preserveMuted: true'), line.trim());

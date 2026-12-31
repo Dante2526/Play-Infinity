@@ -1,4 +1,5 @@
 import { loadHomeReleases, readHomeReleases } from "../services/homeReleaseFeed";
+import { isSmartTvUserAgent } from "../utils/smartTvKeys";
 
 import { ContentRow } from '../components/ContentRow';
 import {
@@ -12,7 +13,6 @@ import {
   shouldShowInContinueWatching,
 } from '../components/ContinueWatchingRow';
 import React, { useState, useEffect, useRef, useCallback } from "react";
-import { AnimatePresence } from "motion/react";
 import {
   Play,
   Bookmark,
@@ -391,6 +391,8 @@ export function HomePage({
   // já está em cache e o crossfade não espera a rede.
   useEffect(() => {
     if (visibleHeroItems.length <= 1) return;
+    // TV: sem rotacao automatica, pre-carregar vizinhos tela-cheia e decode a toa.
+    if (document.documentElement.classList.contains("is-smart-tv")) return;
     const len = visibleHeroItems.length;
     const idx = ((heroIndex % len) + len) % len;
     for (const neighbor of [visibleHeroItems[(idx + 1) % len], visibleHeroItems[(idx - 1 + len) % len]]) {
@@ -466,6 +468,10 @@ export function HomePage({
   useEffect(() => {
     if (visibleHeroItems.length <= 1 || isOverlayActive) return;
     if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    // Navegador de TV: sem rotação automática — cada troca decodifica
+    // capa em tela cheia e repinta o hero na GPU fraca da TV, bem na
+    // hora em que a pessoa navega com as setas. Troca manual segue.
+    if (isSmartTvUserAgent(navigator.userAgent)) return;
     const timer = setInterval(() => {
       if (document.hidden || !heroInViewRef.current) return;
       const section = heroSectionRef.current;

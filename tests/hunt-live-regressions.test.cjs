@@ -20,7 +20,7 @@ const scope = loadProduction('src/services/profileScope.ts', [
 ]);
 const tv = loadProduction('src/utils/smartTvKeys.ts', [
   'SMART_TV_UA', 'FIRE_TV_UA', 'isFireTvUserAgent', 'isSmartTvUserAgent',
-  'isSmartTvRuntime', 'resolveMediaKey', 'resolveLiveMediaKey',
+  'isSmartTvRuntime', 'resolveMediaKey', 'resolveLiveMediaKey', 'resolveVolumeKey',
 ]);
 
 // --- 1. Logout/troca/revogação derrubam Live+VOD ---------------------------
@@ -176,7 +176,7 @@ test('media keys: resolvedor único key+keyCode+repeat p/ Live e VOD', () => {
   const { resolvePlayerShortcut } = loadProduction(
     'src/utils/playerKeyboardShortcuts.ts',
     ['SEEK_STEP_SECONDS', 'SEEK_STEP_SHIFT_SECONDS', 'VOLUME_STEP', 'resolvePlayerShortcut'],
-    { resolveMediaKey: tv.resolveMediaKey },
+    { resolveMediaKey: tv.resolveMediaKey, resolveVolumeKey: tv.resolveVolumeKey },
   );
   assert.deepEqual(resolvePlayerShortcut({ key: 'Unidentified', keyCode: 85 }), { type: 'toggle-play' });
   assert.deepEqual(resolvePlayerShortcut({ key: 'Unidentified', keyCode: 126 }), { type: 'play' });

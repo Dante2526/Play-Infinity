@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { HLS_PLAYER_ASSET_URL } from "../utils/playerAssets";
 import { Router, Request, Response } from "express";
 import { Readable } from "node:stream";
 import { getSaimoStore } from "../services/saimoSqliteStore";
@@ -927,7 +928,7 @@ export async function handleSaimoProxyIframe(req: Request, res: Response): Promi
   <div id="container">
     <video id="video" playsinline webkit-playsinline></video>
   </div>
-  <script src="/api/byse-hls.js"><\/script>
+  <script src="${HLS_PLAYER_ASSET_URL}"><\/script>
   <script>
     (function() {
       var v = document.getElementById("video");
@@ -1150,6 +1151,7 @@ export async function handleSaimoProxyIframe(req: Request, res: Response): Promi
         nativeActive = false;
         hls = new window.Hls({
           enableWorker: true,
+          maxBufferLength: 30, maxMaxBufferLength: 60, backBufferLength: 30, maxBufferSize: 40 * 1000 * 1000,
           startPosition: initialSeek > 0 ? initialSeek : -1,
           lowLatencyMode: false,
           capLevelToPlayerSize: false,

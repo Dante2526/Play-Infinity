@@ -87,8 +87,9 @@ test('resizeTmdbImageUrl só rebaixa TMDB e preserva o resto', async () => {
 });
 
 test('cards e backdrops não pedem original', () => {
-  assert.match(read('src/components/ContentRow.tsx'), /resizeTmdbImageUrl\(item\.backdropUrl \|\| item\.imageUrl, "w780"\)/);
-  assert.match(read('src/components/ContinueWatchingRow.tsx'), /resizeTmdbImageUrl\(item\.imageUrl, "w780"\)/);
+  // TV pede w500 (decode metade); fora da TV segue w780 — nunca original.
+  assert.match(read('src/components/ContentRow.tsx'), /resizeTmdbImageUrl\(item\.backdropUrl \|\| item\.imageUrl, cardImageSize\("w780", "w500"\)\)/);
+  assert.match(read('src/components/ContinueWatchingRow.tsx'), /resizeTmdbImageUrl\(item\.imageUrl, cardImageSize\("w780", "w500"\)\)/);
   assert.equal(read('src/components/SagasPage.tsx').includes('t/p/original'), false);
   assert.equal(read('src/hooks/useNextMovieInfo.ts').includes('t/p/original'), false);
   assert.equal(read('src/services/favorites.ts').includes('t/p/original'), false);

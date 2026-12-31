@@ -235,6 +235,30 @@ export function resolveMediaKey(e: RemoteKeyLike): MediaKeyAction | null {
   return null;
 }
 
+export type VolumeKeyAction = "volume-up" | "volume-down" | "volume-mute";
+
+/**
+ * Tecla FÍSICA de volume/mudo do controle (não é seta): nomes
+ * AudioVolume* (webOS/Android TV/Chromium), Volume* e keyCodes
+ * Android (24/25/164), Tizen (447/448/449) e VK (175/174/173).
+ * No navegador da LG a tecla costuma nem chegar à página (a TV
+ * cuida do ganho dela) — quando chega, quem consome NÃO pode
+ * preventDefault: o volume da TV tem que continuar mandando e o
+ * elemento só acompanha (slider reflete). Segurar repete p/
+ * subir/descer; mudo segurado não alterna em loop.
+ */
+export function resolveVolumeKey(e: RemoteKeyLike): VolumeKeyAction | null {
+  if (e.ctrlKey || e.metaKey || e.altKey) return null;
+  const key = (e.key || "").toLowerCase();
+  const code = e.keyCode ?? 0;
+  if (key === "audiovolumeup" || key === "volumeup" || key === "mediavolumeup" || [24, 447, 175].includes(code)) return "volume-up";
+  if (key === "audiovolumedown" || key === "volumedown" || key === "mediavolumedown" || [25, 448, 174].includes(code)) return "volume-down";
+  if (key === "audiovolumemute" || key === "volumemute" || key === "mediavolumemute" || [164, 449, 173].includes(code)) {
+    return e.repeat ? null : "volume-mute";
+  }
+  return null;
+}
+
 export type LiveMediaKeyAction =
   | "toggle-play"
   | "play"

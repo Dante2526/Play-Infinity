@@ -1,5 +1,4 @@
 import React, { useState, useEffect, useRef, Component, ErrorInfo, ReactNode } from 'react';
-import { motion, AnimatePresence } from 'motion/react';
 import { AlertTriangle, Copy, Check, X, RefreshCw, Terminal, ChevronDown, ChevronUp } from 'lucide-react';
 
 export interface AppErrorInfo {
@@ -276,23 +275,17 @@ export function GlobalErrorModal({ forcedError, onCloseForced }: GlobalErrorModa
       )}
 
       {/* Modal Principal de Exibição do Erro */}
-      <AnimatePresence>
+      <>
         {isOpen && activeError && (
           <div key="global-error" className="fixed inset-0 z-[999999] flex items-center justify-center p-3 sm:p-4 overflow-y-auto">
             {/* Backdrop com desfoque */}
-            <motion.div
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              exit={{ opacity: 0 }}
+            <div
               onClick={handleClose}
-              className="fixed inset-0 bg-black/85 backdrop-blur-md"
+              className="fixed inset-0 bg-black/85 backdrop-blur-md animate-in fade-in"
             />
 
-            <motion.div
-              initial={{ opacity: 0, scale: 0.94, y: 15 }}
-              animate={{ opacity: 1, scale: 1, y: 0 }}
-              exit={{ opacity: 0, scale: 0.94, y: 15 }}
-              className="relative w-full max-w-xl my-auto rounded-2xl bg-zinc-950 border border-red-500/40 shadow-[0_0_50px_rgba(239,68,68,0.25)] flex flex-col max-h-[92vh] overflow-hidden text-left z-10"
+            <div
+              className="animate-in fade-in zoom-in-95 relative w-full max-w-xl my-auto rounded-2xl bg-zinc-950 border border-red-500/40 shadow-[0_0_50px_rgba(239,68,68,0.25)] flex flex-col max-h-[92vh] overflow-hidden text-left z-10"
             >
               {/* Header do Modal */}
               <div className="p-4 sm:p-5 border-b border-white/10 flex items-center justify-between bg-red-950/30">
@@ -409,10 +402,10 @@ export function GlobalErrorModal({ forcedError, onCloseForced }: GlobalErrorModa
                   </button>
                 </div>
               </div>
-            </motion.div>
+            </div>
           </div>
         )}
-      </AnimatePresence>
+      </>
     </>
   );
 }

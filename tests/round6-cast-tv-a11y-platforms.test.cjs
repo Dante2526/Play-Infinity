@@ -111,7 +111,8 @@ test('player: mini não sequestra teclado da página (skin + live)', () => {
 });
 
 test('atalhos: toggle segurado não repete; seek/volume repetem', () => {
-  const { resolvePlayerShortcut } = loadProduction('src/utils/playerKeyboardShortcuts.ts', ['SEEK_STEP_SECONDS', 'SEEK_STEP_SHIFT_SECONDS', 'VOLUME_STEP', 'resolvePlayerShortcut']);
+  const { resolveVolumeKey, resolveMediaKey } = loadProduction('src/utils/smartTvKeys.ts', ['resolveVolumeKey', 'resolveMediaKey']);
+  const { resolvePlayerShortcut } = loadProduction('src/utils/playerKeyboardShortcuts.ts', ['SEEK_STEP_SECONDS', 'SEEK_STEP_SHIFT_SECONDS', 'VOLUME_STEP', 'resolvePlayerShortcut'], { resolveVolumeKey, resolveMediaKey });
   assert.equal(resolvePlayerShortcut({ key: ' ', repeat: true }), null);
   assert.equal(resolvePlayerShortcut({ key: 'k', repeat: true }), null);
   assert.equal(resolvePlayerShortcut({ key: 'm', repeat: true }), null);

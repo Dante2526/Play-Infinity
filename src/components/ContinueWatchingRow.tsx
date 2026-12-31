@@ -1,7 +1,7 @@
 import React, { useRef, useState, useEffect, useCallback } from "react";
 import { createPortal } from "react-dom";
 import { Play, ChevronLeft, ChevronRight, MoreVertical, Check, RotateCcw, Trash2, Info } from "lucide-react";
-import { resizeTmdbImageUrl } from "../utils/tmdbImage";
+import { resizeTmdbImageUrl, cardImageSize } from "../utils/tmdbImage";
 import { getAudioHint, getAudioHintVersion, subscribeAudioHints } from "../utils/mediaUtils";
 import { audioBadgeLabel, resolveAudioHint } from "../services/availabilityHints";
 
@@ -750,7 +750,7 @@ function ContinueWatchingRowInner({
       className="pi-site-remove-exit fixed z-[70] rounded-xl overflow-hidden shadow-lg border border-neutral-800/80"
     >
       <img
-        src={resizeTmdbImageUrl(ghost.item.imageUrl, "w780")}
+        src={resizeTmdbImageUrl(ghost.item.imageUrl, cardImageSize("w780", "w500"))}
         alt=""
         className="w-full h-full object-cover"
         decoding="async"
@@ -831,7 +831,7 @@ function ContinueWatchingRowInner({
         style={{
           touchAction: "pan-y pan-x pinch-zoom",
         }}
-        className={`flex gap-4 md:gap-6 overflow-x-auto overflow-y-hidden scrollbar-hide select-none pt-2 pb-4 pl-5 pr-8 sm:pl-6 sm:pr-10 scroll-pl-5 scroll-pr-8 sm:scroll-pl-6 sm:scroll-pr-10 ${
+        className={`flex gap-4 md:gap-6 overflow-x-auto overflow-y-hidden scrollbar-hide select-none pt-4 pb-5 pl-5 pr-8 sm:pl-6 sm:pr-10 scroll-pl-5 scroll-pr-8 sm:scroll-pl-6 sm:scroll-pr-10 ${
           isDragging ? "cursor-grabbing" : "cursor-grab snap-x snap-proximity"
         }`}
         role="region"
@@ -867,7 +867,7 @@ function ContinueWatchingRowInner({
             className={`snap-start shrink-0 relative group cursor-pointer w-[270px] sm:w-[300px] md:w-[320px] h-[155px] sm:h-[170px] md:h-[180px] rounded-xl overflow-hidden shadow-lg border border-neutral-800/80 hover:border-orange-500/60 transition-all outline-none ${animateEntrance && idx < 8 ? "pi-site-card-in" : ""}`}
           >
             <img
-              src={resizeTmdbImageUrl(item.imageUrl, "w780")}
+              src={resizeTmdbImageUrl(item.imageUrl, cardImageSize("w780", "w500"))}
               alt={item.title}
               className="w-full h-full object-cover motion-safe:[@media(hover:hover)]:group-hover:scale-105 transition-transform duration-500 motion-reduce:transition-none"
               loading="lazy"
@@ -990,7 +990,7 @@ function ContinueWatchingRowInner({
             maxWidth: "calc(100vw - 16px)",
             maxHeight: openMenu.maxHeight,
           }}
-          className="pi-site-content-in fixed z-[80] overflow-y-auto rounded-xl bg-neutral-900/95 backdrop-blur-md border border-white/15 shadow-2xl py-1.5 text-sm"
+          className="pi-site-content-in fixed z-[80] overflow-y-auto rounded-xl bg-neutral-900/95 backdrop-blur-md border border-white/15 shadow-2xl p-1.5 text-sm"
         >
           {onItemClick && (
             <button
@@ -1002,7 +1002,7 @@ function ContinueWatchingRowInner({
                 const details = continueWatchingDetailsItem(item);
                 onItemClick(details.id, details as any);
               }}
-              className="w-full min-h-[44px] flex items-center gap-2.5 px-3.5 text-left text-neutral-200 hover:bg-white/10 focus-visible:bg-white/10 cursor-pointer"
+              className="w-full min-h-[44px] flex items-center gap-2.5 px-3.5 rounded-lg text-left text-neutral-200 hover:bg-white/10 focus-visible:bg-white/10 cursor-pointer"
             >
               <Info className="w-4 h-4 shrink-0" /> Ver detalhes
             </button>
@@ -1012,7 +1012,7 @@ function ContinueWatchingRowInner({
               type="button"
               role="menuitem"
               onClick={() => { const item = openMenu.item; closeMenu(); playItem(item, 0); }}
-              className="w-full min-h-[44px] flex items-center gap-2.5 px-3.5 text-left text-neutral-200 hover:bg-white/10 focus-visible:bg-white/10 cursor-pointer"
+              className="w-full min-h-[44px] flex items-center gap-2.5 px-3.5 rounded-lg text-left text-neutral-200 hover:bg-white/10 focus-visible:bg-white/10 cursor-pointer"
             >
               <RotateCcw className="w-4 h-4 shrink-0" /> Reassistir do início
             </button>
@@ -1022,7 +1022,7 @@ function ContinueWatchingRowInner({
               type="button"
               role="menuitem"
               onClick={() => { const item = openMenu.item; closeMenu(); onMarkWatched(item); }}
-              className="w-full min-h-[44px] flex items-center gap-2.5 px-3.5 text-left text-neutral-200 hover:bg-white/10 focus-visible:bg-white/10 cursor-pointer"
+              className="w-full min-h-[44px] flex items-center gap-2.5 px-3.5 rounded-lg text-left text-neutral-200 hover:bg-white/10 focus-visible:bg-white/10 cursor-pointer"
             >
               <Check className="w-4 h-4 shrink-0" /> Marcar como assistido
             </button>
@@ -1032,7 +1032,7 @@ function ContinueWatchingRowInner({
             role="menuitem"
             aria-label={`Remover ${openMenu.item.title} do Continue Assistindo`}
             onClick={(e) => handleRemoveWithGhost(e, openMenu.item)}
-            className="w-full min-h-[44px] flex items-center gap-2.5 px-3.5 py-1.5 text-left leading-tight text-red-300 hover:bg-red-500/15 focus-visible:bg-red-500/15 cursor-pointer"
+            className="w-full min-h-[44px] flex items-center gap-2.5 px-3.5 py-1.5 rounded-lg text-left leading-tight text-red-300 hover:bg-red-500/15 focus-visible:bg-red-500/15 cursor-pointer"
           >
             <Trash2 className="w-4 h-4 shrink-0" /> Remover do Continue Assistindo
           </button>

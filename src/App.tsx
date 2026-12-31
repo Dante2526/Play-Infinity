@@ -1,7 +1,6 @@
 import { PageLoading, PlayerLoading, DialogLoading, lazyWithRetry } from "./components/LoadingStates";
 import { CatalogItem, checkIsCam, isKidsSafe, WATCHPLAY_DORAMA_IDS } from "./utils/mediaUtils";
 import React, { useState, useEffect, useRef, useCallback, useMemo } from "react";
-import { AnimatePresence } from "motion/react";
 import {
   Play,
   Bookmark,
@@ -88,9 +87,6 @@ import { StatusBar } from "./utils/statusBar";
 import { applyNativeInsets } from "./utils/safeArea";
 import { PiP } from "./utils/pipPlugin";
 import { decideBackAction, getPlayerShellState, runBackInterceptors } from "./utils/playerShellState";
-import { setupFcmTokenRefreshListener } from "./services/pushNotifications";
-import { captureReferralFromUrl, captureAcquisitionSourceFromUrl } from "./services/referralService";
-import { extrapolatedPosition, parsePartyCodeFromSearch } from "./services/watchPartyLogic";
 import {
   requestMicrophonePermission,
   isMicrophonePermissionGranted
@@ -136,14 +132,14 @@ import { getPlaybackHistory, getItemPlayback, PlaybackHistoryItem, removePlaybac
 import { applyRemoteProfiles, clearLocalProfilesState, fetchProfilesFromCloud, getActiveProfile, profileAvatarGradient } from "./services/profiles";
 import { DEFAULT_PROFILE_ID, PROFILES_UPDATED_EVENT, certificationAge, extractTmdbCertification, filterLiveChannelsForKids, isAllowedForKids, isLiveChannelAllowedForKids, knownKidsCertificationAge, readActiveProfileId, resolveKidsLiveChannel, resolveKidsPlaybackGate } from "./services/profileScope";
 import { clearLocalFavoritesState } from "./services/favorites";
-import { applyRemoteHqProgress, clearLocalHqProgressSyncState, fetchHqProgressFromCloud } from "./services/hqProgressSync";
+const clearLocalHqProgressSyncState = () => { void import('./services/hqProgressSync').then(m => m.clearLocalHqProgressSyncState()).catch(() => {}); };
+const fetchHqProgressFromCloud = (uid?: string, profileId?: string) => import('./services/hqProgressSync').then(m => m.fetchHqProgressFromCloud(uid, profileId)).catch(() => {});
 const ProfileSwitcherModal = lazyWithRetry(() => import("./components/ProfileSettings").then(m => ({ default: m.ProfileSwitcherModal })));
 import { applyAccessibilityPrefs, loadAccessibilityPrefs, narrateText, narrationTextForElement, stopNarration, ACCESSIBILITY_EVENT } from "./utils/accessibility";
 import { Users } from "lucide-react";
 import { findHistoryEntry, isOfflinePlaybackUrl, resolveOfflineResumeTarget, resolveResumeTarget } from "./components/ContinueWatchingRow";
 import { clearDownloadHistory, downloadIdForPlayback, getDownloadHistory, getOfflinePlaybackInUse, hasPlayableOfflineDownloads, reconcileInterruptedDownloads, resolveOfflinePlaybackFor, setOfflinePlaybackInUse, syncOfflineSidecar } from "./services/downloadService";
 import { getCustomChannels } from "./services/liveTvStorage";
-import { parseCastDeepLink } from "./services/webCastSdk";
 import {
   KIDS_DOWNLOAD_CERT_KEY,
   readKidsDownloadCerts,
@@ -161,7 +157,6 @@ import {
   type PlaybackLeaseBlockReason,
   type PlaybackLeaseSlot,
 } from "./services/playbackLease";
-import { prefetchPlaybackCandidates } from "./services/playbackStartup";
 import { ScreenLimitOverlay } from "./components/ScreenLimitOverlay";
 
 const FALLBACK_POSTER = "https://images.unsplash.com/photo-1536440136628-849c177e76a1?auto=format&fit=crop&w=500&q=80";
@@ -197,9 +192,11 @@ const VideoPlayerModal = lazyWithRetry(() => import("./components/VideoPlayerMod
 import { NavItem, DesktopNavButton } from './components/NavItem';
 const FloatingDownloadWidget = lazyWithRetry(() => import('./components/FloatingDownloadWidget').then(m => ({ default: m.FloatingDownloadWidget })), { silent: true });
 const WhatsNewModal = lazyWithRetry(() => import('./components/WhatsNewModal').then(m => ({ default: m.WhatsNewModal })));
-import { AppUpdateBanner } from './components/AppUpdateBanner';
+const AppUpdateBanner = lazyWithRetry(() => import('./components/AppUpdateBanner').then(m => ({ default: m.AppUpdateBanner })), { silent: true });
 const TravelExpiryBanner = lazyWithRetry(() => import('./components/TravelExpiryBanner').then(m => ({ default: m.TravelExpiryBanner })), { silent: true });
-import { startSmartDownloads, clearLocalSmartDownloadsState } from './services/smartDownloads';
+// smartDownloads/push/playbackStartup/watchPartyLogic: dynamic import
+// (so rodam pos-mount/no clique; fora do parse inicial da TV).
+const clearLocalSmartDownloadsState = () => { void import('./services/smartDownloads').then(m => m.clearLocalSmartDownloadsState()).catch(() => {}); };
 
 const AdminPage = lazyWithRetry(() => import("./pages/AdminPage").then(m => ({ default: m.AdminPage })));
 
@@ -214,6 +211,23 @@ export default function App() {
   };
 
   const { isSmartTV } = useSmartTV();
+
+  // Essencial primeiro (TV): UI de fundo (popup, novidades, gate de push,
+  // controle virtual, widget de download) so monta depois da home, em idle.
+  // Os chunks lazy nao competem com boot/login/home na CPU fraca da TV.
+  const [deferredUiReady, setDeferredUiReady] = useState(false);
+  useEffect(() => {
+    let cancelled = false;
+    const ready = () => { if (!cancelled) setDeferredUiReady(true); };
+    const ric = (window as any)?.requestIdleCallback as ((cb: () => void, opts?: { timeout: number }) => number) | undefined;
+    const cic = (window as any)?.cancelIdleCallback as ((id: number) => void) | undefined;
+    if (typeof ric === 'function') {
+      const id = ric(ready, { timeout: 4000 });
+      return () => { cancelled = true; cic?.(id); };
+    }
+    const timer = window.setTimeout(ready, 2500);
+    return () => { cancelled = true; window.clearTimeout(timer); };
+  }, []);
 
   // Perfil de visualização ativo (adulto/criança) + troca rápida.
   const [activeProfile, setActiveProfile] = useState(() => getActiveProfile());
@@ -1346,17 +1360,16 @@ export default function App() {
   }, [teardownPlaybackForAccountChange, clearDownloadsOnLogout]);
 
   // Mantém o token FCM atualizado no Firestore quando o FCM o rotaciona (app nativo Android)
-  useEffect(() => setupFcmTokenRefreshListener(), []);
+  useEffect(() => { let cleanup: (() => void) | undefined; let cancelled = false; void import('./services/pushNotifications').then(m => { if (!cancelled) cleanup = m.setupFcmTokenRefreshListener(); }).catch(() => {}); return () => { cancelled = true; cleanup?.(); }; }, []);
 
   // (5/7/8) Download inteligente + modo viagem + audiência de
   // episódio novo: motor em background, sem bloquear a abertura.
-  useEffect(() => startSmartDownloads(), []);
+  useEffect(() => { let cleanup: (() => void) | undefined; let cancelled = false; void import('./services/smartDownloads').then(m => { if (!cancelled) cleanup = m.startSmartDownloads(); }).catch(() => {}); return () => { cancelled = true; cleanup?.(); }; }, []);
 
   // Captura código de indicação da URL (?ref=, ?ind=, ?r=) e persiste com segurança.
   // Também captura o canal de aquisição (?src=saimon|embedtv ou referrer embedtv.cc).
   useEffect(() => {
-    captureReferralFromUrl();
-    captureAcquisitionSourceFromUrl();
+    void import("./services/referralService").then(m => { m.captureReferralFromUrl(); m.captureAcquisitionSourceFromUrl(); }).catch(() => {});
   }, []);
 
   // Solicita proativamente permissão de microfone no primeiro toque
@@ -1492,7 +1505,7 @@ export default function App() {
       // local difere da nuvem (converge, sem loop). Sem campo HQ na
       // nuvem, o progresso local antigo sobe (migração pré-sync).
       if (isSubscribed && !hasPendingWrites) {
-        applyRemoteHqProgress(data, currentUser.uid);
+        { const uid = currentUser.uid; void import("./services/hqProgressSync").then(m => { if (auth.currentUser?.uid === uid) m.applyRemoteHqProgress(data, uid); }).catch(() => {}); }
       }
 
       // Sincroniza notificações lidas POR PERFIL (principal legado +
@@ -2252,14 +2265,14 @@ export default function App() {
       // Candidates em paralelo ao lease: consulta pura, o modal consome
       // a mesma promise — clique não paga lease -> candidates em série.
       const candId = tmdbId || imdbId;
-      if (candId) prefetchPlaybackCandidates({
+      if (candId) void import("./services/playbackStartup").then(m => m.prefetchPlaybackCandidates({
         id: String(candId),
         type: resolvedMediaType === 'series' ? 'tv' : 'movie',
         season: resolvedSeason || 1,
         episode: resolvedEpisode || 1,
         name: title ? title.split(/\s*-\s*(?:T\d|Temporada|\d+ª\s*Temp)/i)[0].trim() : '',
         preferred: resolvedServerKey,
-      });
+      })).catch(() => {});
       const lease = await acquirePlaybackLease("vod", "vod", {
         takeover: leaseOpts?.takeover,
         onRevoked: (active, reason) => handleLeaseRevoked("vod", active, reason),
@@ -2423,8 +2436,7 @@ export default function App() {
   const partyLinkConsumedRef = useRef(false);
   useEffect(() => {
     if (!currentUser || partyLinkConsumedRef.current) return;
-    const code = parsePartyCodeFromSearch(window.location.search);
-    if (!code) return;
+    if (!new URLSearchParams(window.location.search).get("party")) return;
     partyLinkConsumedRef.current = true;
     const stripParam = () => {
       try {
@@ -2435,7 +2447,12 @@ export default function App() {
     };
     void (async () => {
       try {
-        const { fetchWatchRoom } = await import("./services/watchParty");
+        const [{ fetchWatchRoom }, { parsePartyCodeFromSearch, extrapolatedPosition }] = await Promise.all([
+          import("./services/watchParty"),
+          import("./services/watchPartyLogic"),
+        ]);
+        const code = parsePartyCodeFromSearch(window.location.search);
+        if (!code) return;
         const room = await fetchWatchRoom(code);
         stripParam();
         // Gate kids central dentro do openPlayer: título do anfitrião
@@ -2475,8 +2492,7 @@ export default function App() {
   const castLinkConsumedRef = useRef(false);
   useEffect(() => {
     if ((!currentUser && !isDevEnvironment) || castLinkConsumedRef.current) return;
-    const link = parseCastDeepLink(window.location.search);
-    if (!link) return;
+    if (new URLSearchParams(window.location.search).get("cast") !== "1") return;
     castLinkConsumedRef.current = true;
     const stripParams = () => {
       try {
@@ -2489,6 +2505,9 @@ export default function App() {
     };
     void (async () => {
       try {
+        const { parseCastDeepLink } = await import("./services/webCastSdk");
+        const link = parseCastDeepLink(window.location.search);
+        if (!link) return;
         if (link.kind === "live") {
           const catalogue = await fetchLiveCatalogue().catch(() => [] as LiveChannel[]);
           const normalize = (value: string) => value.trim().toLowerCase();
@@ -2565,7 +2584,7 @@ export default function App() {
   if (!currentUser && !offlineLocalMode && viewState.type !== 'admin' && viewState.type !== 'privacy' && !isDevEnvironment) {
     return (
       <div className="bg-[#0a0a0a] min-h-screen relative overflow-hidden flex flex-col">
-        <AppUpdateBanner />
+        <React.Suspense fallback={null}><AppUpdateBanner /></React.Suspense>
         {/* Background Cinematográfico Desfocado */}
         <div className="absolute inset-0 z-0">
           <img 
@@ -2596,7 +2615,7 @@ export default function App() {
 
   return (
     <div className="bg-[#0a0a0a] min-h-screen text-white font-sans flex flex-col lg:pb-0 w-full max-w-[100vw] overflow-x-hidden relative">
-      <AppUpdateBanner />
+      <React.Suspense fallback={null}><AppUpdateBanner /></React.Suspense>
       {/* HEADER DESKTOP */}
       {viewState.type !== 'admin' && viewState.type !== 'privacy' && !hqReaderOpen && (
         <header className="hidden lg:flex fixed top-4 lg:top-6 left-1/2 -translate-x-1/2 w-[96%] max-w-7xl items-center justify-between gap-2 xl:gap-4 px-3.5 xl:px-5 2xl:px-6 py-2 lg:py-2.5 bg-[#0a0a0a]/60 backdrop-blur-2xl border border-white/10 rounded-full z-50 shadow-[0_10px_40px_-10px_rgba(0,0,0,0.8)]">
@@ -3070,7 +3089,7 @@ export default function App() {
       </div>
       )}
 
-      {viewState.type !== 'admin' && viewState.type !== 'privacy' && (
+      {deferredUiReady && viewState.type !== 'admin' && viewState.type !== 'privacy' && (
         <React.Suspense fallback={null}><VirtualRemote isHidden={playerModal.isOpen || !!activeLiveChannel || hqReaderOpen} /></React.Suspense>
       )}
       
@@ -3093,7 +3112,7 @@ export default function App() {
       <GlobalErrorModal />
       {/* Pop-ups do admin (indicação etc.): ao entrar, fechar some na sessão.
           Fora do perfil kids, do admin e enquanto paywall/player estão abertos. */}
-      {currentUser && viewState.type !== 'admin' && viewState.type !== 'privacy' && (
+      {deferredUiReady && currentUser && viewState.type !== 'admin' && viewState.type !== 'privacy' && (
         <React.Suspense fallback={null}>
           <AppPopup
             uid={currentUser.uid}
@@ -3152,7 +3171,7 @@ export default function App() {
           {kidsBlockedNotice}
         </div>
       )}
-      {viewState.type !== 'admin' && viewState.type !== 'privacy' && (
+      {deferredUiReady && viewState.type !== 'admin' && viewState.type !== 'privacy' && (
         <>
           <React.Suspense fallback={null}>
             <WhatsNewModal />
@@ -3242,7 +3261,7 @@ export default function App() {
           /></React.Suspense>
         )}
 
-        <React.Suspense fallback={<DialogLoading onClose={() => setNotificationModalOpen(false)} />}><AnimatePresence mode="wait">
+        <React.Suspense fallback={<DialogLoading onClose={() => setNotificationModalOpen(false)} />}><>
           {notificationModalOpen && (
             <NotificationModal
               key="notification-modal"
@@ -3259,20 +3278,20 @@ export default function App() {
               }}
             />
           )}
-        </AnimatePresence></React.Suspense>
+        </></React.Suspense>
         
-        <React.Suspense fallback={null}><BugFeedbackListener /></React.Suspense>
+        {deferredUiReady && (<React.Suspense fallback={null}><BugFeedbackListener /></React.Suspense>)}
 
         {/* Gate global de permissão de push: modal educativo na primeira visita
             (logado), respeita quem recusou — nunca re-pergunta. Oculto no painel
             admin (registro próprio pelo mascote) e em Smart TVs. */}
-        <React.Suspense fallback={null}>
+        {deferredUiReady && (<React.Suspense fallback={null}>
           <NotificationPermissionGate
             currentUser={currentUser}
             isAuthInitialized={isAuthInitialized}
             enabled={!isSmartTV && viewState.type !== 'admin'}
           />
-        </React.Suspense>
+        </React.Suspense>)}
       </>
 
       {/* CSS Utility for hiding scrollbar while keeping functionality */}

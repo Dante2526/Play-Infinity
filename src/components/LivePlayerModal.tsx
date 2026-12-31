@@ -32,7 +32,7 @@ import { useLiveMiniPlayer } from '../hooks/useLiveMiniPlayer';
 import { useLiveFullscreen } from '../hooks/useLiveFullscreen';
 import { registerBackInterceptor, shouldHandlePipEvent, shouldSuspendLiveEmbed } from '../utils/playerShellState';
 import { getPipOwner } from '../utils/pipPlugin';
-import { resolveLiveMediaKey } from '../utils/smartTvKeys';
+import { resolveLiveMediaKey, resolveVolumeKey } from '../utils/smartTvKeys';
 import { animatePlayerEntrance, animatePlayerExit, PLAYER_EXIT_DURATION_MS, prefersReducedMotion } from '../utils/playerExpandAnimation';
 
 interface LivePlayerModalProps {
@@ -2124,6 +2124,13 @@ export const LivePlayerModal: React.FC<LivePlayerModalProps> = ({
   // Keyboard navigation
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      // Tecla física de volume/mudo do controle da TV: antes das
+      // guardas (mini/overlay/campo) e SEM preventDefault — o
+      // ganho da TV manda, elemento/slider acompanha (irmão VOD).
+      const volumeKey = resolveVolumeKey(e);
+      if (volumeKey === 'volume-up') { adjustVolumeGuarded(0.1); return; }
+      if (volumeKey === 'volume-down') { adjustVolumeGuarded(-0.1); return; }
+      if (volumeKey === 'volume-mute') { handleToggleMute(); return; }
       if (isMiniPlayer) return; // mini: teclado é da página
       // Campo editável/slider focado: tecla é dele (setas ajustam o
       // volume nativo, não zappam canal nem duplicam o passo).

@@ -141,7 +141,7 @@ test('resolveStreamberryProviderStream resolve Lulu via unpack Dean Edwards e bl
 test('wrapper HTML respeita PAUSE (canplay não despausa) e usa 40s no SKIP_INTRO', () => {
   const html = api.buildStreamberryWrapperHtml('/api/streamberry-hls?u=x&sig=y', 60, 'dub', 'Vidara HD');
   assert.match(html, /<meta name="referrer" content="no-referrer">/);
-  assert.match(html, /src="\/api\/byse-hls\.js"/);
+  assert.match(html, /src="\/api\/player-assets\/hls-[^"]+\.js"/);
 
   const listeners = {}, messages = [], winListeners = {};
   const parent = { postMessage: (x) => messages.push(x) };

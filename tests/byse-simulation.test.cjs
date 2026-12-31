@@ -69,7 +69,7 @@ test('PoW rejects invalid work and expires expensive jobs without inline fallbac
 });
 test('native HLS wrapper responds to Netflix skin commands and emits playback status without provider scripts',()=>{
  const html=api.buildByseWrapperHtml('/api/byse-stream?ticket=opaque','episode4',100);
- assert.doesNotMatch(html,/window\.open|<iframe|https:\/\/.*<script/);assert.match(html,/src="\/api\/byse-hls.js"/);
+ assert.doesNotMatch(html,/window\.open|<iframe|https:\/\/.*<script/);assert.match(html,/src="\/api\/player-assets\/hls-[^"]+\.js"/);
  const listeners={},messages=[],winListeners={};const parent={postMessage:x=>messages.push(x)};
  const v={currentTime:0,readyState:1,duration:900,paused:true,muted:false,volume:1,buffered:{length:0},addEventListener:(k,f)=>(listeners[k]||=[]).push(f),canPlayType:()=>true,play(){this.paused=false;return Promise.resolve()},pause(){this.paused=true}};
  const window={parent,addEventListener:(k,f)=>winListeners[k]=f,location:{href:'http://fixture/'}};const intervals=[];

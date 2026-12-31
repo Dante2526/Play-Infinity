@@ -24,6 +24,7 @@ const { ABR_ESTIMATE_EXPRESSION } = loadProduction(
 const stubs = {
   buildPlayerAudioNormalizerScript: () => '', SCRUB_CAPTURE_SCRIPT: '',
   ABR_ESTIMATE_EXPRESSION,
+  HLS_PLAYER_ASSET_URL: '/api/player-assets/hls-test.js',
 };
 const streamberry = loadProduction(
   'server/services/streamberryResolver.ts', ['buildStreamberryWrapperHtml'], stubs);

@@ -296,7 +296,7 @@ test('rewrite preserva segmentos já absolutos (CDN de filmes) e resolve URI="..
 test('wrapper responde aos comandos da skin e emite WATCHPLAY_STATUS sem scripts de terceiros', () => {
   const html = api.buildAnidigitalWrapperHtml('/api/anidigital-stream?u=x&sig=y', 100, 'leg');
   assert.doesNotMatch(html, /window\.open|<iframe|https:\/\/.*<script/);
-  assert.match(html, /src="\/api\/byse-hls\.js"/);
+  assert.match(html, /src="\/api\/player-assets\/hls-[^"]+\.js"/);
 
   const listeners = {}, messages = [], winListeners = {};
   const parent = { postMessage: x => messages.push(x) };

@@ -71,31 +71,52 @@ export function isFocusableVisible(el: HTMLElement): boolean {
   if (typeof checkVisibility === "function") {
     try {
       if (!checkVisibility.call(el, { checkOpacity: true, checkVisibilityCSS: true })) return false;
+      // checkVisibility já provou display/visibility/opacity da cadeia.
+      // Só faltam os atributos que ele não conhece — closest() resolve
+      // sem getComputedStyle por ancestral. Sem este atalho, cada seta
+      // do controle varria o documento inteiro com computed style em
+      // cadeia (o gargalo de navegação no navegador da TV).
+      if (
+        el.closest(
+          '[aria-hidden="true"], [inert], [hidden], [data-tv-hidden="true"], [data-no-tv-focus="true"]',
+        )
+      ) {
+        return false;
+      }
+      const fastRect = el.getBoundingClientRect();
+      return fastRect.width >= 8 && fastRect.height >= 8;
     } catch {
       // cai para a checagem manual abaixo
     }
   }
 
-  const styles: StyleSnapshot[] = [];
-  const attrs: AttrSnapshot[] = [];
+  // Fallback TV antiga (sem checkVisibility): NADA de getComputedStyle em
+  // cadeia — eram milhares de resolucoes por seta. Rect 0 pega display:none;
+  // opacity/visibility do app vem de classe utilitaria ou estilo inline,
+  // checados andando os ancestrais (barato, sem forcar recalculo de estilo).
+  const rect = el.getBoundingClientRect();
+  if (rect.width < 8 || rect.height < 8) return false;
+  if (
+    el.closest(
+      '[aria-hidden="true"], [inert], [hidden], [data-tv-hidden="true"], [data-no-tv-focus="true"]',
+    )
+  ) {
+    return false;
+  }
   let node: HTMLElement | null = el;
   while (node && node !== document.body) {
-    const style = window.getComputedStyle(node);
-    styles.push({ display: style.display, visibility: style.visibility, opacity: style.opacity });
-    attrs.push({
-      ariaHidden: node.getAttribute("aria-hidden") === "true",
-      inert: node.hasAttribute("inert"),
-      hidden: node.hasAttribute("hidden"),
-      tvHidden:
-        node.getAttribute("data-tv-hidden") === "true" ||
-        node.getAttribute("data-no-tv-focus") === "true",
-    });
+    const cls = node.classList;
+    if (cls && (cls.contains("opacity-0") || cls.contains("invisible") || cls.contains("hidden"))) {
+      return false;
+    }
+    const inline = node.style;
+    if (inline) {
+      if (inline.display === "none" || inline.visibility === "hidden" || inline.visibility === "collapse") return false;
+      if (inline.opacity !== "" && Number.parseFloat(inline.opacity) <= 0.01) return false;
+    }
     node = node.parentElement;
   }
-  if (isHiddenByChain(styles, attrs)) return false;
-
-  const rect = el.getBoundingClientRect();
-  return rect.width >= 8 && rect.height >= 8;
+  return true;
 }
 
 /** Focáveis visíveis dentro de um container (ou do documento). */

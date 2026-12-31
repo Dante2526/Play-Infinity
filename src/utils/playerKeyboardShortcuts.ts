@@ -5,7 +5,7 @@
 // listener capture faz stopPropagation).
 // Teclas de mídia (key + keyCode Android + repeat) vêm do resolvedor
 // compartilhado com o Live (utils/smartTvKeys.resolveMediaKey).
-import { resolveMediaKey } from "./smartTvKeys";
+import { resolveMediaKey, resolveVolumeKey } from "./smartTvKeys";
 
 export type PlayerShortcutAction =
   | { type: "toggle-play" }
@@ -13,8 +13,8 @@ export type PlayerShortcutAction =
   | { type: "pause" }
   | { type: "seek-relative"; seconds: number }
   | { type: "seek-percent"; percent: number }
-  | { type: "volume-delta"; delta: number }
-  | { type: "toggle-mute" }
+  | { type: "volume-delta"; delta: number; viaVolumeKey?: boolean }
+  | { type: "toggle-mute"; viaVolumeKey?: boolean }
   | { type: "toggle-fullscreen" }
   | { type: "toggle-subtitles" }
   | { type: "toggle-help" }
@@ -58,6 +58,16 @@ export function resolvePlayerShortcut(
   if (context.isEditableTarget) return null;
 
   const key = (e.key || "").toLowerCase();
+
+  // Tecla física de volume/mudo do controle da TV: viaVolumeKey
+  // marca p/ a skin NÃO preventDefault — o ganho da TV continua
+  // mandando, o elemento/slider só acompanha (e desmuta autoplay
+  // mudo, que o rocker sozinho não desmuta). Antes caía em null:
+  // só o slider lateral mexia no volume do elemento.
+  const volumeKey = resolveVolumeKey(e);
+  if (volumeKey === "volume-up") return { type: "volume-delta", delta: VOLUME_STEP, viaVolumeKey: true };
+  if (volumeKey === "volume-down") return { type: "volume-delta", delta: -VOLUME_STEP, viaVolumeKey: true };
+  if (volumeKey === "volume-mute") return { type: "toggle-mute", viaVolumeKey: true };
 
   // Teclas de mídia do controle (mesmo resolvedor do Live): play/pause
   // idempotentes, FF/RW = seek ±10s (repetem como as setas), track
