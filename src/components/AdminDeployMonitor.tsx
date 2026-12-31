@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback } from "react";
 import { adminFetch } from "../services/adminApi";
-import { filterVisibleDeployRuns, groupUpdateRuns, isFailureConclusion, isQueuedStatus, pickLatestDeployRun, type UpdateStageState } from "../utils/deployRuns";
+import { computeUpdateProgress, filterVisibleDeployRuns, groupUpdateRuns, isFailureConclusion, isQueuedStatus, pickCurrentUpdateStage, pickLatestDeployRun, type UpdateStageState } from "../utils/deployRuns";
 import { ConfirmModal } from "./ConfirmModal";
 import {
   Server,
@@ -109,6 +109,8 @@ interface RunStep {
 }
 
 interface ActiveRunDetails {
+  runId?: number;
+  kind?: string;
   currentStepName: string | null;
   steps: RunStep[];
   estimatedRemainingSeconds: number;
@@ -123,6 +125,8 @@ interface GitHubRunsResponse {
   latestFailedJobStep?: string | null;
   averageDurationSeconds?: number;
   activeRunDetails?: ActiveRunDetails | null;
+  /** Passos de todas as etapas ativas (deploy/smoke/Drive/Android). */
+  activeStagesDetails?: ActiveRunDetails[];
   error?: string;
 }
 
@@ -299,11 +303,12 @@ export function AdminDeployMonitor() {
   const latestRun = latestGroup?.deployRun || latestGroup?.runs[0] || pickLatestDeployRun(visibleRuns);
   const historyGroups = updateGroups.slice(1, 5);
   const deployStage = latestGroup?.stages.find((st) => st.kind === "deploy") || null;
-  const isDeployActive = deployStage?.state === "running" || deployStage?.state === "queued";
   const isUpdateActive = latestGroup?.overall === "running";
   const isDeployRunning = isUpdateActive;
-  const currentStage = latestGroup?.stages.find((st) => st.state === "running" || st.state === "queued" || st.state === "waiting");
-  const activeStageRun = currentStage?.run || null;
+  // Rodando/fila manda sobre smoke "waiting" (run null): senão o smoke
+  // que ainda nem apareceu escondia Drive/Android ativos (auditoria v208).
+  const currentStage = pickCurrentUpdateStage(latestGroup?.stages);
+  const activeStageRun = currentStage?.state === "waiting" ? null : currentStage?.run || null;
   const isStageActive = Boolean(activeStageRun && (activeStageRun.status === "in_progress" || isQueuedStatus(activeStageRun.status)));
 
   // Cálculo de duração decorrida ao vivo
@@ -319,10 +324,31 @@ export function AdminDeployMonitor() {
     ? avgDuration
     : Math.max(5, avgDuration - liveElapsedSeconds);
 
-  // Porcentagem calculada para a barra de progresso (trava em 96% até ser finalizada)
-  const liveProgressPercent = deployStage?.state === "queued"
-    ? 6
-    : Math.min(96, Math.max(8, Math.round((liveElapsedSeconds / avgDuration) * 100)));
+  // Barra ÚNICA amarela pra atualização inteira (pedido do Near): soma
+  // as etapas — pronta vale inteira, rodando vale pelos passos reais
+  // dela (servidor manda os passos de TODAS as ativas: deploy, smoke,
+  // Drive, Android), fila vale zero. Sem % inventado pelo relógio.
+  const activeStagesDetails: ActiveRunDetails[] = githubData?.activeStagesDetails?.length
+    ? githubData.activeStagesDetails
+    : githubData?.activeRunDetails
+      ? [githubData.activeRunDetails]
+      : [];
+  const detailsByRunId = new Map<number, ActiveRunDetails>();
+  for (const details of activeStagesDetails) {
+    if (details.runId != null) detailsByRunId.set(details.runId, details);
+  }
+  // Servidor antigo sem runId: detalhe singular é da primeira etapa ativa.
+  if (detailsByRunId.size === 0 && activeStagesDetails[0] && activeStageRun) {
+    detailsByRunId.set(activeStageRun.id, activeStagesDetails[0]);
+  }
+  const stepProgressByRunId = new Map<number, { doneSteps: number; totalSteps: number }>();
+  for (const [runId, details] of detailsByRunId) {
+    stepProgressByRunId.set(runId, {
+      doneSteps: details.steps.filter((s) => s.status === "completed").length,
+      totalSteps: details.steps.length,
+    });
+  }
+  const updateProgress = computeUpdateProgress(latestGroup?.stages || [], stepProgressByRunId);
 
   // Ticker de 1 segundo para atualizar o cronômetro e a barra de progresso em tempo real quando houver deploy em andamento
   useEffect(() => {
@@ -773,6 +799,48 @@ export function AdminDeployMonitor() {
                 </div>
               </div>
 
+              {/* Barra ÚNICA de progresso da atualização inteira: um
+                  carregamento amarelo só, do deploy até smoke/Drive —
+                  antes a barra era só do deploy e as outras etapas
+                  ficavam rodando sem progresso na tela. */}
+              {latestGroup && updateProgress.totalStages > 0 && (
+                <div className="mt-4 space-y-1.5">
+                  <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5 text-xs">
+                    <span className="text-[10px] uppercase tracking-wider font-extrabold text-white/40">
+                      Progresso da atualização
+                    </span>
+                    <span className={`font-mono font-bold ${isUpdateActive ? "text-amber-400" : latestGroup.overall === "success" ? "text-emerald-400" : "text-red-400"}`}>
+                      {updateProgress.percent}% · {updateProgress.doneStages} de {updateProgress.totalStages} {updateProgress.totalStages === 1 ? "etapa pronta" : "etapas prontas"}
+                    </span>
+                  </div>
+                  <div
+                    role="progressbar"
+                    aria-label="Progresso da atualização"
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    aria-valuenow={updateProgress.percent}
+                    className="relative w-full h-3.5 bg-black/50 rounded-full overflow-hidden border border-white/10 p-0.5"
+                  >
+                    {/* Listras animadas no trilho: mesmo em 0% (tudo na
+                        fila) o carregamento amarelo aparece, sem fingir
+                        avanço que ainda não houve. */}
+                    {isUpdateActive && (
+                      <div className="absolute inset-0 bg-amber-500/10 motion-safe:animate-pulse" />
+                    )}
+                    <div
+                      className={`relative h-full rounded-full transition-all duration-1000 ease-out ${
+                        isUpdateActive
+                          ? "bg-gradient-to-r from-amber-500 to-yellow-400 shadow-[0_0_12px_rgba(245,158,11,0.55)]"
+                          : latestGroup.overall === "success"
+                            ? "bg-emerald-400"
+                            : "bg-red-400"
+                      }`}
+                      style={{ width: `${updateProgress.percent}%` }}
+                    />
+                  </div>
+                </div>
+              )}
+
               {/* Etapas da MESMA atualização, dentro do card único */}
               {latestGroup && latestGroup.stages.length > 0 && (
                 <div className="mt-4 p-4 bg-black/25 rounded-2xl border border-white/5">
@@ -792,8 +860,18 @@ export function AdminDeployMonitor() {
                           <Info className="w-4 h-4 text-white/30 shrink-0" />
                         )}
                         <span className="text-white/85 font-medium truncate">{stage.label}</span>
-                        <span className={`ml-auto shrink-0 font-semibold ${stage.state === "success" ? "text-emerald-400" : stage.state === "failure" ? "text-red-400" : stage.state === "unknown" ? "text-white/35" : "text-amber-400"}`}>
+                        <span className={`ml-auto shrink-0 text-right font-semibold ${stage.state === "success" ? "text-emerald-400" : stage.state === "failure" ? "text-red-400" : stage.state === "unknown" ? "text-white/35" : "text-amber-400"}`}>
                           {STAGE_STATE_TEXT[stage.state]}
+                          {(() => {
+                            // Progresso real da etapa rodando (smoke/Drive
+                            // também): passo atual dentro dela.
+                            const steps = stage.run ? stepProgressByRunId.get(stage.run.id) : undefined;
+                            return stage.state === "running" && steps && steps.totalSteps > 0 ? (
+                              <span className="block text-[10px] font-mono font-medium text-amber-400/70">
+                                passo {Math.min(steps.doneSteps + 1, steps.totalSteps)} de {steps.totalSteps}
+                              </span>
+                            ) : null;
+                          })()}
                         </span>
                         {stage.run && (
                           <a href={stage.run.html_url} target="_blank" rel="noopener noreferrer" className="shrink-0 text-white/40 hover:text-white" title={`Logs: ${stage.label}`}>
@@ -806,103 +884,80 @@ export function AdminDeployMonitor() {
                 </div>
               )}
 
-              {/* Painel ao vivo da etapa em execução — qualquer etapa
-                  (smoke/Drive/Android), não só o deploy: o servidor já
-                  busca os passos dela e descartar era desperdício. */}
-              {(isStageActive || (githubData?.activeRunDetails?.steps?.length ?? 0) > 0) && (
-                <div className="mt-4 p-4 sm:p-5 bg-black/25 border border-white/10 rounded-2xl space-y-3.5 animate-fade-in">
-                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                    <div className="flex items-center gap-2.5">
-                      <div className="p-2 bg-amber-500/20 text-amber-400 rounded-lg">
-                        <Clock className="w-4 h-4" />
-                      </div>
-                      <div>
-                        <span className="text-[10px] uppercase tracking-wider font-extrabold text-amber-400/90 block">
-                          Etapa em Execução
-                        </span>
-                        <span className="text-white font-bold text-sm">
-                          {githubData?.activeRunDetails?.currentStepName || (activeStageRun && isQueuedStatus(activeStageRun.status) ? "Preparando máquina virtual no GitHub..." : currentStage ? `Executando: ${currentStage.label}` : "Executando etapa da atualização...")}
-                        </span>
-                      </div>
-                    </div>
-
-                    {/* Previsão/barra usam média histórica do DEPLOY:
-                        fora dele (smoke/Android) seria número inventado. */}
-                    {isDeployActive && (
-                    <div className="flex flex-wrap items-center gap-2.5 text-xs">
-                      <div className="px-3 py-1.5 bg-black/40 rounded-xl border border-white/10 flex items-center gap-2">
-                        <Clock className="w-3.5 h-3.5 text-orange-400" />
-                        <span className="text-white/60 text-[11px]">Previsão restante:</span>
-                        <strong className="text-amber-400 font-mono font-bold text-sm">
-                          ~{formatDuration(liveRemainingSeconds)}
-                        </strong>
-                      </div>
-                      <div className="px-3 py-1.5 bg-amber-500/20 text-amber-300 rounded-xl border border-amber-500/30 font-bold font-mono text-xs flex items-center gap-1.5">
-                        <span className="w-2 h-2 rounded-full bg-amber-400"></span>
-                        {liveProgressPercent}%
-                      </div>
-                    </div>
-                    )}
-                  </div>
-
-                  {/* Barra de Progresso Visual (só deploy) */}
-                  {isDeployActive && (
-                  <div className="space-y-1">
-                    <div className="relative w-full h-3 bg-black/50 rounded-full overflow-hidden border border-white/10 p-0.5">
-                      <div
-                        className="h-full bg-gradient-to-r from-amber-500 via-orange-500 to-emerald-400 rounded-full transition-all duration-1000 ease-out shadow-[0_0_12px_rgba(245,158,11,0.5)]"
-                        style={{ width: `${liveProgressPercent}%` }}
-                      />
-                    </div>
-                    <div className="flex justify-between text-[10px] text-white/40 px-1 font-mono">
-                      <span>Início (0s)</span>
-                      <span>Média histórica: ~{formatDuration(avgDuration)}</span>
-                      <span>Conclusão</span>
-                    </div>
-                  </div>
-                  )}
-
-                  {/* Etapas / Steps do Workflow */}
-                  {githubData?.activeRunDetails?.steps && githubData.activeRunDetails.steps.length > 0 && (
-                    <div className="pt-1 border-t border-white/10">
-                      <span className="text-[10px] uppercase font-bold text-white/40 block mb-2">
-                        Passos do Pipeline (GitHub Actions):
-                      </span>
-                      <div className="flex flex-wrap gap-1.5 items-center">
-                        {githubData.activeRunDetails.steps.map((st, idx) => {
-                          const isDone = st.status === "completed" && st.conclusion === "success";
-                          const isRunning = st.status === "in_progress";
-                          const isFailed = isFailureConclusion(st.conclusion);
-
-                          return (
-                            <div
-                              key={idx}
-                              className={`text-[11px] px-2.5 py-1 rounded-lg flex items-center gap-1.5 font-medium border transition-colors ${
-                                isDone
-                                  ? "bg-emerald-500/10 border-emerald-500/30 text-emerald-300"
-                                  : isRunning
-                                  ? "bg-amber-500/20 border-amber-500/50 text-amber-300 font-bold"
-                                  : isFailed
-                                  ? "bg-red-500/20 border-red-500/40 text-red-300 font-bold"
-                                  : "bg-white/[0.03] border-white/5 text-white/40"
-                              }`}
-                            >
-                              {isDone ? (
-                                <CheckCircle2 className="w-3 h-3 text-emerald-400 shrink-0" />
-                              ) : isRunning ? (
-                                <Clock className="w-3 h-3 text-amber-400 shrink-0" />
-                              ) : isFailed ? (
-                                <XCircle className="w-3 h-3 text-red-400 shrink-0" />
-                              ) : (
-                                <span className="w-1.5 h-1.5 rounded-full bg-white/20 shrink-0" />
-                              )}
-                              <span>{st.name}</span>
+              {/* Passos ao vivo de TODAS as etapas em execução (smoke e
+                  Drive juntos inclusive) — sem segunda barra: o progresso
+                  é a barra única amarela acima. */}
+              {isStageActive && (
+                <div className="mt-4 p-4 sm:p-5 bg-black/25 border border-white/10 rounded-2xl space-y-4 animate-fade-in">
+                  {(latestGroup?.stages || [])
+                    .filter((stage) => stage.state === "running" || stage.state === "queued")
+                    .map((stage) => {
+                      const details = stage.run ? detailsByRunId.get(stage.run.id) : undefined;
+                      return (
+                        <div key={stage.kind} className="space-y-2.5">
+                          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              <div className="p-2 bg-amber-500/20 text-amber-400 rounded-lg shrink-0">
+                                <Clock className="w-4 h-4" />
+                              </div>
+                              <div className="min-w-0">
+                                <span className="text-[10px] uppercase tracking-wider font-extrabold text-amber-400/90 block truncate">
+                                  {stage.label}
+                                </span>
+                                <span className="text-white font-bold text-sm break-words">
+                                  {details?.currentStepName || (stage.state === "queued" ? "Preparando máquina virtual no GitHub..." : "Executando etapa da atualização...")}
+                                </span>
+                              </div>
                             </div>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  )}
+                            {/* Previsão usa média histórica do DEPLOY: fora
+                                dele seria número inventado. */}
+                            {stage.kind === "deploy" && (
+                              <div className="px-3 py-1.5 bg-black/40 rounded-xl border border-white/10 flex items-center gap-2 text-xs shrink-0 self-start sm:self-auto">
+                                <Clock className="w-3.5 h-3.5 text-orange-400" />
+                                <span className="text-white/60 text-[11px]">Previsão restante:</span>
+                                <strong className="text-amber-400 font-mono font-bold text-sm">
+                                  ~{formatDuration(liveRemainingSeconds)}
+                                </strong>
+                              </div>
+                            )}
+                          </div>
+                          {details && details.steps.length > 0 && (
+                            <div className="flex flex-wrap gap-1.5 items-center">
+                              {details.steps.map((st, idx) => {
+                                const isDone = st.status === "completed" && st.conclusion === "success";
+                                const isRunningStep = st.status === "in_progress";
+                                const isFailed = isFailureConclusion(st.conclusion);
+                                return (
+                                  <div
+                                    key={idx}
+                                    className={`text-[11px] px-2.5 py-1 rounded-lg flex items-center gap-1.5 font-medium border transition-colors ${
+                                      isDone
+                                        ? "bg-emerald-500/10 border-emerald-500/30 text-emerald-300"
+                                        : isRunningStep
+                                        ? "bg-amber-500/20 border-amber-500/50 text-amber-300 font-bold"
+                                        : isFailed
+                                        ? "bg-red-500/20 border-red-500/40 text-red-300 font-bold"
+                                        : "bg-white/[0.03] border-white/5 text-white/40"
+                                    }`}
+                                  >
+                                    {isDone ? (
+                                      <CheckCircle2 className="w-3 h-3 text-emerald-400 shrink-0" />
+                                    ) : isRunningStep ? (
+                                      <Clock className="w-3 h-3 text-amber-400 shrink-0" />
+                                    ) : isFailed ? (
+                                      <XCircle className="w-3 h-3 text-red-400 shrink-0" />
+                                    ) : (
+                                      <span className="w-1.5 h-1.5 rounded-full bg-white/20 shrink-0" />
+                                    )}
+                                    <span>{st.name}</span>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
                 </div>
               )}
 

@@ -232,3 +232,83 @@ export function groupUpdateRuns<T extends DeployRunLike & { head_sha?: string | 
     return (bDeploy || groupTime(b)) - (aDeploy || groupTime(a));
   });
 }
+
+/**
+ * Etapa "atual" do card: quem está rodando/na fila manda. Smoke em
+ * "waiting" (ainda nem apareceu no GitHub, run null) só é a atual se
+ * nada mais estiver ativo — senão ele escondia Drive/Android rodando
+ * e o painel de passos não abria (auditoria v208).
+ */
+export function pickCurrentUpdateStage<T extends DeployRunLike>(
+  stages: UpdateStage<T>[] | null | undefined,
+): UpdateStage<T> | null {
+  const list = stages || [];
+  return list.find((s) => s.state === "running" || s.state === "queued")
+    || list.find((s) => s.state === "waiting")
+    || null;
+}
+
+/**
+ * Barra ÚNICA de progresso da atualização (pedido do Near, 31/12/2026):
+ * um carregamento amarelo só, pra deploy + smoke + Drive + Android.
+ * Antes a barra era só do deploy — ele terminava e smoke/Drive ficavam
+ * "rodando agora" sem progresso nenhum na tela.
+ *
+ * Verdade sem inventar %: cada etapa pesa igual (é contagem de etapas,
+ * não previsão de tempo). Etapa pronta/encerrada vale inteira; etapa
+ * rodando vale pela fração REAL de passos concluídos dela no GitHub
+ * (passos vêm do servidor, pra TODAS as etapas ativas); fila/espera
+ * vale zero. Sem passos conhecidos, etapa rodando vale zero na conta —
+ * a barra mostra o piso provado, nunca um número chutado pelo relógio.
+ */
+export interface StageStepProgress {
+  doneSteps: number;
+  totalSteps: number;
+}
+
+export interface UpdateProgress {
+  /** 0–100, inteiro. 100 só com todas as etapas encerradas. */
+  percent: number;
+  /** Etapas com sucesso (rótulo "X de Y etapas prontas"). */
+  doneStages: number;
+  totalStages: number;
+}
+
+export function computeUpdateProgress<T extends DeployRunLike>(
+  stages: UpdateStage<T>[],
+  stepProgressByRunId: Map<number, StageStepProgress> | Record<number, StageStepProgress> = {},
+): UpdateProgress {
+  // Etapa "unknown" sem run é smoke que nunca apareceu na lista após a
+  // janela de espera: não é pendência, não segura a barra abaixo de 100.
+  const counted = (stages || []).filter((s) => !(s.state === "unknown" && !s.run));
+  if (counted.length === 0) return { percent: 0, doneStages: 0, totalStages: 0 };
+  const lookup = (runId?: number | null): StageStepProgress | undefined => {
+    if (runId == null) return undefined;
+    return stepProgressByRunId instanceof Map ? stepProgressByRunId.get(runId) : stepProgressByRunId[runId];
+  };
+  let fractionSum = 0;
+  let doneStages = 0;
+  for (const stage of counted) {
+    if (stage.state === "success") {
+      fractionSum += 1;
+      doneStages += 1;
+    } else if (stage.state === "failure" || stage.state === "unknown") {
+      // Encerrada (falhou ou terminou skipped/neutral): o trabalho dela
+      // acabou — conta inteira no avanço, sem contar como "pronta".
+      fractionSum += 1;
+    } else if (stage.state === "running") {
+      const steps = lookup(stage.run?.id);
+      if (steps && steps.totalSteps > 0) {
+        // Teto abaixo de 1: todos os passos conhecidos prontos mas run
+        // ainda ativo não é etapa pronta até o GitHub encerrar o run.
+        fractionSum += Math.min(0.95, Math.max(0, steps.doneSteps) / steps.totalSteps);
+      }
+    }
+    // queued/waiting: zero — ainda não começou, sem progresso inventado.
+  }
+  const allTerminal = counted.every((s) => s.state === "success" || s.state === "failure" || s.state === "unknown");
+  const percent = allTerminal
+    ? 100
+    : Math.min(99, Math.floor((fractionSum / counted.length) * 100));
+  return { percent, doneStages, totalStages: counted.length };
+}

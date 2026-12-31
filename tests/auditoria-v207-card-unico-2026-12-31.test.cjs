@@ -72,12 +72,15 @@ test("relogio unico: refresh atualiza currentTime e ticker deriva dos grupos", (
 
 test("passos da etapa ativa aparecem fora do deploy; estimativa e da etapa ativa", () => {
   const client = read("src/components/AdminDeployMonitor.tsx");
-  assert.ok(client.includes("isStageActive || (githubData?.activeRunDetails?.steps?.length ?? 0) > 0"));
-  assert.ok(client.includes("{isDeployActive && ("));
+  // v209: passos de TODAS as etapas ativas (smoke/Drive juntos), não só
+  // da primeira; previsão de tempo continua só na etapa de deploy.
+  assert.ok(client.includes("activeStagesDetails"));
+  assert.ok(client.includes('stage.state === "running" || stage.state === "queued"'));
+  assert.ok(client.includes('stage.kind === "deploy"'));
   assert.ok(client.includes("isFailureConclusion(st.conclusion)"));
   const server = read("server/routes/adminOps.ts");
-  assert.ok(server.includes("const elapsed = activeStageRun.durationSeconds;"));
-  assert.ok(server.includes('classifyWorkflowKind(activeStageRun.name) === "deploy"'));
+  assert.ok(server.includes("const elapsed = deployActiveRun.durationSeconds;"));
+  assert.ok(server.includes('activeStagesDetails.find((d) => d.kind === "deploy")'));
   assert.ok(!server.includes("const elapsed = latestRun.durationSeconds;"));
   assert.ok(server.includes("isFailureConclusion(failedStageRun.conclusion)"));
 });

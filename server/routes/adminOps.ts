@@ -1658,45 +1658,58 @@ adminOpsRouter.get("/github-runs", async (req: Request, res: Response) => {
       const latestGroup = groupUpdateRuns(runs)[0] || null;
       // Sem etapa ativa/falha no grupo mais novo, fica no run DESSE
       // grupo — nunca no deploy de commit anterior (auditoria v207).
-      const activeStageRun: any = latestGroup?.stages.find((st) => st.state === "running" || st.state === "queued")?.run || latestGroup?.runs[0] || latestRun;
       const failedStageRun: any = latestGroup?.stages.find((st) => st.state === "failure")?.run || latestGroup?.runs[0] || latestRun;
 
-      // Se houver deploy em andamento ou na fila, consultamos os jobs e steps em tempo real
-      let activeRunDetails: {
+      // Passos de TODAS as etapas ativas do commit (deploy, smoke, Drive,
+      // Android): a barra única do painel soma a fração real de passos de
+      // cada uma — consultar só a primeira deixava smoke/Drive sem
+      // progresso quando rodavam juntos (pedido do Near, 31/12/2026).
+      type ActiveStageDetails = {
+        runId: number;
+        kind: string;
         currentStepName: string | null;
         steps: Array<{ name: string; status: string; conclusion: string | null }>;
         estimatedRemainingSeconds: number;
         estimatedProgressPercent: number;
-      } | null = null;
-
-      if (activeStageRun && (activeStageRun.status === "in_progress" || isQueuedStatus(activeStageRun.status))) {
-        try {
-          const jobsUrl = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}/actions/runs/${activeStageRun.id}/jobs`;
-          const jobsRes = await fetch(jobsUrl, { signal: AbortSignal.timeout(15000), headers });
-          if (jobsRes.ok) {
+      };
+      const activeStages = (latestGroup?.stages || []).filter(
+        (st) => st.run && (st.state === "running" || st.state === "queued"),
+      );
+      const activeStagesDetails: ActiveStageDetails[] = (await Promise.all(
+        activeStages.map(async (stage): Promise<ActiveStageDetails | null> => {
+          const run: any = stage.run;
+          try {
+            const jobsUrl = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}/actions/runs/${run.id}/jobs`;
+            const jobsRes = await fetch(jobsUrl, { signal: AbortSignal.timeout(15000), headers });
+            if (!jobsRes.ok) return null;
             const jobsData: any = await jobsRes.json();
-            for (const job of jobsData.jobs || []) {
-              if (job.status === "in_progress" || job.status === "queued" || (job.steps && job.steps.length > 0)) {
-                const mappedSteps = (job.steps || []).map((s: any) => ({
-                  name: s.name,
-                  status: s.status, // "queued", "in_progress", "completed"
-                  conclusion: s.conclusion // "success", "failure", null
-                }));
-                const runningStep = mappedSteps.find((s: any) => s.status === "in_progress");
-                activeRunDetails = {
-                  currentStepName: runningStep?.name || (job.status === "queued" ? "Aguardando runner do GitHub..." : null),
-                  steps: mappedSteps,
-                  estimatedRemainingSeconds: 0,
-                  estimatedProgressPercent: 0
-                };
-                break;
-              }
-            }
+            // Todos os jobs do run (Android tem decide+build): passos de
+            // um job só subestimariam o avanço da etapa.
+            const mappedSteps = (jobsData.jobs || []).flatMap((job: any) =>
+              (job.steps || []).map((s: any) => ({
+                name: s.name,
+                status: s.status, // "queued", "in_progress", "completed"
+                conclusion: s.conclusion // "success", "failure", null
+              })),
+            );
+            const runningStep = mappedSteps.find((s: any) => s.status === "in_progress");
+            const anyJobQueued = (jobsData.jobs || []).some((job: any) => isQueuedStatus(job.status));
+            return {
+              runId: run.id,
+              kind: stage.kind,
+              currentStepName: runningStep?.name || (anyJobQueued || isQueuedStatus(run.status) ? "Aguardando runner do GitHub..." : null),
+              steps: mappedSteps,
+              estimatedRemainingSeconds: 0,
+              estimatedProgressPercent: 0
+            };
+          } catch (jobErr) {
+            console.warn("[AdminOps] Falha ao consultar steps do run em progresso:", jobErr);
+            return null;
           }
-        } catch (jobErr) {
-          console.warn("[AdminOps] Falha ao consultar steps do run em progresso:", jobErr);
-        }
-      }
+        }),
+      )).filter((d): d is ActiveStageDetails => d !== null);
+      // Compat: detalhe singular segue sendo o da primeira etapa ativa.
+      let activeRunDetails: ActiveStageDetails | null = activeStagesDetails[0] || null;
 
       // Se a última execução falhou, buscamos os jobs para descobrir o passo exato do erro
       let latestFailedJobStep: string | null = null;
@@ -1726,17 +1739,16 @@ adminOpsRouter.get("/github-runs", async (req: Request, res: Response) => {
         ? Math.round(successfulRuns.reduce((acc: number, r: any) => acc + r.durationSeconds, 0) / successfulRuns.length)
         : 85; // Média de ~85 segundos padrão
 
-      if (activeRunDetails && activeStageRun) {
-        // Estimativa é da etapa ATIVA, não do deploy já concluído; e a
-        // média histórica é do deploy — smoke/Drive/Android não ganham
-        // previsão inventada (0 = sem estimativa).
-        if (classifyWorkflowKind(activeStageRun.name) === "deploy") {
-          const elapsed = activeStageRun.durationSeconds;
-          activeRunDetails.estimatedRemainingSeconds = Math.max(5, averageDurationSeconds - elapsed);
-          activeRunDetails.estimatedProgressPercent = isQueuedStatus(activeStageRun.status)
-            ? 5
-            : Math.min(95, Math.max(8, Math.round((elapsed / averageDurationSeconds) * 100)));
-        }
+      // Previsão de tempo restante é só do deploy (média histórica dele);
+      // smoke/Drive/Android não ganham previsão inventada (0 = sem).
+      const deployDetails = activeStagesDetails.find((d) => d.kind === "deploy");
+      const deployActiveRun: any = activeStages.find((st) => st.kind === "deploy")?.run || null;
+      if (deployDetails && deployActiveRun) {
+        const elapsed = deployActiveRun.durationSeconds;
+        deployDetails.estimatedRemainingSeconds = Math.max(5, averageDurationSeconds - elapsed);
+        deployDetails.estimatedProgressPercent = isQueuedStatus(deployActiveRun.status)
+          ? 5
+          : Math.min(95, Math.max(8, Math.round((elapsed / averageDurationSeconds) * 100)));
       }
 
       const payload = {
@@ -1746,7 +1758,8 @@ adminOpsRouter.get("/github-runs", async (req: Request, res: Response) => {
         runs,
         latestFailedJobStep,
         averageDurationSeconds,
-        activeRunDetails
+        activeRunDetails,
+        activeStagesDetails
       };
       const isRunning = latestGroup?.overall === "running";
       const ttlMs = isRunning ? 12_000 : (hasToken ? 20_000 : 60_000);
