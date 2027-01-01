@@ -264,6 +264,15 @@ export function pickCurrentUpdateStage<T extends DeployRunLike>(
 export interface StageStepProgress {
   doneSteps: number;
   totalSteps: number;
+  /**
+   * Fração provada da etapa quando o run tem vários jobs (Android
+   * decide+build): média da fração de cada job. Sem isso, decide pronto
+   * com build ainda na fila (steps []) lia 4/4 = 95% da etapa e a barra
+   * recuava quando os passos do build apareciam (auditoria v209).
+   */
+  fraction?: number;
+  /** Jobs ainda sem passos conhecidos (na fila): UI não inventa "passo X de Y". */
+  pendingJobs?: number;
 }
 
 export interface UpdateProgress {
@@ -298,7 +307,9 @@ export function computeUpdateProgress<T extends DeployRunLike>(
       fractionSum += 1;
     } else if (stage.state === "running") {
       const steps = lookup(stage.run?.id);
-      if (steps && steps.totalSteps > 0) {
+      if (steps && typeof steps.fraction === "number" && Number.isFinite(steps.fraction)) {
+        fractionSum += Math.min(0.95, Math.max(0, steps.fraction));
+      } else if (steps && steps.totalSteps > 0) {
         // Teto abaixo de 1: todos os passos conhecidos prontos mas run
         // ainda ativo não é etapa pronta até o GitHub encerrar o run.
         fractionSum += Math.min(0.95, Math.max(0, steps.doneSteps) / steps.totalSteps);

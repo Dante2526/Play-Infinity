@@ -1091,7 +1091,7 @@ export async function extractLuluM3u8(
   }
 }
 
-/** Resolve stream HLS de Vidara HD ou Lulu HD via Streamberry (Dublado PT-BR primeiro). */
+/** Resolve stream HLS de Vidara HD via Streamberry (Dublado PT-BR primeiro). Lulu removido. */
 export async function resolveStreamberryProviderStream(opts: {
   id?: string | number;
   type: "movie" | "tv";
@@ -1104,6 +1104,19 @@ export async function resolveStreamberryProviderStream(opts: {
   /** Deadline TOTAL (catálogo + extração). Padrão 10s. */
   deadlineMs?: number;
 }): Promise<StreamberryStreamResolution> {
+  // Lulu removido em 2026-12-29 (origem morta): nenhum chamador fura a
+  // trava da rota — falha imediata, sem rede nem cache (auditoria v209:
+  // o cast consultava o provedor morto e esperava o deadline inteiro).
+  if (opts.provider === "lulu") {
+    return {
+      available: false,
+      provider: "lulu",
+      audio: "unknown",
+      audioUnknown: true,
+      resolvedAt: Date.now(),
+      failureKind: "definitive",
+    };
+  }
   const s = Math.max(1, Number(opts.season) || 1);
   const e = Math.max(1, Number(opts.episode) || 1);
   const key = streamberryStreamKey(opts);

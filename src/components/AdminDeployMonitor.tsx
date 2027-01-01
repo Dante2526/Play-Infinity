@@ -113,6 +113,7 @@ interface ActiveRunDetails {
   kind?: string;
   currentStepName: string | null;
   steps: RunStep[];
+  stepProgress?: { doneSteps: number; totalSteps: number; fraction: number; pendingJobs: number };
   estimatedRemainingSeconds: number;
   estimatedProgressPercent: number;
 }
@@ -341,9 +342,11 @@ export function AdminDeployMonitor() {
   if (detailsByRunId.size === 0 && activeStagesDetails[0] && activeStageRun) {
     detailsByRunId.set(activeStageRun.id, activeStagesDetails[0]);
   }
-  const stepProgressByRunId = new Map<number, { doneSteps: number; totalSteps: number }>();
+  const stepProgressByRunId = new Map<number, { doneSteps: number; totalSteps: number; fraction?: number; pendingJobs?: number }>();
   for (const [runId, details] of detailsByRunId) {
-    stepProgressByRunId.set(runId, {
+    // Servidor manda progresso por job (Android decide+build): decide
+    // pronto com build na fila não vira 4/4 da etapa (auditoria v209).
+    stepProgressByRunId.set(runId, details.stepProgress || {
       doneSteps: details.steps.filter((s) => s.status === "completed").length,
       totalSteps: details.steps.length,
     });
@@ -866,7 +869,17 @@ export function AdminDeployMonitor() {
                             // Progresso real da etapa rodando (smoke/Drive
                             // também): passo atual dentro dela.
                             const steps = stage.run ? stepProgressByRunId.get(stage.run.id) : undefined;
-                            return stage.state === "running" && steps && steps.totalSteps > 0 ? (
+                            if (stage.state !== "running" || !steps) return null;
+                            // Job seguinte ainda sem passos: não inventa
+                            // "passo 4 de 4" com o build na fila.
+                            if (steps.pendingJobs) {
+                              return (
+                                <span className="block text-[10px] font-mono font-medium text-amber-400/70">
+                                  aguardando próximo job
+                                </span>
+                              );
+                            }
+                            return steps.totalSteps > 0 ? (
                               <span className="block text-[10px] font-mono font-medium text-amber-400/70">
                                 passo {Math.min(steps.doneSteps + 1, steps.totalSteps)} de {steps.totalSteps}
                               </span>

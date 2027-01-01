@@ -104,33 +104,13 @@ test('resolveStreamberryProviderStream resolve Vidara via POST /api/stream prior
   assert.equal(res.m3u8, 'https://s10-s251300.s1q2105.com/hls/abc/master.m3u8?token=xyz');
 });
 
-test('resolveStreamberryProviderStream resolve Lulu via unpack Dean Edwards e bloqueia redirect SSRF', async () => {
-  const packed = `eval(function(p,a,c,k,e,d){return p}('0:"1://2.3-4.5/6/7.8"',9,9,'file|https|cdn1|cdn|tnmr|org|hls|master|m3u8'.split('|'),0,{}))`;
-  global.fetch = async (url) => {
-    const u = String(url);
-    if (u.includes('/api/v1/movies/cara-de-barro-1400940')) {
-      return new Response(JSON.stringify({
-        title: 'Cara-de-Barro',
-        tmdbId: 1400940,
-        players: [
-          { serverName: 'LULU DUB', embedUrl: 'https://lplaygo.com/e/ikrqsi76sua5', audioType: 'DUBLADO', isActive: true },
-        ],
-      }), { status: 200 });
-    }
-    // lplaygo.com redireciona p/ luplaylu.com (host atual do embed Lulu).
-    if (u === 'https://lplaygo.com/e/ikrqsi76sua5') {
-      return new Response(null, { status: 302, headers: { location: 'https://luplaylu.com/e/ikrqsi76sua5' } });
-    }
-    if (u === 'https://luplaylu.com/e/ikrqsi76sua5') {
-      return new Response(`<script>${packed}</script>`, { status: 200 });
-    }
-    return new Response('Not Found', { status: 404 });
-  };
-
+test('resolveStreamberryProviderStream: Lulu removido falha imediato sem rede; extract bloqueia SSRF', async () => {
+  let fetchCalls = 0;
+  global.fetch = async () => { fetchCalls += 1; return new Response('Not Found', { status: 404 }); };
   const res = await api.resolveStreamberryProviderStream({ id: 1400940, type: 'movie', name: 'Cara-de-Barro', provider: 'lulu' });
-  assert.equal(res.available, true);
-  assert.equal(res.audio, 'dub');
-  assert.equal(res.m3u8, 'https://cdn1.cdn-tnmr.org/hls/master.m3u8');
+  assert.equal(res.available, false);
+  assert.equal(res.provider, 'lulu');
+  assert.equal(fetchCalls, 0, 'provedor removido nao pode gerar requisicao');
 
   // Redirect SSRF deve ser bloqueado
   global.fetch = async () => new Response(null, { status: 302, headers: { location: 'https://127.0.0.1/secret' } });

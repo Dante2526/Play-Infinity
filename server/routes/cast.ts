@@ -9,8 +9,10 @@ const router = Router();
  * sozinha, então só serve stream reproduzível (HLS/MP4) — página embed
  * do WatchPlayer/VIP era devolvida aqui e o CastModal rejeitava em
  * isDirectCastUrl(), ou seja, cast sem MixDrop sempre falhava depois de
- * "encontrar" fonte. Agora resolve até o HLS direto (Vidara/Lulu via
- * Streamberry, servido pelo proxy assinado same-origin que a TV alcança)
+ * "encontrar" fonte. Agora resolve até o HLS direto (Vidara via
+ * Streamberry, servido pelo proxy assinado same-origin que a TV alcança;
+ * Lulu removido em 2026-12-29 — consultá-lo aqui travava o cast até o
+ * deadline mesmo com o Vidara pronto, auditoria v209)
  * ou responde erro honesto sem entregar embed.
  */
 router.get("/api/find-cast-source", async (req, res) => {
@@ -42,24 +44,16 @@ router.get("/api/find-cast-source", async (req, res) => {
     }
 
     const type = mediaType === "series" ? "tv" as const : "movie" as const;
-    const attempts = await Promise.allSettled(
-      (["vidara", "lulu"] as const).map((provider) =>
-        resolveStreamberryProviderStream({
-          id: tmdbId,
-          type,
-          season,
-          episode,
-          name,
-          provider,
-          deadlineMs: 9000,
-        }),
-      ),
-    );
-    const resolved = attempts
-      .flatMap((a) => (a.status === "fulfilled" ? [a.value] : []))
-      .filter((r) => r.available && r.m3u8);
-    // Dublado pt-BR primeiro (prioridade do produto), depois qualquer um.
-    const best = resolved.find((r) => r.audio === "dub") || resolved[0];
+    const resolved = await resolveStreamberryProviderStream({
+      id: tmdbId,
+      type,
+      season,
+      episode,
+      name,
+      provider: "vidara",
+      deadlineMs: 9000,
+    });
+    const best = resolved.available && resolved.m3u8 ? resolved : null;
     if (!best?.m3u8) {
       return res.json({
         success: false,

@@ -1669,6 +1669,7 @@ adminOpsRouter.get("/github-runs", async (req: Request, res: Response) => {
         kind: string;
         currentStepName: string | null;
         steps: Array<{ name: string; status: string; conclusion: string | null }>;
+        stepProgress: { doneSteps: number; totalSteps: number; fraction: number; pendingJobs: number };
         estimatedRemainingSeconds: number;
         estimatedProgressPercent: number;
       };
@@ -1694,11 +1695,31 @@ adminOpsRouter.get("/github-runs", async (req: Request, res: Response) => {
             );
             const runningStep = mappedSteps.find((s: any) => s.status === "in_progress");
             const anyJobQueued = (jobsData.jobs || []).some((job: any) => isQueuedStatus(job.status));
+            // Progresso por JOB, não por passo solto: Android decide
+            // pronto + build na fila (steps []) não é 4/4 da etapa —
+            // é metade (um job de dois). Job sem passos vale zero na
+            // média, então a barra não salta pra ~95% nem recua quando
+            // os passos do build aparecem (auditoria v209).
+            const jobs = jobsData.jobs || [];
+            const pendingJobs = jobs.filter((job: any) => job.status !== "completed" && !(job.steps?.length)).length;
+            const jobFractions = jobs.map((job: any) => {
+              const steps = job.steps || [];
+              if (job.status === "completed") return 1;
+              if (!steps.length) return 0;
+              return steps.filter((s: any) => s.status === "completed").length / steps.length;
+            });
+            const stepProgress = {
+              doneSteps: mappedSteps.filter((s: any) => s.status === "completed").length,
+              totalSteps: mappedSteps.length,
+              fraction: jobFractions.length ? jobFractions.reduce((a: number, b: number) => a + b, 0) / jobFractions.length : 0,
+              pendingJobs,
+            };
             return {
               runId: run.id,
               kind: stage.kind,
               currentStepName: runningStep?.name || (anyJobQueued || isQueuedStatus(run.status) ? "Aguardando runner do GitHub..." : null),
               steps: mappedSteps,
+              stepProgress,
               estimatedRemainingSeconds: 0,
               estimatedProgressPercent: 0
             };
