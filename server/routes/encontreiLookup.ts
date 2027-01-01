@@ -25,10 +25,8 @@
  */
 import { Router } from "express";
 import { readHealthPrefix } from '../services/playbackHealth';
-import { SqliteEpisodeIndex } from "../services/vizerSqliteStore";
 import {
   loadCatalogs,
-  getEncontreiSeasonEpisodes,
   getEncontreiMovieIndex,
   getEncontreiEpisodeIndex,
   getEncontreiSeriesSeasonsIndex,
@@ -63,7 +61,7 @@ export { resolveEncontreiEpisode, resolveEncontreiMovie, getEncontreiResolverSta
 import { getByseSources, getPlaybackCataloguePresence } from "../services/catalogueSources";
 import { getAnidigitalStore } from "../services/anidigitalSqliteStore";
 import { getMeusAnimesStore } from "../services/meusanimesSqliteStore";
-import { getMeusAnimesSeasonEpisodesForUiSeason } from "../services/meusanimesResolver";
+import { getCatalogSeasonEpisodes, getCatalogSeasons } from "../services/catalogSeasonEvidence";
 import {
   PlayableProbeCache, getProbeCacheKey, normalizeBatchItems, evidenceFromPresence,
   evidenceFromCatalogEntry, evidenceFromSaimoEntry, mergeEvidence, mapWithConcurrency,
@@ -186,22 +184,13 @@ router.get('/api/catalog-season', async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   try {
     loadCatalogs();
+    applyCatalogOverlay();
     const key = `${id}:${season}`;
-    // Episódios do índice Vizer somam sempre (Encontrei e Vizer publicam em ritmos diferentes).
-    const vizerNumbers: number[] = [];
-    const vizerEpisodeIndex = getVizerEpisodeIndex();
-    if (vizerEpisodeIndex instanceof SqliteEpisodeIndex) {
-      vizerNumbers.push(...vizerEpisodeIndex.seasonEpisodes(id, season));
-    } else {
-      const prefix = `${id}:${season}:`;
-      for (const [k, ep] of vizerEpisodeIndex as Map<string, any>) {
-        if (k.startsWith(prefix) && Number.isInteger(ep.episode) && ep.episode > 0) vizerNumbers.push(ep.episode);
-      }
-    }
-    // Episódios do MeusAnimes mapeados para a temporada da UI também somam
-    // (ex.: Black Clover T5 tem 1..9 no Encontrei e 1..13 no MeusAnimes T2).
-    const meusAnimesNumbers = getMeusAnimesSeasonEpisodesForUiSeason(id, season);
-    const union = (a: number[]) => [...new Set([...a, ...vizerNumbers, ...meusAnimesNumbers])].sort((x, y) => x - y);
+    // Evidência local de TODOS os catálogos (Encontrei/Vizer/Saimo/
+    // AniDigital/MeusAnimes-UI): título só-Saimo (Hilda Furacão) tem
+    // grade, igual ao catálogo/batch que já o enxergavam.
+    const catalogNumbers = getCatalogSeasonEpisodes(id, season);
+    const union = (a: number[]) => [...new Set([...a, ...catalogNumbers])].sort((x, y) => x - y);
     const cached = seasonListingCache.get(key);
     if (cached && cached.expires > Date.now()) {
       return res.json({ season, episodes: union(cached.episodes), source: 'encontrei-live' });
@@ -232,7 +221,7 @@ router.get('/api/catalog-season', async (req, res) => {
       }
     }
     // A partial local snapshot must not be padded to the TMDB episode count.
-    const episodes = union(getEncontreiSeasonEpisodes(id, season));
+    const episodes = union([]);
     return res.json({ season, episodes, source: 'snapshot' });
   } catch {
     return res.status(503).json({ error: 'Lista de episódios temporariamente indisponível' });
@@ -255,6 +244,7 @@ router.get("/api/series-seasons-available", async (req, res) => {
       keysToDelete.forEach(k => _verifiedSeasonsCache.delete(k));
     }
     loadCatalogs();
+    applyCatalogOverlay();
     const tmdbId = Number(req.query.tmdb_id);
     if (!Number.isInteger(tmdbId) || tmdbId < 1 || tmdbId > 9999999999) {
       return res.status(400).json({ error: "tmdb_id inválido" });
@@ -290,11 +280,9 @@ router.get("/api/series-seasons-available", async (req, res) => {
     //    afeta seasons que não estão no catálogo — nunca esconde catalogSeasons.
     // ============================================================================
 
-    const vizerSeasons = getVizerSeriesSeasonsIndex().get(tmdbId) || [];
-    const encontreiSeasons = getEncontreiSeriesSeasonsIndex().get(tmdbId) || [];
-    const catalogSeasons = Array.from(
-      new Set([...vizerSeasons, ...encontreiSeasons])
-    ).sort((a, b) => a - b);
+    // Todos os catálogos locais (Encontrei/Vizer/Saimo/AniDigital/
+    // MeusAnimes-UI) — mesma evidência do catálogo/batch/presença.
+    const catalogSeasons = getCatalogSeasons(tmdbId, candidateSeasons);
 
     // Seasons que precisam de probe network (estão em candidates mas NÃO
     // em catálogo): TODAS as candidatas — o slice(0,4) escondia a

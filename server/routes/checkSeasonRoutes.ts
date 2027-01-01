@@ -1,6 +1,7 @@
 import { Router } from "express";
 import { seasonAvailabilityCache, seasonAvailabilityCacheTtlMs, watchPlayerWorkingPrefixCache, WATCH_PLAYER_WORKING_PREFIX_TTL_MS as PREFIX_CACHE_TTL } from "../utils/caches";
-import { getEncontreiSeasonEpisodes } from "../services/catalogueStore";
+import { getCatalogSeasonEpisodes } from "../services/catalogSeasonEvidence";
+import { applyCatalogOverlay } from "../services/catalogueSync";
 import { isWatchPlayerUnavailablePage, verifyWatchPlayerHtmlStreamVerdict } from "../services/playbackChecks";
 import { classifyHttpFailureStatus, fetchWithValidatedRedirects, readTextWithCap } from "../utils/httpSecurity";
 import { isPrivateOrLocalHost, isSuperflixDetected, validateSafeUrlAsync } from "../utils/helpers";
@@ -98,13 +99,15 @@ const checkEpisodeInflight = new Map<string, Promise<boolean | null>>();
         });
       }
 
-      // 1. Verifica se a temporada possui episódios no catálogo Encontrei (MixDrop)
+      // 1. Verifica se a temporada possui episódios nos catálogos locais
       const numericId = parseInt(tmdbId, 10);
       const catalogEpisodeNumbers = new Set<number>();
 
       try {
-        // Encontrei (MixDrop) — usa índice em memória (sem re-parsear 14 MB por request)
-        for (const epNum of getEncontreiSeasonEpisodes(numericId, season)) {
+        applyCatalogOverlay();
+        // Todos os catálogos locais (Encontrei/Vizer/Saimo/AniDigital/
+        // MeusAnimes-UI) — título só-Saimo não nasce inconclusivo.
+        for (const epNum of getCatalogSeasonEpisodes(numericId, season)) {
           catalogEpisodeNumbers.add(epNum);
         }
       } catch (err) {
