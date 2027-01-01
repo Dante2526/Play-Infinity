@@ -5,6 +5,7 @@ import { getFriendlyErrorMessage } from "../../utils/errorTranslator";
 import { TurnstileWidget } from "../TurnstileWidget";
 import { isNativeAppOrWebView } from "../../utils/isNativeAppOrWebView";
 import { registerAdminFcmToken } from "../../services/pushNotifications";
+import { checkLoginGuard, reportLoginGuard, isCredentialFailure } from "../../services/loginGuardClient";
 
 interface AdminLoginProps {
   onBack: () => void;
@@ -25,6 +26,12 @@ export function AdminLogin({ onBack, onAuthenticated }: AdminLoginProps) {
 
     let tempApp: any = null;
     try {
+      // Mesma guarda do login do cliente: 5 erros (conta+IP) -> 15 min.
+      const guard = await checkLoginGuard(email, "login");
+      if (guard.blocked) {
+        setError(guard.message || "Muitas tentativas sem sucesso. Aguarde 15 minutos e tente novamente.");
+        return;
+      }
       // Verifica num app secundário em memória: tentar o painel com
       // conta sem privilégio NÃO pode derrubar a sessão principal
       // (todas as abas caíam no login). Só admin confirmado entra
@@ -37,6 +44,7 @@ export function AdminLogin({ onBack, onAuthenticated }: AdminLoginProps) {
         catch { return getAuth(tempApp); }
       })();
       const verified = await signInWithEmailAndPassword(tempAuth, email, password);
+      void reportLoginGuard(email, "success", "login");
       const adminEmails = ["naylanmoreira350@gmail.com", "cbeth761@gmail.com"];
       const verifiedEmail = verified.user.email?.trim().toLowerCase() || "";
       if (adminEmails.includes(verifiedEmail)) {
@@ -50,7 +58,12 @@ export function AdminLogin({ onBack, onAuthenticated }: AdminLoginProps) {
         setError("Acesso negado. Este e-mail não possui privilégios de administrador.");
       }
     } catch (err: any) {
-      setError(getFriendlyErrorMessage(err, "Erro ao autenticar. Verifique suas credenciais."));
+      let friendly = getFriendlyErrorMessage(err, "Erro ao autenticar. Verifique suas credenciais.");
+      if (isCredentialFailure(err?.code)) {
+        const guard = await reportLoginGuard(email, "failure", "login");
+        if (guard.blocked && guard.message) friendly = guard.message;
+      }
+      setError(friendly);
     } finally {
       if (tempApp) {
         const { deleteApp } = await import("firebase/app").catch(() => ({ deleteApp: null as any }));

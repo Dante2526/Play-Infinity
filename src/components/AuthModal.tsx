@@ -19,6 +19,7 @@ import {
   captureAcquisitionSourceFromUrl
 } from "../services/referralService";
 import { registerOwnPassword } from "../services/passwordVaultClient";
+import { checkLoginGuard, reportLoginGuard, isCredentialFailure } from "../services/loginGuardClient";
 
 interface AuthModalProps {
   isOpen: boolean;
@@ -70,6 +71,13 @@ export function AuthModal({ isOpen, onClose, isDismissible = true }: AuthModalPr
     }
     setLoading(true);
     try {
+      // Guarda no servidor: 5 pedidos de recuperação (conta+IP) -> 15 min.
+      const guard = await checkLoginGuard(email, "reset");
+      if (guard.blocked) {
+        setError(guard.message || "Muitas tentativas. Aguarde alguns minutos e tente novamente.");
+        return;
+      }
+      await reportLoginGuard(email, "attempt", "reset");
       await sendPasswordResetEmail(auth, email.trim());
       setResetSent(true);
     } catch (err: any) {
@@ -126,6 +134,12 @@ export function AuthModal({ isOpen, onClose, isDismissible = true }: AuthModalPr
 
     try {
       if (isLogin) {
+        // Guarda no servidor: 5 erros (conta+IP) -> espera 15 min.
+        const guard = await checkLoginGuard(email, "login");
+        if (guard.blocked) {
+          setError(guard.message || "Muitas tentativas sem sucesso. Aguarde 15 minutos e tente novamente.");
+          return;
+        }
         // Limpa resquícios locais de contas anteriores antes de logar.
         // clearLocalUserData cobre TODAS as chaves reais de dados de conta
         // (playinfinity_user_favorites, favorite_timestamps, read_notifications,
@@ -149,6 +163,7 @@ export function AuthModal({ isOpen, onClose, isDismissible = true }: AuthModalPr
         }
 
         const userCred = await signInWithEmailAndPassword(auth, email.trim(), password);
+        void reportLoginGuard(email, "success", "login");
         // Verifica se a conta ainda existe no Firestore (não foi revogada/excluída)
         try {
           let userSnap = await getDocFromServer(doc(db, "usuarios", userCred.user.uid));
@@ -288,7 +303,14 @@ export function AuthModal({ isOpen, onClose, isDismissible = true }: AuthModalPr
       // primeiro toque já dentro do site real (logado, fora do admin).
       onClose(); // Autenticação com sucesso
     } catch (err: any) {
-      const friendly = getFriendlyErrorMessage(err, "Erro na autenticação. Tente novamente.");
+      let friendly = getFriendlyErrorMessage(err, "Erro na autenticação. Tente novamente.");
+      if (isLogin && isCredentialFailure(err?.code)) {
+        const guard = await reportLoginGuard(email, "failure", "login");
+        if (guard.blocked && guard.message) friendly = guard.message;
+        else if (typeof guard.remaining === "number" && guard.remaining > 0 && guard.remaining <= 2) {
+          friendly += ` Restam ${guard.remaining} tentativa${guard.remaining === 1 ? "" : "s"} antes da espera de 15 minutos.`;
+        }
+      }
       setError(friendly);
       const isExpectedAuthOrNetworkError =
         err.code === "auth/invalid-credential" ||

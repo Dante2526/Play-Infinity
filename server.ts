@@ -48,6 +48,7 @@ import mixdropRouter from "./server/routes/mixdrop";
 import playbackHealthRouter from "./server/routes/playbackHealth";
 import playTelemetryRouter from "./server/routes/playTelemetry";
 import castRouter from "./server/routes/cast";
+import authGuardRouter from "./server/routes/authGuardRoutes";
 import tmdbProxyRouter from "./server/routes/tmdbProxy";
 import trailerRouter from "./server/routes/trailerRoutes";
 import skipMarkerRouter from "./server/routes/skipMarkerRoutes";
@@ -668,6 +669,7 @@ app.use(mixdropRouter);
 app.use(playbackHealthRouter);
 app.use(playTelemetryRouter);
 app.use(castRouter);
+app.use(authGuardRouter);
 // TMDB Proxy com cache LRU de 15 min + dedup de requests inflight — substitui a
 // rota antiga inline (sem cache) que ficava no fim deste arquivo.
 app.use(tmdbProxyRouter);

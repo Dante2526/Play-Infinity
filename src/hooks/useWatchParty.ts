@@ -169,6 +169,15 @@ export function useWatchParty(deps: UseWatchPartyDeps): WatchPartyUi {
   const attemptedServerKeyRef = useRef("");
   const autoJoinAttemptedRef = useRef("");
   const leavingRef = useRef(false);
+  // Fechar o player desmonta o modal: create/join ainda em voo não pode
+  // entrar numa instância morta (sala órfã + dono vazado em roomOwners).
+  const mountedRef = useRef(false);
+  const enterGenRef = useRef(0);
+  const enterInFlightRef = useRef(false);
+  // Join reivindica a sala antes do await: se o player fechar e reabrir
+  // na mesma sala, a instância nova já é dona quando a antiga resolve —
+  // e o abandono da antiga não apaga a presença/sala da nova.
+  const pendingClaimRef = useRef<string | null>(null);
 
   const resetLocal = useCallback((message?: string) => {
     if (codeRef.current) releaseRoomOwnership(codeRef.current, ownerRef.current);
@@ -194,8 +203,16 @@ export function useWatchParty(deps: UseWatchPartyDeps): WatchPartyUi {
     if (message) setNotice(message);
   }, []);
 
+  const abandonResolvedRoom = useCallback((resolvedCode: string, resolvedRole: WatchPartyRole) => {
+    // Outra instância (reabertura na mesma sala) já reivindicou/entrou:
+    // a presença no Firestore é dela agora; sair aqui a derrubaria.
+    if ((roomOwners.get(resolvedCode)?.size ?? 0) > 0) return;
+    void leaveWatchRoom(resolvedCode, resolvedRole);
+  }, []);
+
   const enterRoom = useCallback((nextCode: string, nextRole: WatchPartyRole, nextRoom: WatchRoom) => {
     claimRoomOwnership(nextCode, ownerRef.current);
+    if (pendingClaimRef.current === nextCode) pendingClaimRef.current = null;
     leavingRef.current = false;
     const previousCode = codeRef.current;
     if (previousCode && previousCode !== nextCode) {
@@ -225,7 +242,9 @@ export function useWatchParty(deps: UseWatchPartyDeps): WatchPartyUi {
       setChatLoaded(false);
       lastChatSentAtRef.current = 0;
     }
-    void currentPartyUser().then((u) => setSelfUid(u.uid)).catch(() => setSelfUid(null));
+    void currentPartyUser()
+      .then((u) => { if (mountedRef.current) setSelfUid(u.uid); })
+      .catch(() => { if (mountedRef.current) setSelfUid(null); });
     setCode(nextCode);
     setRoom(nextRoom);
     setRole(nextRole);
@@ -235,7 +254,9 @@ export function useWatchParty(deps: UseWatchPartyDeps): WatchPartyUi {
   }, []);
 
   const create = useCallback(async () => {
-    if (codeRef.current) return;
+    if (codeRef.current || enterInFlightRef.current) return;
+    enterInFlightRef.current = true;
+    const gen = ++enterGenRef.current;
     setStatus("busy");
     setError(null);
     setNotice(null);
@@ -245,14 +266,23 @@ export function useWatchParty(deps: UseWatchPartyDeps): WatchPartyUi {
         media: d.media,
         local: d.getLocalState(),
       });
+      if (!mountedRef.current || gen !== enterGenRef.current) {
+        // Fechou (ou saiu) durante a criação: encerra a sala recém-criada
+        // sem entrar — nada de sala órfã nem dono vazado em roomOwners.
+        abandonResolvedRoom(createdCode, "host");
+        return;
+      }
       enterRoom(createdCode, "host", createdRoom);
       lastPublishedRef.current = createdRoom.state;
       lastPublishedMediaKeyRef.current = mediaIdentityKey(createdRoom.media);
     } catch (err) {
+      if (!mountedRef.current || gen !== enterGenRef.current) return;
       setStatus("idle");
       setError(err instanceof WatchPartyError ? err.message : "Não foi possível criar a sala agora.");
+    } finally {
+      enterInFlightRef.current = false;
     }
-  }, [enterRoom]);
+  }, [abandonResolvedRoom, enterRoom]);
 
   const join = useCallback(async (codeInput: string) => {
     const normalized = normalizePartyCode(codeInput);
@@ -260,20 +290,44 @@ export function useWatchParty(deps: UseWatchPartyDeps): WatchPartyUi {
       setError("Código inválido. Confira e tente de novo.");
       return;
     }
-    if (codeRef.current === normalized) return;
+    if (codeRef.current === normalized || enterInFlightRef.current) return;
+    enterInFlightRef.current = true;
+    const gen = ++enterGenRef.current;
+    // Reivindica antes do await (auto-join incluso): reabertura na mesma
+    // sala segura a presença enquanto esta tentativa ainda resolve.
+    claimRoomOwnership(normalized, ownerRef.current);
+    pendingClaimRef.current = normalized;
     setStatus("busy");
     setError(null);
     setNotice(null);
     try {
       const { room: joinedRoom, role: joinedRole } = await joinWatchRoom(normalized);
+      if (!mountedRef.current || gen !== enterGenRef.current) {
+        if (pendingClaimRef.current === normalized) pendingClaimRef.current = null;
+        releaseRoomOwnership(normalized, ownerRef.current);
+        abandonResolvedRoom(normalized, joinedRole);
+        return;
+      }
       enterRoom(normalized, joinedRole, joinedRoom);
     } catch (err) {
+      if (pendingClaimRef.current === normalized) pendingClaimRef.current = null;
+      if (codeRef.current !== normalized) releaseRoomOwnership(normalized, ownerRef.current);
+      if (!mountedRef.current || gen !== enterGenRef.current) return;
       setStatus(codeRef.current ? (roleRef.current ?? "idle") : "idle");
       setError(err instanceof WatchPartyError ? err.message : "Não foi possível entrar na sala agora.");
+    } finally {
+      enterInFlightRef.current = false;
     }
-  }, [enterRoom]);
+  }, [abandonResolvedRoom, enterRoom]);
 
   const leave = useCallback(async () => {
+    // Sair também cancela create/join em voo: quando resolver, abandona
+    // a sala em vez de entrar depois do clique em sair.
+    enterGenRef.current++;
+    if (pendingClaimRef.current && pendingClaimRef.current !== codeRef.current) {
+      releaseRoomOwnership(pendingClaimRef.current, ownerRef.current);
+      pendingClaimRef.current = null;
+    }
     const currentCode = codeRef.current;
     if (currentCode) releaseRoomOwnership(currentCode, ownerRef.current);
     cancelPendingLeave(currentCode);
@@ -535,11 +589,19 @@ export function useWatchParty(deps: UseWatchPartyDeps): WatchPartyUi {
   // cancelada se o efeito remontar (StrictMode em dev simula
   // desmontagem sem fechar o player de verdade).
   useEffect(() => {
+    mountedRef.current = true;
     // Remontagem da mesma instância (StrictMode): cancela o leave que a
     // desmontagem simulada agendou p/ a sala ainda aberta aqui.
     if (codeRef.current) claimRoomOwnership(codeRef.current, ownerRef.current);
+    if (pendingClaimRef.current) claimRoomOwnership(pendingClaimRef.current, ownerRef.current);
     leavingRef.current = false;
     return () => {
+      mountedRef.current = false;
+      // Join em voo: solta a reivindicação pendente; quando a promessa
+      // resolver, o abandono sai da sala (se ninguém reabriu nela).
+      if (pendingClaimRef.current && pendingClaimRef.current !== codeRef.current) {
+        releaseRoomOwnership(pendingClaimRef.current, ownerRef.current);
+      }
       const currentCode = codeRef.current;
       const currentRole = roleRef.current;
       if (!currentCode || !currentRole) return;
