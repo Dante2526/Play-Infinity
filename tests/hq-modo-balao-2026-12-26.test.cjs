@@ -431,7 +431,7 @@ test('zoom: contorno preto na forma, realce de texto e máscara de caixa colorid
     return [outlined[i], outlined[i + 3]];
   };
   assert.deepEqual(px(23, 45), [0, 255], 'anel preto fora da forma');
-  assert.ok(px(25, 45)[0] > 0 && px(25, 45)[0] < 250, 'franja interna sem segundo contorno cheio (v216)');
+  assert.equal(px(25, 45)[0], 0, 'borda interna sólida (v218: d<=0.6 era código morto, contorno sumia)');
   assert.deepEqual(px(27, 45), [250, 255], 'logo dentro da borda intacto');
   assert.deepEqual(px(60, 45), [250, 255], 'interior intacto');
   assert.deepEqual(px(10, 45), [0, 0], 'longe da forma continua transparente');

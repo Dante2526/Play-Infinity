@@ -2261,10 +2261,264 @@ export function balloonMaskCropTouch(
   };
 }
 
+export interface BalloonContourPoint {
+  x: number;
+  y: number;
+}
+
 /**
- * Contorno preto fino, contínuo e anti-serrilhado por campo de distância
- * Euclidiano: traço limpo de quadrinho em volta do balão e da pontinha,
- * sem borda grossa tremida nem degraus quadrados.
+ * Espessura do contorno vetorial na resolução de saída: proporcional
+ * ao menor lado (~1,2%), pra render ~2px nítidos quando o celular
+ * reduz a saída (até 1800px) pra ~350px CSS. O raio antigo de
+ * 1,3–2px na saída virava ~0,3px na tela e o contorno sumia
+ * (auditoria v217, prints "BRUNCH."/"CAVALHEIRO").
+ */
+export function balloonOutlineStrokeWidth(width: number, height: number): number {
+  const min = Math.min(width, height);
+  if (!(min > 0) || !Number.isFinite(min)) return 4;
+  return Math.max(4, Math.round(min * 0.012));
+}
+
+/**
+ * Contorno externo da máscara (Moore-Neighbor, O(perímetro)) sobre o
+ * maior componente conexo: componente solto menor (ruído/vizinho
+ * encostado na diagonal) fica fora e furo interno não vira borda.
+ * Null = máscara vazia/pequena demais — quem chama cai no caminho
+ * raster antigo ou no fallback oval, nunca num recorte inventado.
+ */
+export function extractBalloonContour(
+  alpha: Uint8ClampedArray,
+  width: number,
+  height: number,
+  threshold = 128,
+): BalloonContourPoint[] | null {
+  if (width < 8 || height < 8 || alpha.length < width * height) return null;
+  const total = width * height;
+  const labels = new Int32Array(total).fill(-1);
+  let bestLabel = -1;
+  let bestSize = 0;
+  let labelCount = 0;
+  const stack: number[] = [];
+  for (let start = 0; start < total; start += 1) {
+    if (alpha[start] < threshold || labels[start] !== -1) continue;
+    const label = labelCount;
+    labelCount += 1;
+    let size = 0;
+    stack.length = 0;
+    stack.push(start);
+    labels[start] = label;
+    while (stack.length > 0) {
+      const i = stack.pop() as number;
+      size += 1;
+      const x = i % width;
+      const y = (i / width) | 0;
+      if (x > 0 && alpha[i - 1] >= threshold && labels[i - 1] === -1) { labels[i - 1] = label; stack.push(i - 1); }
+      if (x < width - 1 && alpha[i + 1] >= threshold && labels[i + 1] === -1) { labels[i + 1] = label; stack.push(i + 1); }
+      if (y > 0 && alpha[i - width] >= threshold && labels[i - width] === -1) { labels[i - width] = label; stack.push(i - width); }
+      if (y < height - 1 && alpha[i + width] >= threshold && labels[i + width] === -1) { labels[i + width] = label; stack.push(i + width); }
+    }
+    if (size > bestSize) {
+      bestSize = size;
+      bestLabel = label;
+    }
+  }
+  if (bestLabel < 0 || bestSize < 64) return null;
+  const inside = (x: number, y: number) =>
+    x >= 0 && x < width && y >= 0 && y < height && labels[y * width + x] === bestLabel;
+
+  // Ponto inicial: mais alto, depois mais à esquerda (oeste e norte
+  // são fundo garantido).
+  let sx = -1;
+  let sy = -1;
+  outer: for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      if (inside(x, y)) { sx = x; sy = y; break outer; }
+    }
+  }
+  if (sx < 0) return null;
+
+  // 8 vizinhos em sentido horário (y pra baixo): N, NE, E, SE, S, SW, W, NW.
+  const dirs = [
+    [0, -1], [1, -1], [1, 0], [1, 1], [0, 1], [-1, 1], [-1, 0], [-1, -1],
+  ] as const;
+  const points: BalloonContourPoint[] = [];
+  let cx = sx;
+  let cy = sy;
+  let backtrack = 6; // direção do último fundo examinado (W)
+  const seenStates = new Set<number>();
+  const maxSteps = bestSize * 4 + 64;
+  for (let step = 0; step < maxSteps; step += 1) {
+    const state = (cy * width + cx) * 8 + backtrack;
+    if (seenStates.has(state)) break;
+    seenStates.add(state);
+    const last = points[points.length - 1];
+    if (!last || last.x !== cx || last.y !== cy) points.push({ x: cx, y: cy });
+    let advanced = false;
+    for (let k = 1; k <= 8; k += 1) {
+      const dir = (backtrack + k) % 8;
+      const nx = cx + dirs[dir][0];
+      const ny = cy + dirs[dir][1];
+      if (!inside(nx, ny)) continue;
+      // Novo backtrack: do próximo ponto pro último fundo examinado
+      // (o vizinho imediatamente anterior ao achado, no sentido horário).
+      const prevDir = (dir + 7) % 8;
+      const bgX = cx + dirs[prevDir][0];
+      const bgY = cy + dirs[prevDir][1];
+      backtrack = dirs.findIndex(([dx, dy]) => nx + dx === bgX && ny + dy === bgY);
+      if (backtrack < 0) backtrack = (dir + 4) % 8;
+      cx = nx;
+      cy = ny;
+      advanced = true;
+      break;
+    }
+    if (!advanced) break;
+    if (cx === sx && cy === sy && points.length > 2) break;
+  }
+  if (points.length < 8) return null;
+  return points;
+}
+
+function balloonContourSignedArea(points: BalloonContourPoint[]): number {
+  let sum = 0;
+  for (let i = 0; i < points.length; i += 1) {
+    const a = points[i];
+    const b = points[(i + 1) % points.length];
+    sum += a.x * b.y - b.x * a.y;
+  }
+  return sum / 2;
+}
+
+/**
+ * Suaviza a curva fechada do contorno com Gaussiano circular de
+ * janela ~5% do perímetro: apaga as mordidas de bloco JPEG 8x8 da
+ * borda (que o blur de alfa só arredondava) e arredonda o corte reto
+ * do watershed entre balões colados, mantendo a forma orgânica.
+ * Vértice agudo (<75°, pontinha/cauda) quase não suaviza — e a
+ * proteção decai pros vizinhos pra ponta não achatar. Área restaurada
+ * por escala em volta do centroide (suavizar encolhe convexo).
+ */
+export function smoothBalloonContour(points: BalloonContourPoint[]): BalloonContourPoint[] {
+  const n = points.length;
+  if (n < 8) return points.map((p) => ({ ...p }));
+  let window = Math.max(5, Math.min(61, Math.round(n * 0.05)));
+  if (window % 2 === 0) window += 1;
+  if (window >= n) window = n % 2 === 0 ? n - 1 : n;
+  const half = (window - 1) / 2;
+  const sigma = Math.max(1, window / 4);
+  const kernel: number[] = [];
+  let kernelSum = 0;
+  for (let k = -half; k <= half; k += 1) {
+    const w = Math.exp(-(k * k) / (2 * sigma * sigma));
+    kernel.push(w);
+    kernelSum += w;
+  }
+
+  // Peso de suavização por ponto: 1 no trecho comum, ~0,15 na ponta.
+  const look = Math.max(3, Math.min(24, Math.round(n * 0.02)));
+  const blend = new Float64Array(n).fill(1);
+  let centroidX = 0;
+  let centroidY = 0;
+  for (const p of points) { centroidX += p.x; centroidY += p.y; }
+  centroidX /= n;
+  centroidY /= n;
+  for (let i = 0; i < n; i += 1) {
+    const p = points[i];
+    const a = points[(i - look + n) % n];
+    const b = points[(i + look) % n];
+    const v1x = a.x - p.x;
+    const v1y = a.y - p.y;
+    const v2x = b.x - p.x;
+    const v2y = b.y - p.y;
+    const m1 = Math.hypot(v1x, v1y);
+    const m2 = Math.hypot(v2x, v2y);
+    if (m1 < 1e-6 || m2 < 1e-6) continue;
+    const cos = Math.max(-1, Math.min(1, (v1x * v2x + v1y * v2y) / (m1 * m2)));
+    const angleDeg = (Math.acos(cos) * 180) / Math.PI;
+    // Só protege ponta que PROJETA pra fora (mais longe do centroide
+    // que os vizinhos do lookahead): canto agudo do corte reto do
+    // watershed também é agudo, mas não projeta — esse arredonda.
+    const distP = Math.hypot(p.x - centroidX, p.y - centroidY);
+    const protruding =
+      distP >= Math.hypot(a.x - centroidX, a.y - centroidY) &&
+      distP >= Math.hypot(b.x - centroidX, b.y - centroidY);
+    if (angleDeg < 130 && protruding) {
+      const own = angleDeg <= 75 ? 0.15 : 0.15 + (0.85 * (angleDeg - 75)) / 55;
+      // Proteção com decaimento pros vizinhos da ponta.
+      for (let d = -half; d <= half; d += 1) {
+        const j = (i + d + n) % n;
+        const ramp = own + (1 - own) * (Math.abs(d) / (half + 1));
+        if (ramp < blend[j]) blend[j] = ramp;
+      }
+    }
+  }
+
+  const smoothed = points.map((p, i) => {
+    let gx = 0;
+    let gy = 0;
+    for (let k = -half; k <= half; k += 1) {
+      const q = points[(i + k + n) % n];
+      const w = kernel[k + half] / kernelSum;
+      gx += q.x * w;
+      gy += q.y * w;
+    }
+    const t = blend[i];
+    return { x: p.x * (1 - t) + gx * t, y: p.y * (1 - t) + gy * t };
+  });
+
+  const areaBefore = Math.abs(balloonContourSignedArea(points));
+  const areaAfter = Math.abs(balloonContourSignedArea(smoothed));
+  if (areaBefore > 0 && areaAfter > 0 && areaAfter < areaBefore) {
+    const scale = Math.min(1.06, Math.sqrt(areaBefore / areaAfter));
+    if (scale > 1.001) {
+      let cx = 0;
+      let cy = 0;
+      for (const p of smoothed) { cx += p.x; cy += p.y; }
+      cx /= n;
+      cy /= n;
+      for (const p of smoothed) {
+        p.x = cx + (p.x - cx) * scale;
+        p.y = cy + (p.y - cy) * scale;
+      }
+    }
+  }
+  return smoothed;
+}
+
+/**
+ * Contorno vetorial pronto pra desenhar: extrai + suaviza na máscara
+ * nativa e já devolve nas coordenadas da saída ampliada (centro do
+ * pixel nativo escalado + deslocamento do pad). Null = sem forma
+ * confiável (vazia, desconectada demais ou área incoerente com a
+ * máscara) — fallback raster/oval decide.
+ */
+export function balloonVectorContour(
+  alpha: Uint8ClampedArray,
+  width: number,
+  height: number,
+  scaleX: number,
+  scaleY: number,
+  offsetX: number,
+  offsetY: number,
+): BalloonContourPoint[] | null {
+  const raw = extractBalloonContour(alpha, width, height);
+  if (!raw) return null;
+  let filled = 0;
+  for (let i = 0; i < width * height; i += 1) if (alpha[i] >= 128) filled += 1;
+  const area = Math.abs(balloonContourSignedArea(raw));
+  // Polígono pelos centros dos pixels de borda: área um pouco menor
+  // que a contagem de pixels é normal; muito menor/maior é forma
+  // incoerente (ex.: maior componente é só um pedaço do balão).
+  if (filled <= 0 || area < filled * 0.35 || area > filled * 1.6) return null;
+  return smoothBalloonContour(raw).map((p) => ({
+    x: (p.x + 0.5) * scaleX + offsetX,
+    y: (p.y + 0.5) * scaleY + offsetY,
+  }));
+}
+
+/**
+ * Contorno preto por campo de distância (FALLBACK raster, quando o
+ * caminho vetorial não tem forma confiável ou Path2D indisponível):
+ * anel externo + franja interna, sem segundo traço empilhado.
  */
 export function paintBalloonOutline(
   data: Uint8ClampedArray,
@@ -2275,7 +2529,9 @@ export function paintBalloonOutline(
   const out = new Uint8ClampedArray(data);
   if (width < 8 || height < 8 || data.length < width * height * 4) return out;
   const total = width * height;
-  const radius = outlineWidth ?? Math.min(2, Math.max(1.3, Math.min(width, height) * 0.0034));
+  // Metade da espessura vetorial pra fora (a outra metade é a franja
+  // interna): raio antigo de 1,3–2px sumia ao reduzir no celular.
+  const radius = outlineWidth ?? Math.max(2, Math.round(balloonOutlineStrokeWidth(width, height) / 2));
 
   const shape = new Uint8Array(total);
   const outside = new Uint8Array(total);
@@ -2309,13 +2565,16 @@ export function paintBalloonOutline(
       // o único contorno. Dentro, só a franja sub-pixel é reforçada
       // pra fechar a transição com o anel externo sem engrossar.
       const d = distIn[i];
-      if (d <= 0.6) {
+      // chamferDistance dentro da forma retorna >= 1,0: a condição
+      // antiga d <= 0.6 era código morto e a borda interna nunca
+      // pintava preto sólido (auditoria v217).
+      if (d <= 1.01) {
         out[p] = 0;
         out[p + 1] = 0;
         out[p + 2] = 0;
         out[p + 3] = 255;
-      } else if (d < 1.4) {
-        const t = (d - 0.6) / 0.8;
+      } else if (d < 2.4) {
+        const t = (d - 1.01) / 1.39;
         out[p] = Math.round(data[p] * t);
         out[p + 1] = Math.round(data[p + 1] * t);
         out[p + 2] = Math.round(data[p + 2] * t);

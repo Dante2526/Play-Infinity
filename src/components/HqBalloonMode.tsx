@@ -8,7 +8,9 @@ import {
   balloonUpscaleScale,
   balloonMaskCropTouch,
   balloonMaskFromPixels,
+  balloonOutlineStrokeWidth,
   balloonTapZone,
+  balloonVectorContour,
   enhanceBalloonPixels,
   initialBalloonCropGrow,
   paintBalloonOutline,
@@ -147,6 +149,13 @@ function extractBalloonShape(src: string, balloon: HqBalloon): Promise<BalloonSh
     if (!nativeContext) return null;
     nativeContext.drawImage(canvas, mask.x, mask.y, mask.width, mask.height, 0, 0, mask.width, mask.height);
     const nativePixels = nativeContext.getImageData(0, 0, mask.width, mask.height);
+    // Caminho vetorial (v218): contorno externo suavizado como curva
+    // fechada recorta (clip) e contorna (stroke) no canvas — borda
+    // lisa sem onda de JPEG e traço preto visível na tela. Sem forma
+    // confiável ou sem Path2D, cai no caminho raster antigo.
+    const hasVectorContour =
+      typeof Path2D !== "undefined" &&
+      balloonVectorContour(mask.alpha, mask.width, mask.height, 1, 1, 0, 0) !== null;
     let fillR = 250;
     let fillG = 250;
     let fillB = 248;
@@ -172,12 +181,19 @@ function extractBalloonShape(src: string, balloon: HqBalloon): Promise<BalloonSh
       fillG = Math.round(sumG / fillCount);
       fillB = Math.round(sumB / fillCount);
     }
-    for (let i = 0; i < mask.alpha.length; i += 1) {
-      nativePixels.data[i * 4 + 3] = Math.round((nativePixels.data[i * 4 + 3] * mask.alpha[i]) / 255);
-      if (nativePixels.data[i * 4 + 3] === 0) {
-        nativePixels.data[i * 4] = fillR;
-        nativePixels.data[i * 4 + 1] = fillG;
-        nativePixels.data[i * 4 + 2] = fillB;
+    if (hasVectorContour) {
+      // Quem define a forma é o clip vetorial: imagem opaca inteira
+      // (só pixels originais) e o contorno corta o resto. Alfa da
+      // máscara aqui só criaria franja semi-transparente dentro do clip.
+      for (let i = 0; i < mask.alpha.length; i += 1) nativePixels.data[i * 4 + 3] = 255;
+    } else {
+      for (let i = 0; i < mask.alpha.length; i += 1) {
+        nativePixels.data[i * 4 + 3] = Math.round((nativePixels.data[i * 4 + 3] * mask.alpha[i]) / 255);
+        if (nativePixels.data[i * 4 + 3] === 0) {
+          nativePixels.data[i * 4] = fillR;
+          nativePixels.data[i * 4 + 1] = fillG;
+          nativePixels.data[i * 4 + 2] = fillB;
+        }
       }
     }
     nativeContext.putImageData(nativePixels, 0, 0);
@@ -212,16 +228,45 @@ function extractBalloonShape(src: string, balloon: HqBalloon): Promise<BalloonSh
       const dstOff = ((y + outlinePad) * output.width + outlinePad) * 4;
       shaped.data.set(curData.subarray(srcOff, srcOff + curW * 4), dstOff);
     }
-    // Silhueta lisa + reforço assimétrico de tinta + nitidez final leve + contorno fino.
-    // Raio proporcional ao upscale: com upscale 4 cada pixel nativo
-    // vira degrau de 4px e raio ~1,6 não alisava — silhueta serrilhada.
-    // Só mexe no alfa (forma externa), nunca borra o texto interno.
-    shaped.data.set(smoothBalloonAlpha(shaped.data, output.width, output.height,
-      Math.min(6, Math.max(2, upscale * 1.1))));
-    shaped.data.set(enhanceBalloonPixels(shaped.data, output.width, output.height));
-    shaped.data.set(sharpenBalloonPixels(shaped.data, output.width, output.height, 0.4, Math.max(1, Math.round(upscale * 0.75))));
-    shaped.data.set(paintBalloonOutline(shaped.data, output.width, output.height));
-    outputContext.putImageData(shaped, 0, 0);
+    // Reforço assimétrico de tinta + nitidez final leve (texto só de
+    // pixels originais, sem redesenho). A forma/contorno vêm do
+    // caminho vetorial; smooth+paint raster só no fallback.
+    const contour = hasVectorContour
+      ? balloonVectorContour(
+          mask.alpha, mask.width, mask.height,
+          curW / mask.width, curH / mask.height, outlinePad, outlinePad,
+        )
+      : null;
+    if (contour && contour.length >= 8) {
+      shaped.data.set(enhanceBalloonPixels(shaped.data, output.width, output.height));
+      shaped.data.set(sharpenBalloonPixels(shaped.data, output.width, output.height, 0.4, Math.max(1, Math.round(upscale * 0.75))));
+      const path = new Path2D();
+      path.moveTo(contour[0].x, contour[0].y);
+      for (let i = 1; i < contour.length; i += 1) path.lineTo(contour[i].x, contour[i].y);
+      path.closePath();
+      const layer = document.createElement("canvas");
+      layer.width = output.width;
+      layer.height = output.height;
+      const layerContext = layer.getContext("2d");
+      if (!layerContext) return null;
+      layerContext.putImageData(shaped, 0, 0);
+      outputContext.save();
+      outputContext.clip(path);
+      outputContext.drawImage(layer, 0, 0);
+      outputContext.restore();
+      outputContext.strokeStyle = "#000000";
+      outputContext.lineWidth = balloonOutlineStrokeWidth(curW, curH);
+      outputContext.lineJoin = "round";
+      outputContext.lineCap = "round";
+      outputContext.stroke(path);
+    } else {
+      shaped.data.set(smoothBalloonAlpha(shaped.data, output.width, output.height,
+        Math.min(6, Math.max(2, upscale * 1.1))));
+      shaped.data.set(enhanceBalloonPixels(shaped.data, output.width, output.height));
+      shaped.data.set(sharpenBalloonPixels(shaped.data, output.width, output.height, 0.4, Math.max(1, Math.round(upscale * 0.75))));
+      shaped.data.set(paintBalloonOutline(shaped.data, output.width, output.height));
+      outputContext.putImageData(shaped, 0, 0);
+    }
     return { dataUrl: output.toDataURL("image/png"), width: output.width, height: output.height, nativeWidth: mask.width };
   })().catch(() => null);
   if (balloonShapeCache.size >= 20) {
