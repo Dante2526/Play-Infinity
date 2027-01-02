@@ -140,13 +140,13 @@ test('fiação: zonas sem botões no zoom, reorganizar nas configurações', () 
   assert.doesNotMatch(focus, /border-orange|ring-orange/, 'ampliado sem borda laranja: balão original branco com contorno preto');
   assert.doesNotMatch(focus, /backdrop-blur/, 'fundo da revista nítido, sem desfoque (pedido do Near)');
   assert.match(focus, /bg-black\/45/, 'só véu leve sobre a página, revista visível atrás');
-  assert.match(focus, /max-h-\[56dvh\] w-\[90%\] max-w-2xl/, 'balão ampliado um pouco menor (90% / 56dvh)');
+  assert.match(focus, /max-h-\[74dvh\] w-\[96%\] max-w-3xl/, 'balão ampliado maior pra ler (96% / 74dvh, v214)');
   assert.doesNotMatch(focus, /rounded-2xl|overflow-hidden/, 'ampliado sem caixa retangular');
   assert.match(component, /balloonMaskFromPixels\(pixels\.data, width, height, clip\)/, 'forma segmentada dos pixels');
   assert.match(component, /nativePixels\.data\[i \* 4 \+ 3\] = Math\.round\(\(nativePixels\.data\[i \* 4 \+ 3\] \* mask\.alpha\[i\]\) \/ 255\)/, 'alfa da máscara aplicado: fora do balão transparente');
   assert.match(component, /imageSmoothingQuality = "high"/, 'ampliação com suavização de alta qualidade');
   assert.match(component, /sharpenBalloonPixels\(shaped\.data/, 'nitidez no balão ampliado');
-  assert.match(component, /2200 \/ mask\.width/, 'amplia até ~2200px: fonte pequena não borra no zoom');
+  assert.match(component, /2600 \/ mask\.width/, 'amplia até ~2600px: fonte pequena não borra no zoom (v214)');
   assert.match(component, /drop-shadow-/, 'sombra segue a forma do balão');
   assert.match(component, /\[border-radius:50%\]/, 'fallback elipse, nunca retângulo da página');
   assert.match(component, /Ordem dos balões/, 'painel reorganizar');
@@ -374,7 +374,7 @@ test('detecção: página do Near 2026-12-27 — 13 balões, amarelos e vermelho
   const lobes = found.filter((b) => b.clip);
   assert.ok(lobes.length >= 2, 'lóbulos ligados do cluster com clip pro zoom');
   // Clip persiste no storage e chave é v5 (re-scan limpo com watershed 2D e ordem por quadros).
-  assert.match(balloon.BALLOON_STORAGE_PREFIX, /:v5:$/, 'storage v5 força re-scan com watershed 2D');
+  assert.match(balloon.BALLOON_STORAGE_PREFIX, /:v6:$/, 'storage v6 força re-scan sem balão fantasma (v214)');
   const stored = balloon.parseStoredBalloons(JSON.stringify(lobes));
   assert.ok(stored[0].clip && stored[0].clip.y1 > stored[0].clip.y0, 'clip sobrevive ao storage');
   assert.ok(stored[0].clip.target && stored[0].clip.peers.length >= 1, 'sementes 2D sobrevivem ao storage');

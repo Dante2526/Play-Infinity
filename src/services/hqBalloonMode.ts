@@ -41,9 +41,9 @@ export interface HqBalloon {
   clip?: BalloonClip;
 }
 
-// v5: watershed geodésico 2D sem corte reto, texto colorido incluso,
-// falsos positivos sem glifos eliminados e ordem por quadros.
-export const BALLOON_STORAGE_PREFIX = "pi:hq-balloons:v5:";
+// v6: área branca de arte/onomatopeia sem papel de balão fora da
+// contagem (print 2027-01-02: 7 contados, 6 reais).
+export const BALLOON_STORAGE_PREFIX = "pi:hq-balloons:v6:";
 
 export function balloonStorageKey(
   uid: string | null,
@@ -848,6 +848,7 @@ export function detectBalloonsFromPixels(
   interface Candidate {
     balloon: HqBalloon;
     areaFrac: number;
+    paperFrac: number;
     kind: "balloon" | "caption" | "caption-pink" | "caption-dark" | "small";
   }
   interface ScanOpts {
@@ -912,9 +913,14 @@ export function detectBalloonsFromPixels(
       const boxW = maxX - minX + 1;
       const boxH = maxY - minY + 1;
       let closedArea = 0;
+      let paperArea = 0;
       for (let y = minY; y <= maxY; y += 1) {
         const row = y * width;
-        for (let x = minX; x <= maxX; x += 1) if (closed[row + x]) closedArea += 1;
+        for (let x = minX; x <= maxX; x += 1) {
+          if (closed[row + x]) closedArea += 1;
+          const pi = (row + x) * 4;
+          if (opts.paperPred(data[pi], data[pi + 1], data[pi + 2])) paperArea += 1;
+        }
       }
       const areaFrac = closedArea / total;
       const wFrac = boxW / width;
@@ -924,6 +930,14 @@ export function detectBalloonsFromPixels(
       if (wFrac < 0.036 || wFrac > (opts.maxWFrac ?? 0.78) || hFrac < 0.015 || hFrac > (opts.maxHFrac ?? 0.46)) continue;
       const minFill = opts.minFill ?? (kind === "balloon" ? 0.48 : 0.72);
       if (fill < minFill) continue;
+      // Papel de verdade dentro da caixa: balão/caixa é região cheia
+      // (elipse ~0,65 da caixa, caixa ~0,85). Área branca de arte
+      // (janela/fundo do quadro com cacos escuros) e onomatopeia
+      // (traços de letra soltos) têm papel cru baixo — o fechamento
+      // morfológico enchia os buracos e elas viravam balão fantasma
+      // na contagem (print 2027-01-02: fundo branco 0,49 vs balões
+      // reais 0,65+). Candidato grande exige papel de balão mesmo.
+      const paperFrac = paperArea / (boxW * boxH);
       const defaultMinAspect = kind === "caption" ? 1.05 : (rtl ? 0.32 : 0.48);
       if (boxW / boxH < (opts.minAspect ?? defaultMinAspect) || boxW / boxH > 9.5) continue;
 
@@ -970,7 +984,7 @@ export function detectBalloonsFromPixels(
         w: (boxW + padX * 2) / width,
         h: (boxH + padY * 2) / height,
       }, `auto-${found.length}`);
-      if (balloon) found.push({ balloon, areaFrac, kind });
+      if (balloon) found.push({ balloon, areaFrac, paperFrac, kind });
     }
     return found;
   };
@@ -1179,8 +1193,22 @@ export function detectBalloonsFromPixels(
     });
 
   const found: HqBalloon[] = [];
-  for (const candidate of base) found.push(...splitLobes(candidate));
+  for (const candidate of base) {
+    const lobes = splitLobes(candidate);
+    // Cluster ligado de balões reais tem papel baixo na caixa do
+    // conjunto (vãos de arte entre lóbulos), mas cada lóbulo é balão
+    // de verdade: a trava de papel só barra candidato que NÃO se
+    // separou em lóbulos (fundo branco de arte, onomatopeia).
+    if (lobes.length < 2) {
+      const minPaperFrac = candidate.kind === "balloon" || candidate.kind === "small"
+        ? (candidate.areaFrac > 0.01 ? 0.54 : 0.46)
+        : 0.55;
+      if (candidate.paperFrac < minPaperFrac) continue;
+    }
+    found.push(...lobes);
+  }
   for (const candidate of small) {
+    if (candidate.paperFrac < 0.46) continue;
     if (!overlapsExisting(candidate.balloon, found)) found.push(candidate.balloon);
   }
 
@@ -1920,9 +1948,9 @@ export function enhanceBalloonPixels(
         out[i + 1] = value;
         out[i + 2] = value;
       } else {
-        // Gamma 1.75: reforça hastes cinzas finas (110..200) para preto
+        // Gamma 1.9: reforça hastes cinzas finas (110..200) para preto
         // legível mantendo anti-aliasing suave e fundo >=232 branco puro.
-        t = Math.pow(t, 1.75);
+        t = Math.pow(t, 1.9);
         const value = Math.round(t * 255);
         out[i] = value;
         out[i + 1] = value;

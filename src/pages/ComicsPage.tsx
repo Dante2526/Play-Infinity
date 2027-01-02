@@ -726,13 +726,19 @@ function Reader({
     setZoom(1);
     setPageErrors({});
     setDragX(0);
-    setBalloonMode(false);
+    // Capítulo novo: a função balão continua ligada se estava (pedido
+    // do Near 2027-01-02), mas a página abre normal — balão ampliado
+    // só depois do toque. Toque pendente/scan do capítulo anterior
+    // não podem abrir o zoom aqui.
     setBalloons([]);
     setBalloonIndex(0);
     setBalloonFocus(false);
     setBalloonReorder(false);
+    setBalloonScanning(false);
     balloonCacheRef.current.clear();
     balloonPendingRef.current = null;
+    balloonTapPendingRef.current = null;
+    balloonScanSeqRef.current += 1;
     pageRefs.current = [];
     initialScrollDoneRef.current = false;
     scrollRef.current?.scrollTo({ top: 0, left: 0 });
@@ -900,6 +906,9 @@ function Reader({
       }
     }
     const seq = ++balloonScanSeqRef.current;
+    // Marcadores/contagem da página anterior não vazam pra nova
+    // enquanto ela escaneia (a página nova abre normal, sem zoom).
+    setBalloons([]);
     setBalloonScanning(true);
     const detected = await detectBalloonsInImage(src, balloonRtl);
     if (seq !== balloonScanSeqRef.current) return;
@@ -927,6 +936,11 @@ function Reader({
 
   const goBalloonPage = useCallback((page: number, pending: "first" | "last") => {
     if (page < 0 || page > pageCount - 1) return;
+    // Página nova abre normal (pedido do Near 2027-01-02): a função
+    // continua ligada, mas o balão ampliado não vem junto — amplia
+    // só quando tocar. O pending só posiciona o índice (primeiro/
+    // último) pra quando o toque abrir.
+    setBalloonFocus(false);
     balloonPendingRef.current = pending;
     if (modeRef.current === "horizontal") {
       goToPage(page);
@@ -946,7 +960,6 @@ function Reader({
       setBalloonIndex(balloonIndex + 1);
       setBalloonFocus(true);
     } else if (currentPage < pageCount - 1) {
-      setBalloonFocus(true);
       goBalloonPage(currentPage + 1, "first");
     }
   }, [balloonIndex, balloonScanning, balloons.length, currentPage, goBalloonPage, pageCount, showControls]);
@@ -958,7 +971,6 @@ function Reader({
       setBalloonIndex(balloonIndex - 1);
       setBalloonFocus(true);
     } else if (currentPage > 0) {
-      setBalloonFocus(true);
       goBalloonPage(currentPage - 1, "last");
     }
   }, [balloonIndex, balloonScanning, currentPage, goBalloonPage, showControls]);

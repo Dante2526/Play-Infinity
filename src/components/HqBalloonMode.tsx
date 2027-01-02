@@ -164,8 +164,8 @@ function extractBalloonShape(src: string, balloon: HqBalloon): Promise<BalloonSh
     // Amplia com Catmull-Rom bicúbico real em passos de até 2x (evita o
     // bilinear borrado do Android WebView e evita sharpen intermediário
     // que esburacava letras finas de 1px em páginas duplas).
-    const maxScale = mask.width < 160 ? 4.2 : 4.5;
-    const upscale = Math.min(maxScale, Math.max(1, 2200 / mask.width, 1), Math.max(1, 2200 / mask.height));
+    const maxScale = 5;
+    const upscale = Math.min(maxScale, Math.max(1, 2600 / mask.width, 1), Math.max(1, 2600 / mask.height));
     let curData = new Uint8ClampedArray(nativePixels.data);
     let curW = mask.width;
     let curH = mask.height;
@@ -195,7 +195,7 @@ function extractBalloonShape(src: string, balloon: HqBalloon): Promise<BalloonSh
     // Silhueta lisa + reforço assimétrico de tinta + nitidez final leve + contorno fino.
     shaped.data.set(smoothBalloonAlpha(shaped.data, output.width, output.height, upscale * 1.45));
     shaped.data.set(enhanceBalloonPixels(shaped.data, output.width, output.height));
-    shaped.data.set(sharpenBalloonPixels(shaped.data, output.width, output.height, 0.18));
+    shaped.data.set(sharpenBalloonPixels(shaped.data, output.width, output.height, 0.32));
     shaped.data.set(paintBalloonOutline(shaped.data, output.width, output.height));
     outputContext.putImageData(shaped, 0, 0);
     return { dataUrl: output.toDataURL("image/png"), width: output.width, height: output.height };
@@ -243,7 +243,7 @@ export function BalloonCrop({
   // Escala proporcional no foco: balão pequeno (w ~ 0.10) amplia ~3.5x
   // até ~56% da tela em vez de esticar 90px pra 90% da tela inteira.
   const proportionalWidthPct = proportional
-    ? Math.round(Math.min(90, Math.max(54, balloon.w * 290)))
+    ? Math.round(Math.min(96, Math.max(72, balloon.w * 340)))
     : undefined;
 
   if (shape) {
@@ -313,7 +313,7 @@ export function HqBalloonFocus({
   const balloon = balloons[index];
   return (
     <div
-      className="absolute inset-0 z-30 flex flex-col items-center justify-center gap-3 bg-black/45 px-3 py-20"
+      className="absolute inset-0 z-30 flex flex-col items-center justify-center gap-3 bg-black/45 px-2 py-16"
       role="dialog"
       aria-label={balloon ? `Balão ${index + 1} de ${balloons.length}` : "Modo balão"}
       onClick={(event) => {
@@ -329,7 +329,7 @@ export function HqBalloonFocus({
             src={src}
             balloon={balloon}
             proportional
-            className="max-h-[56dvh] w-[90%] max-w-2xl"
+            className="max-h-[74dvh] w-[96%] max-w-3xl"
           />
           <p className="text-sm font-black text-white drop-shadow-[0_1px_6px_rgba(0,0,0,0.95)]" aria-live="polite">
             Balão {index + 1} de {balloons.length}
