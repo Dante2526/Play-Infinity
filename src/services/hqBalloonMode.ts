@@ -1424,6 +1424,36 @@ function erodeMask(mask: Uint8Array, width: number, height: number, radius: numb
 }
 
 /**
+ * Dilatação/erosão CIRCULARES por campo de distância (chamfer):
+ * o kernel quadrado de dilateMask/erodeMask transformava curvas e
+ * junções da máscara final em segmentos retos e quinas de 90°
+ * (prints 2027-01-02 p.17/21). dist <= r é disco de verdade.
+ */
+function dilateMaskCircular(mask: Uint8Array, width: number, height: number, radius: number): Uint8Array {
+  if (radius <= 0) return new Uint8Array(mask);
+  const outside = new Uint8Array(mask.length);
+  for (let i = 0; i < mask.length; i += 1) outside[i] = mask[i] ? 0 : 1;
+  const dist = chamferDistance(outside, width, height);
+  const out = new Uint8Array(mask.length);
+  for (let i = 0; i < mask.length; i += 1) out[i] = mask[i] || dist[i] <= radius ? 1 : 0;
+  return out;
+}
+
+function erodeMaskCircular(mask: Uint8Array, width: number, height: number, radius: number): Uint8Array {
+  if (radius <= 0) return new Uint8Array(mask);
+  const dist = chamferDistance(mask, width, height);
+  const out = new Uint8Array(mask.length);
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      const index = y * width + x;
+      const nearEdge = x < radius || y < radius || x >= width - radius || y >= height - radius;
+      out[index] = mask[index] && (nearEdge || dist[index] > radius) ? 1 : 0;
+    }
+  }
+  return out;
+}
+
+/**
  * Preenche furos internos da máscara até maxHoleArea pixels.
  * Furo = região fora da máscara que não alcança a borda.
  */
@@ -1705,6 +1735,10 @@ export function balloonMaskFromPixels(
 
   // Separação geodésica 2D de cluster: isola só o lóbulo `clip.target`
   // respeitando os arcos pretos internos, sem corte reto de guilhotina!
+  // Os labels sobrevivem até a máscara final: pixel de outro lóbulo
+  // (labels > 0) nunca entra, senão o fechamento invade o vizinho e
+  // nasce o sanduíche traço/faixa branca/segundo traço (p.21).
+  let splitLabels: Int16Array | null = null;
   if ((clip?.target && clip.peers && clip.peers.length > 0) || leaked) {
     const filledForSplit = fillMaskHoles(
       seed,
@@ -1721,6 +1755,7 @@ export function balloonMaskFromPixels(
     };
     const allSeeds = [targetSeed, ...(clip?.peers ?? []), ...barrierSeeds];
     const labels = geodesicWatershedLabels(filledForSplit, width, height, allSeeds);
+    splitLabels = labels;
     const isolated = new Uint8Array(total);
     for (let i = 0; i < total; i += 1) {
       if (filledForSplit[i] && labels[i] === 0) isolated[i] = 1;
@@ -1763,21 +1798,36 @@ export function balloonMaskFromPixels(
     }
   }
 
+  // Máscara justa ao interior, fechamento CIRCULAR (sem quina de
+  // 90°) e SEM dilatar por cima do traço preto original: a dilatação
+  // antiga pulava o traço de 1-2px, pegava branco do vizinho/fundo e
+  // o contorno sintético desenhado por fora criava o sanduíche
+  // [traço original]→[faixa branca]→[segundo traço] (p.21 "BRUNCH.").
+  // Quem desenha o contorno é só o paintBalloonOutline, em alta
+  // resolução, um traço limpo e único.
   const closeRadius = Math.min(4, Math.max(2, Math.round(width * 0.008)));
-  const outlineRadius = Math.min(4, Math.max(2, Math.round(width * 0.007)));
-  const closed = erodeMask(dilateMask(seed, width, height, closeRadius), width, height, closeRadius);
-  let mask = dilateMask(closed, width, height, outlineRadius);
+  const closed = erodeMaskCircular(
+    dilateMaskCircular(seed, width, height, closeRadius),
+    width,
+    height,
+    closeRadius,
+  );
+  let mask = closed;
   for (let i = 0; i < total; i += 1) {
-    if (!mask[i] || closed[i]) continue;
+    if (!mask[i]) continue;
+    // Pixel de outro lóbulo/barreira do watershed nunca entra.
+    if (splitLabels && splitLabels[i] > 0) { mask[i] = 0; continue; }
+    if (seed[i]) continue;
+    // Adição do fechamento só preenche tinta/glifo e concavidade
+    // escura: papel (branco/amarelo/rosa/caixa escura) fora do seed
+    // é vizinho, calha ou fundo do outro lado do traço — fora.
+    if (light[i] !== 0) { mask[i] = 0; continue; }
     const r = data[i * 4];
     const g = data[i * 4 + 1];
     const b = data[i * 4 + 2];
     const max = Math.max(r, g, b);
     const min = Math.min(r, g, b);
-    const k = kindOf(r, g, b);
-    if (k === primary.kind || ((primary.kind === 1 || primary.kind === 3) && (k === 1 || k === 3))) continue;
-    if (r >= 115 && r - g >= 55 && r - b >= 55) continue;
-    if (max > 135 && max - min > 42) mask[i] = 0;
+    if (max > 135 && max - min > 42 && !(r >= 115 && r - g >= 55 && r - b >= 55)) mask[i] = 0;
   }
 
   let seedArea = 0;
@@ -1788,6 +1838,10 @@ export function balloonMaskFromPixels(
     height,
     Math.max(400, Math.min(seedArea * 0.35, expectW > 0 && expectH > 0 ? expectW * expectH * 0.35 : Infinity)),
   );
+  // Preencher furo não pode ressuscitar pixel de outro lóbulo.
+  if (splitLabels) {
+    for (let i = 0; i < total; i += 1) if (splitLabels[i] > 0) mask[i] = 0;
+  }
 
   if (clip) {
     for (let y = 0; y < height; y += 1) {
@@ -1834,7 +1888,7 @@ export function balloonMaskFromPixels(
     return null;
   }
 
-  const inner = erodeMask(mask, width, height, 1);
+  const inner = erodeMaskCircular(mask, width, height, 1);
   const alpha = new Uint8ClampedArray(trimWidth * trimHeight);
   for (let y = 0; y < trimHeight; y += 1) {
     for (let x = 0; x < trimWidth; x += 1) {
@@ -2236,25 +2290,24 @@ export function paintBalloonOutline(
   for (let i = 0; i < total; i += 1) {
     const p = i * 4;
     if (!shape[i]) {
+      // Cobertura contínua pela distância (sem binarizar seco em
+      // alpha>=128): degrau restante da máscara nativa vira gradiente
+      // suave em vez de borda preta tremida/serrilhada.
       const d = distOut[i];
-      if (d <= radius) {
-        out[p] = 0;
-        out[p + 1] = 0;
-        out[p + 2] = 0;
-        out[p + 3] = 255;
-      } else if (d < radius + 1.15) {
-        const aa = Math.max(0, Math.min(1, (radius + 1.15 - d) / 1.15));
-        out[p] = 0;
-        out[p + 1] = 0;
-        out[p + 2] = 0;
-        out[p + 3] = Math.round(aa * 255);
+      const coverage = Math.max(0, Math.min(1, (radius + 1.15 - d) / 1.6));
+      if (coverage > 0) {
+        const keep = 1 - coverage;
+        out[p] = Math.round(data[p] * keep);
+        out[p + 1] = Math.round(data[p + 1] * keep);
+        out[p + 2] = Math.round(data[p + 2] * keep);
+        out[p + 3] = Math.max(data[p + 3], Math.round(coverage * 255));
       } else {
         out[p + 3] = 0;
       }
     } else {
-      // A máscara já inclui o traço preto original da HQ: repintar
-      // 1-2px pra dentro empilhava um segundo contorno grosso e
-      // tremido. Só a franja sub-pixel da borda é reforçada.
+      // A máscara é justa ao interior (sem o traço original): este é
+      // o único contorno. Dentro, só a franja sub-pixel é reforçada
+      // pra fechar a transição com o anel externo sem engrossar.
       const d = distIn[i];
       if (d <= 0.6) {
         out[p] = 0;

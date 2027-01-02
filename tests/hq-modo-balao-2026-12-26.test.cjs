@@ -209,7 +209,9 @@ test('máscara: só o balão em si, sem fundo retangular da página', async () =
   };
   assert.equal(alphaAt(185, 140), 255, 'centro do balão visível');
   assert.equal(alphaAt(105, 62), 255, 'lóbulo irmão visível');
-  assert.equal(alphaAt(185, 140 - 63), 255, 'contorno preto entra na forma');
+  // v217: máscara justa ao interior; o contorno é só o sintético
+  // (paintBalloonOutline), sem empilhar o traço original.
+  assert.equal(alphaAt(185, 140 - 63), 0, 'traço original fora da máscara justa');
   assert.equal(alphaAt(185, 140), 255, 'texto não fura a forma');
   assert.ok(alphaAt(45, 92) > 0, 'pontinha entra na forma');
   assert.equal(alphaAt(4, 4), 0, 'canto do recorte transparente');

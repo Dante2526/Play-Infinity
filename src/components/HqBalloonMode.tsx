@@ -213,7 +213,11 @@ function extractBalloonShape(src: string, balloon: HqBalloon): Promise<BalloonSh
       shaped.data.set(curData.subarray(srcOff, srcOff + curW * 4), dstOff);
     }
     // Silhueta lisa + reforço assimétrico de tinta + nitidez final leve + contorno fino.
-    shaped.data.set(smoothBalloonAlpha(shaped.data, output.width, output.height, Math.min(1.6, upscale * 0.4)));
+    // Raio proporcional ao upscale: com upscale 4 cada pixel nativo
+    // vira degrau de 4px e raio ~1,6 não alisava — silhueta serrilhada.
+    // Só mexe no alfa (forma externa), nunca borra o texto interno.
+    shaped.data.set(smoothBalloonAlpha(shaped.data, output.width, output.height,
+      Math.min(6, Math.max(2, upscale * 1.1))));
     shaped.data.set(enhanceBalloonPixels(shaped.data, output.width, output.height));
     shaped.data.set(sharpenBalloonPixels(shaped.data, output.width, output.height, 0.4, Math.max(1, Math.round(upscale * 0.75))));
     shaped.data.set(paintBalloonOutline(shaped.data, output.width, output.height));

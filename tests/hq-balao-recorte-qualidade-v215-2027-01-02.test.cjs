@@ -154,7 +154,8 @@ test('qualidade: ampliação e exibição limitadas à fonte útil', async () =>
   assert.match(component, /balloonUpscaleScale\(mask\.width, mask\.height\)/, 'upscale limitado');
   assert.match(component, /balloonDisplayMaxCssWidth\(shape\.nativeWidth/, 'exibição limitada à fonte');
   assert.match(component, /max-h-\[68dvh\] w-\[92%\]/, 'foco sem esticar até a borda');
-  assert.match(component, /Math\.min\(1\.6, upscale \* 0\.4\)/, 'silhueta sem suavizar demais');
+  // v217: raio proporcional ao upscale (1,6 deixava degrau de 4px serrilhado).
+  assert.match(component, /Math\.min\(6, Math\.max\(2, upscale \* 1\.1\)\)/, 'silhueta proporcional ao upscale');
   assert.match(service, /Math\.pow\(t, 1\.25\)/, 'tinta sem engrossar/borrar');
   assert.match(service, /pi:hq-balloons:v8:/, 'contagem antiga guardada não volta');
 });
