@@ -1379,6 +1379,19 @@ export interface BalloonShapeMask {
   height: number;
   /** Alfa por pixel do recorte justo (255 dentro, parcial na borda). */
   alpha: Uint8ClampedArray;
+  /**
+   * Máscara cheia (1 dentro, incluindo o pixel de borda) pro contorno
+   * vetorial: o alfa raster é erodido (165 na borda) pro fallback, e
+   * depender dele no threshold deixava a forma a um ajuste de distância
+   * de perder o pixel externo e achatar trecho fino.
+   */
+  shape: Uint8Array;
+  /**
+   * 1 onde a borda da máscara encosta em outro lóbulo do watershed
+   * (splitLabels > 0): é corte entre balões colados, não forma natural
+   * — a suavização arredonda ali sem trava de pontinha.
+   */
+  cutEdges: Uint8Array;
 }
 
 function dilateMask(mask: Uint8Array, width: number, height: number, radius: number): Uint8Array {
@@ -1890,13 +1903,29 @@ export function balloonMaskFromPixels(
 
   const inner = erodeMaskCircular(mask, width, height, 1);
   const alpha = new Uint8ClampedArray(trimWidth * trimHeight);
+  const shape = new Uint8Array(trimWidth * trimHeight);
+  const cutEdges = new Uint8Array(trimWidth * trimHeight);
   for (let y = 0; y < trimHeight; y += 1) {
     for (let x = 0; x < trimWidth; x += 1) {
       const index = (minY + y) * width + minX + x;
-      alpha[y * trimWidth + x] = inner[index] ? 255 : mask[index] ? 165 : 0;
+      const out = y * trimWidth + x;
+      alpha[out] = inner[index] ? 255 : mask[index] ? 165 : 0;
+      shape[out] = mask[index] ? 1 : 0;
+      if (mask[index] && splitLabels) {
+        const gx = minX + x;
+        const gy = minY + y;
+        for (let dy = -1; dy <= 1 && !cutEdges[out]; dy += 1) {
+          for (let dx = -1; dx <= 1; dx += 1) {
+            const nx = gx + dx;
+            const ny = gy + dy;
+            if (nx < 0 || nx >= width || ny < 0 || ny >= height) continue;
+            if (splitLabels[ny * width + nx] > 0) { cutEdges[out] = 1; break; }
+          }
+        }
+      }
     }
   }
-  return { x: minX, y: minY, width: trimWidth, height: trimHeight, alpha };
+  return { x: minX, y: minY, width: trimWidth, height: trimHeight, alpha, shape, cutEdges };
 }
 
 /**
@@ -2280,6 +2309,20 @@ export function balloonOutlineStrokeWidth(width: number, height: number): number
 }
 
 /**
+ * Folga em volta da imagem ampliada pro stroke vetorial nunca sair
+ * decepado na borda do canvas: cobre a restauração de área da
+ * suavização (escala até 1,06 em volta do centroide expande cada
+ * lado até ~3% do maior lado) + metade do traço + respiro. O pad
+ * antigo (10–18px fixos) era menor que a expansão num balão largo
+ * encostado na borda da máscara — base/lateral cortadas retas.
+ */
+export function balloonOutlinePad(width: number, height: number, strokeWidth: number): number {
+  const max = Math.max(width, height);
+  if (!(max > 0) || !Number.isFinite(max)) return 16;
+  return Math.max(12, Math.ceil(max * 0.032 + Math.max(0, strokeWidth) / 2 + 2));
+}
+
+/**
  * Contorno externo da máscara (Moore-Neighbor, O(perímetro)) sobre o
  * maior componente conexo: componente solto menor (ruído/vizinho
  * encostado na diagonal) fica fora e furo interno não vira borda.
@@ -2388,19 +2431,53 @@ function balloonContourSignedArea(points: BalloonContourPoint[]): number {
   return sum / 2;
 }
 
+/** Vértices do convex hull (monotone chain), pra reconhecer pontinha que projeta. */
+function balloonContourHullKeys(points: BalloonContourPoint[]): Set<string> {
+  const sorted = [...points].sort((a, b) => a.x - b.x || a.y - b.y);
+  const unique: BalloonContourPoint[] = [];
+  for (const p of sorted) {
+    const last = unique[unique.length - 1];
+    if (!last || last.x !== p.x || last.y !== p.y) unique.push(p);
+  }
+  if (unique.length < 3) return new Set(unique.map((p) => `${p.x},${p.y}`));
+  const cross = (o: BalloonContourPoint, a: BalloonContourPoint, b: BalloonContourPoint) =>
+    (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+  const lower: BalloonContourPoint[] = [];
+  for (const p of unique) {
+    while (lower.length >= 2 && cross(lower[lower.length - 2], lower[lower.length - 1], p) <= 0) lower.pop();
+    lower.push(p);
+  }
+  const upper: BalloonContourPoint[] = [];
+  for (let i = unique.length - 1; i >= 0; i -= 1) {
+    const p = unique[i];
+    while (upper.length >= 2 && cross(upper[upper.length - 2], upper[upper.length - 1], p) <= 0) upper.pop();
+    upper.push(p);
+  }
+  lower.pop();
+  upper.pop();
+  return new Set([...lower, ...upper].map((p) => `${p.x},${p.y}`));
+}
+
 /**
  * Suaviza a curva fechada do contorno com Gaussiano circular de
- * janela ~5% do perímetro: apaga as mordidas de bloco JPEG 8x8 da
- * borda (que o blur de alfa só arredondava) e arredonda o corte reto
- * do watershed entre balões colados, mantendo a forma orgânica.
- * Vértice agudo (<75°, pontinha/cauda) quase não suaviza — e a
- * proteção decai pros vizinhos pra ponta não achatar. Área restaurada
- * por escala em volta do centroide (suavizar encolhe convexo).
+ * janela ~7,5% do perímetro: apaga as mordidas de bloco JPEG 8x8 da
+ * borda (que o blur de alfa só arredondava) e transforma a reta longa
+ * do corte de watershed entre balões colados em curva oval (a janela
+ * de 5% só arredondava os dois cantos da reta — achatamento p.21).
+ * Proteção de pontinha só pra vértice realmente agudo (<=80°) que
+ * projeta pra fora do convex hull com folga clara (cauda); perto de
+ * borda de corte (`cutFlags`, splitLabels > 0) não há proteção — a
+ * interseção com o vizinho arredonda livre. Área restaurada por
+ * escala em volta do centroide, sem passar do bbox original (não
+ * invade vizinho nem texto).
  */
-export function smoothBalloonContour(points: BalloonContourPoint[]): BalloonContourPoint[] {
+export function smoothBalloonContour(
+  points: BalloonContourPoint[],
+  cutFlags?: boolean[] | null,
+): BalloonContourPoint[] {
   const n = points.length;
   if (n < 8) return points.map((p) => ({ ...p }));
-  let window = Math.max(5, Math.min(61, Math.round(n * 0.05)));
+  let window = Math.max(7, Math.min(91, Math.round(n * 0.075)));
   if (window % 2 === 0) window += 1;
   if (window >= n) window = n % 2 === 0 ? n - 1 : n;
   const half = (window - 1) / 2;
@@ -2413,7 +2490,7 @@ export function smoothBalloonContour(points: BalloonContourPoint[]): BalloonCont
     kernelSum += w;
   }
 
-  // Peso de suavização por ponto: 1 no trecho comum, ~0,15 na ponta.
+  // Peso de suavização por ponto: 1 no trecho comum, ~0,12 na ponta.
   const look = Math.max(3, Math.min(24, Math.round(n * 0.02)));
   const blend = new Float64Array(n).fill(1);
   let centroidX = 0;
@@ -2421,7 +2498,19 @@ export function smoothBalloonContour(points: BalloonContourPoint[]): BalloonCont
   for (const p of points) { centroidX += p.x; centroidY += p.y; }
   centroidX /= n;
   centroidY /= n;
+  const hullKeys = balloonContourHullKeys(points);
+  // Corte de watershed por perto (dentro da janela) desliga a trava
+  // de pontinha: interseção com vizinho não é cauda, é junção pra
+  // arredondar — era ela que segurava a quina do achatamento p.21.
+  const cutNear = new Uint8Array(n);
+  if (cutFlags && cutFlags.length === n) {
+    for (let i = 0; i < n; i += 1) {
+      if (!cutFlags[i]) continue;
+      for (let d = -half; d <= half; d += 1) cutNear[(i + d + n) % n] = 1;
+    }
+  }
   for (let i = 0; i < n; i += 1) {
+    if (cutNear[i]) continue;
     const p = points[i];
     const a = points[(i - look + n) % n];
     const b = points[(i + look) % n];
@@ -2434,15 +2523,18 @@ export function smoothBalloonContour(points: BalloonContourPoint[]): BalloonCont
     if (m1 < 1e-6 || m2 < 1e-6) continue;
     const cos = Math.max(-1, Math.min(1, (v1x * v2x + v1y * v2y) / (m1 * m2)));
     const angleDeg = (Math.acos(cos) * 180) / Math.PI;
-    // Só protege ponta que PROJETA pra fora (mais longe do centroide
-    // que os vizinhos do lookahead): canto agudo do corte reto do
-    // watershed também é agudo, mas não projeta — esse arredonda.
+    // Só protege ponta realmente aguda (<=80°) que projeta pra fora
+    // do convex hull com folga clara sobre os vizinhos do lookahead
+    // (cauda do "MEXIDO"): canto de junção/corte, mesmo agudo, não
+    // projeta assim — esse arredonda. A trava antiga (<130°) segurava
+    // quina de interseção achando que era pontinha.
     const distP = Math.hypot(p.x - centroidX, p.y - centroidY);
     const protruding =
-      distP >= Math.hypot(a.x - centroidX, a.y - centroidY) &&
-      distP >= Math.hypot(b.x - centroidX, b.y - centroidY);
-    if (angleDeg < 130 && protruding) {
-      const own = angleDeg <= 75 ? 0.15 : 0.15 + (0.85 * (angleDeg - 75)) / 55;
+      hullKeys.has(`${p.x},${p.y}`) &&
+      distP > Math.hypot(a.x - centroidX, a.y - centroidY) + 2 &&
+      distP > Math.hypot(b.x - centroidX, b.y - centroidY) + 2;
+    if (angleDeg <= 80 && protruding) {
+      const own = angleDeg <= 50 ? 0.12 : 0.12 + (0.3 * (angleDeg - 50)) / 30;
       // Proteção com decaimento pros vizinhos da ponta.
       for (let d = -half; d <= half; d += 1) {
         const j = (i + d + n) % n;
@@ -2468,13 +2560,29 @@ export function smoothBalloonContour(points: BalloonContourPoint[]): BalloonCont
   const areaBefore = Math.abs(balloonContourSignedArea(points));
   const areaAfter = Math.abs(balloonContourSignedArea(smoothed));
   if (areaBefore > 0 && areaAfter > 0 && areaAfter < areaBefore) {
-    const scale = Math.min(1.06, Math.sqrt(areaBefore / areaAfter));
+    let cx = 0;
+    let cy = 0;
+    for (const p of smoothed) { cx += p.x; cy += p.y; }
+    cx /= n;
+    cy /= n;
+    // Teto pelo bbox original (+0,5px): restaurar área não pode
+    // empurrar a curva pra dentro do balão vizinho/texto nem além
+    // da máscara — lado que já encosta no bbox limita a escala.
+    let bboxScale = 1.06;
+    const rawMinX = Math.min(...points.map((p) => p.x));
+    const rawMaxX = Math.max(...points.map((p) => p.x));
+    const rawMinY = Math.min(...points.map((p) => p.y));
+    const rawMaxY = Math.max(...points.map((p) => p.y));
+    const smMinX = Math.min(...smoothed.map((p) => p.x));
+    const smMaxX = Math.max(...smoothed.map((p) => p.x));
+    const smMinY = Math.min(...smoothed.map((p) => p.y));
+    const smMaxY = Math.max(...smoothed.map((p) => p.y));
+    if (cx - smMinX > 1e-6) bboxScale = Math.min(bboxScale, (cx - rawMinX + 0.5) / (cx - smMinX));
+    if (smMaxX - cx > 1e-6) bboxScale = Math.min(bboxScale, (rawMaxX + 0.5 - cx) / (smMaxX - cx));
+    if (cy - smMinY > 1e-6) bboxScale = Math.min(bboxScale, (cy - rawMinY + 0.5) / (cy - smMinY));
+    if (smMaxY - cy > 1e-6) bboxScale = Math.min(bboxScale, (rawMaxY + 0.5 - cy) / (smMaxY - cy));
+    const scale = Math.min(1.06, Math.sqrt(areaBefore / areaAfter), Math.max(1, bboxScale));
     if (scale > 1.001) {
-      let cx = 0;
-      let cy = 0;
-      for (const p of smoothed) { cx += p.x; cy += p.y; }
-      cx /= n;
-      cy /= n;
       for (const p of smoothed) {
         p.x = cx + (p.x - cx) * scale;
         p.y = cy + (p.y - cy) * scale;
@@ -2485,34 +2593,46 @@ export function smoothBalloonContour(points: BalloonContourPoint[]): BalloonCont
 }
 
 /**
- * Contorno vetorial pronto pra desenhar: extrai + suaviza na máscara
- * nativa e já devolve nas coordenadas da saída ampliada (centro do
- * pixel nativo escalado + deslocamento do pad). Null = sem forma
- * confiável (vazia, desconectada demais ou área incoerente com a
- * máscara) — fallback raster/oval decide.
+ * Contorno vetorial em coordenadas NATIVAS da máscara (centro do
+ * pixel): extrai + suaviza UMA vez sobre a máscara cheia (`shape`,
+ * threshold 1 — pixel de borda entra, sem depender do alfa erodido
+ * do fallback raster) e quem desenha só escala + desloca na hora de
+ * montar o Path2D. Antes rodava duas vezes por balão (checagem +
+ * desenho). `cutEdges` marca borda de corte do watershed pra
+ * suavização arredondar a junção sem trava de pontinha. Null = sem
+ * forma confiável — fallback raster/oval decide.
  */
 export function balloonVectorContour(
-  alpha: Uint8ClampedArray,
+  shape: Uint8Array | Uint8ClampedArray,
   width: number,
   height: number,
-  scaleX: number,
-  scaleY: number,
-  offsetX: number,
-  offsetY: number,
+  cutEdges?: Uint8Array | null,
 ): BalloonContourPoint[] | null {
-  const raw = extractBalloonContour(alpha, width, height);
+  const alpha = shape instanceof Uint8ClampedArray ? shape : new Uint8ClampedArray(shape);
+  const raw = extractBalloonContour(alpha, width, height, 1);
   if (!raw) return null;
   let filled = 0;
-  for (let i = 0; i < width * height; i += 1) if (alpha[i] >= 128) filled += 1;
+  for (let i = 0; i < width * height; i += 1) if (alpha[i] > 0) filled += 1;
   const area = Math.abs(balloonContourSignedArea(raw));
   // Polígono pelos centros dos pixels de borda: área um pouco menor
   // que a contagem de pixels é normal; muito menor/maior é forma
   // incoerente (ex.: maior componente é só um pedaço do balão).
   if (filled <= 0 || area < filled * 0.35 || area > filled * 1.6) return null;
-  return smoothBalloonContour(raw).map((p) => ({
-    x: (p.x + 0.5) * scaleX + offsetX,
-    y: (p.y + 0.5) * scaleY + offsetY,
-  }));
+  let cutFlags: boolean[] | null = null;
+  if (cutEdges && cutEdges.length === width * height) {
+    cutFlags = raw.map((p) => {
+      for (let dy = -2; dy <= 2; dy += 1) {
+        for (let dx = -2; dx <= 2; dx += 1) {
+          const nx = p.x + dx;
+          const ny = p.y + dy;
+          if (nx < 0 || nx >= width || ny < 0 || ny >= height) continue;
+          if (cutEdges[ny * width + nx]) return true;
+        }
+      }
+      return false;
+    });
+  }
+  return smoothBalloonContour(raw, cutFlags).map((p) => ({ x: p.x + 0.5, y: p.y + 0.5 }));
 }
 
 /**

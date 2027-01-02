@@ -8,6 +8,7 @@ import {
   balloonUpscaleScale,
   balloonMaskCropTouch,
   balloonMaskFromPixels,
+  balloonOutlinePad,
   balloonOutlineStrokeWidth,
   balloonTapZone,
   balloonVectorContour,
@@ -153,9 +154,14 @@ function extractBalloonShape(src: string, balloon: HqBalloon): Promise<BalloonSh
     // fechada recorta (clip) e contorna (stroke) no canvas — borda
     // lisa sem onda de JPEG e traço preto visível na tela. Sem forma
     // confiável ou sem Path2D, cai no caminho raster antigo.
-    const hasVectorContour =
-      typeof Path2D !== "undefined" &&
-      balloonVectorContour(mask.alpha, mask.width, mask.height, 1, 1, 0, 0) !== null;
+    // Extrai+suaviza uma vez só, em coordenadas nativas; a escala pra
+    // saída ampliada acontece na montagem do Path2D (antes rodava
+    // duas vezes: checagem aqui e desenho depois).
+    const nativeContour =
+      typeof Path2D !== "undefined"
+        ? balloonVectorContour(mask.shape, mask.width, mask.height, mask.cutEdges)
+        : null;
+    const hasVectorContour = nativeContour !== null && nativeContour.length >= 8;
     let fillR = 250;
     let fillG = 250;
     let fillB = 248;
@@ -216,7 +222,10 @@ function extractBalloonShape(src: string, balloon: HqBalloon): Promise<BalloonSh
       remaining /= stepScale;
     }
 
-    const outlinePad = Math.min(18, Math.max(10, Math.round(upscale * 3)));
+    const strokeWidth = balloonOutlineStrokeWidth(curW, curH);
+    // Pad cobre expansão da restauração de área (até 1,06x) + metade
+    // do stroke: traço nunca decepa na borda do canvas.
+    const outlinePad = balloonOutlinePad(curW, curH, strokeWidth);
     const output = document.createElement("canvas");
     output.width = curW + outlinePad * 2;
     output.height = curH + outlinePad * 2;
@@ -231,11 +240,11 @@ function extractBalloonShape(src: string, balloon: HqBalloon): Promise<BalloonSh
     // Reforço assimétrico de tinta + nitidez final leve (texto só de
     // pixels originais, sem redesenho). A forma/contorno vêm do
     // caminho vetorial; smooth+paint raster só no fallback.
-    const contour = hasVectorContour
-      ? balloonVectorContour(
-          mask.alpha, mask.width, mask.height,
-          curW / mask.width, curH / mask.height, outlinePad, outlinePad,
-        )
+    const contour = hasVectorContour && nativeContour
+      ? nativeContour.map((p) => ({
+          x: p.x * (curW / mask.width) + outlinePad,
+          y: p.y * (curH / mask.height) + outlinePad,
+        }))
       : null;
     if (contour && contour.length >= 8) {
       shaped.data.set(enhanceBalloonPixels(shaped.data, output.width, output.height));
@@ -255,7 +264,7 @@ function extractBalloonShape(src: string, balloon: HqBalloon): Promise<BalloonSh
       outputContext.drawImage(layer, 0, 0);
       outputContext.restore();
       outputContext.strokeStyle = "#000000";
-      outputContext.lineWidth = balloonOutlineStrokeWidth(curW, curH);
+      outputContext.lineWidth = strokeWidth;
       outputContext.lineJoin = "round";
       outputContext.lineCap = "round";
       outputContext.stroke(path);

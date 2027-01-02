@@ -102,8 +102,11 @@ test('pontinha aguda preservada e base reta do watershed arredonda', async () =>
   const flatSmooth = balloon.smoothBalloonContour(flatRaw);
   // Perto do canto (x 42–52) a base reta raw está em y=105; suavizada
   // ela sobe em curva (canto arredondado), sem baixar o centro da base.
-  const yNearX = (pts, tx) => pts.filter((p) => p.y > 90).reduce((best, p) =>
-    Math.abs(p.x - tx) < Math.abs(best.x - tx) ? p : best, pts[0]).y;
+  const yNearX = (pts, tx) => {
+    const lower = pts.filter((p) => p.y > 90);
+    return lower.reduce((best, p) =>
+      Math.abs(p.x - tx) < Math.abs(best.x - tx) ? p : best, lower[0]).y;
+  };
   assert.ok(yNearX(flatSmooth, 40) < 103.6,
     `canto do corte reto arredonda em curva: y ${yNearX(flatSmooth, 40).toFixed(1)} no canto`);
   assert.ok(yNearX(flatSmooth, 110) >= 104.5, 'centro da base não sobe');
@@ -128,10 +131,12 @@ test('máscara vazia/desconectada/furo: maior componente ou null seguro', async 
   assert.ok(bbox(contour).maxX < 175, 'blob desconectado fora');
   assert.ok(bbox(contour).minX <= 25 && bbox(contour).maxY >= 125, 'contorno externo, não o furo');
 
-  const vector = balloon.balloonVectorContour(alpha, W, H, 4, 4, 12, 12);
-  assert.ok(vector && vector.length >= 8, 'vetor escalado');
-  assert.ok(bbox(vector).maxX < 175 * 4 + 12, 'escala+offset aplicados');
-  assert.equal(balloon.balloonVectorContour(new Uint8ClampedArray(W * H), W, H, 4, 4, 0, 0), null, 'sem forma -> null');
+  // v219: contorno em coordenadas nativas (centro do pixel); quem
+  // desenha escala+desloca na montagem do Path2D, extraindo uma vez.
+  const vector = balloon.balloonVectorContour(alpha, W, H);
+  assert.ok(vector && vector.length >= 8, 'vetor nativo');
+  assert.ok(bbox(vector).maxX < 175, 'coordenadas nativas, sem escala embutida');
+  assert.equal(balloon.balloonVectorContour(new Uint8ClampedArray(W * H), W, H), null, 'sem forma -> null');
 });
 
 test('stroke proporcional à saída e fallback raster com borda interna sólida', async () => {
@@ -166,7 +171,7 @@ test('componente: clip+stroke vetorial primário, raster só fallback', async ()
   assert.match(component, /strokeStyle = "#000000"/, 'contorno preto');
   assert.match(component, /balloonOutlineStrokeWidth\(curW, curH\)/, 'espessura proporcional à saída');
   assert.match(component, /typeof Path2D !== "undefined"/, 'sem Path2D cai no fallback');
-  assert.match(component, /balloonVectorContour\(\s*mask\.alpha/, 'contorno vem da máscara segmentada');
+  assert.match(component, /balloonVectorContour\(mask\.shape/, 'contorno vem da máscara cheia segmentada');
   // Fallback honesto mantido, mas fora do caminho vetorial.
   const vectorAt = component.indexOf('outputContext.clip(path)');
   const fallbackAt = component.indexOf('paintBalloonOutline(shaped.data');
