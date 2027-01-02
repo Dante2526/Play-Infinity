@@ -25,6 +25,14 @@ export interface BalloonClip {
    *  separa pelo arco interno / pescoço real sem corte reto no texto. */
   target?: BalloonLobeSeed;
   peers?: BalloonLobeSeed[];
+  /** Tamanho/centro esperados do balão NO RECORTE (pixels), só na
+   *  extração do zoom: contém vazamento da máscara pra rede branca
+   *  de calhas/arte ligada ao balão (print 2027-01-02 p.14: recorte
+   *  branco gigante). Não é gravado no storage. */
+  expectW?: number;
+  expectH?: number;
+  expectCx?: number;
+  expectCy?: number;
 }
 
 export interface HqBalloon {
@@ -41,9 +49,9 @@ export interface HqBalloon {
   clip?: BalloonClip;
 }
 
-// v6: área branca de arte/onomatopeia sem papel de balão fora da
-// contagem (print 2027-01-02: 7 contados, 6 reais).
-export const BALLOON_STORAGE_PREFIX = "pi:hq-balloons:v6:";
+// v7: falso grande (rede branca de calhas/arte) fora da contagem e
+// máscara contida no tamanho do balão (prints 2027-01-02 p.13/14).
+export const BALLOON_STORAGE_PREFIX = "pi:hq-balloons:v8:";
 
 export function balloonStorageKey(
   uid: string | null,
@@ -462,6 +470,7 @@ function hasEnclosedTextGlyphs(
   let charSizedUnits = 0;
   let inkPixels = 0;
   let wideLineGlyphs = 0;
+  const wideLineRows: number[] = [];
   const glyphRows: Array<{ cy: number; gh: number; weight: number }> = [];
   // Altura mínima proporcional à resolução da página: elimina retícula
   // Ben-Day (2-5px em páginas de 1500px) mantendo fontes pequenas em 650-1050px.
@@ -525,8 +534,18 @@ function hasEnclosedTextGlyphs(
     const gh = gy1 - gy0 + 1;
     if (count >= 2 && maxContrast >= (invertDark ? 70 : 48) && gh <= Math.max(8, bh * 0.65)) {
       if (gw >= bw * 0.28 && gh <= 4) {
-        wideLineGlyphs += 1;
-        inkPixels += count;
+        // Risco largo só conta como linha de texto fundida se estiver
+        // DENTRO da caixa (borda de quadro encosta nas laterais),
+        // não atravessar a caixa inteira e tiver densidade de tinta
+        // compatível com letras fundidas — 2 riscos finos de arte/
+        // calha não provam texto (auditoria v214, item 1).
+        const interior = gx0 >= 2 && gx1 <= bw - 3;
+        const density = count / (gw * gh);
+        if (interior && gw <= bw * 0.94 && density >= 0.35) {
+          wideLineGlyphs += 1;
+          wideLineRows.push((gy0 + gy1) / 2);
+          inkPixels += count;
+        }
         continue;
       }
       if (count >= Math.max(4, minCharH) && gh >= minCharH - 1 && gh <= maxCharH && gw <= maxCharW) {
@@ -546,7 +565,16 @@ function hasEnclosedTextGlyphs(
     }
   }
 
-  if (wideLineGlyphs >= 2 && inkPixels >= 16) return true;
+  // Atalho das linhas fundidas exige 3 linhas espaçadas como texto
+  // (ou 2 linhas + glifos de verdade): 2 riscos sozinhos não bastam.
+  if (inkPixels >= 16 && wideLineGlyphs >= 2) {
+    const rows = [...wideLineRows].sort((a, b) => a - b);
+    let spaced = rows.length > 0 ? 1 : 0;
+    for (let i = 1; i < rows.length; i += 1) {
+      if (rows[i] - rows[i - 1] >= 3) spaced += 1;
+    }
+    if (spaced >= 3 || (spaced >= 2 && glyphUnits >= 2)) return true;
+  }
   if (glyphUnits < (invertDark ? 6 : 3) || charSizedUnits < (invertDark ? 5 : 3)) return false;
 
   let maxAligned = 0;
@@ -660,7 +688,7 @@ function geodesicWatershedLabels(
   domain: Uint8Array,
   bw: number,
   bh: number,
-  seeds: Array<{ x: number; y: number; r: number }>,
+  seeds: Array<{ x: number; y: number; r: number; barrier?: boolean }>,
 ): Int16Array {
   const total = bw * bh;
   const labels = new Int16Array(total);
@@ -677,9 +705,22 @@ function geodesicWatershedLabels(
   const toBucket = (val: number) => Math.min(BUCKETS, Math.max(0, Math.round((val / maxD) * BUCKETS)));
 
   seeds.forEach((seed, sIdx) => {
+    // Peer fora do recorte já está separado: clampear na borda e
+    // plantar a label dele dentro do balão alvo arrancava uma
+    // "mordida" semicircular na lateral (prints p.13, balões 4/5).
+    if (sIdx > 0 && (seed.x < 0 || seed.x >= bw || seed.y < 0 || seed.y >= bh)) return;
     const sx = Math.min(bw - 1, Math.max(0, Math.round(seed.x)));
     const sy = Math.min(bh - 1, Math.max(0, Math.round(seed.y)));
-    const sr = Math.max(4, Math.round(seed.r * 0.45));
+    // Peer/barreira só planta se cair (quase) dentro do domínio:
+    // peer separado por contorno preto não precisa de watershed, e
+    // procurar longe achava a borda do alvo e inundava pra dentro.
+    // Barreira tem folga um pouco maior (rede de calhas estreita),
+    // mas nunca alcança a borda do balão esperado.
+    const sr = sIdx === 0
+      ? Math.max(4, Math.round(seed.r * 0.45))
+      : seed.barrier
+        ? 8
+        : 3;
     let bestIdx = -1;
     let bestD = -1;
     for (let y = Math.max(0, sy - sr); y <= Math.min(bh - 1, sy + sr); y += 1) {
@@ -692,7 +733,7 @@ function geodesicWatershedLabels(
         }
       }
     }
-    if (bestIdx < 0) {
+    if (bestIdx < 0 && sIdx === 0) {
       const wr = Math.max(12, Math.round(seed.r * 1.4));
       let bestDist2 = Infinity;
       for (let y = Math.max(0, sy - wr); y <= Math.min(bh - 1, sy + wr); y += 1) {
@@ -989,7 +1030,7 @@ export function detectBalloonsFromPixels(
     return found;
   };
 
-  const splitLobes = (candidate: Candidate): HqBalloon[] => {
+  const splitLobes = (candidate: Candidate): HqBalloon[] | null => {
     const box = candidate.balloon;
     if (candidate.kind !== "balloon") return [box];
     const innerW = box.w / 1.14;
@@ -1088,6 +1129,19 @@ export function detectBalloonsFromPixels(
       const subW = sub.maxX - sub.minX + 1;
       const subH = sub.maxY - sub.minY + 1;
       if (subW / width < 0.036 || subH / height < 0.015) return;
+      // Lóbulo de verdade é forma cheia (elipse/caixa ~0,55+ da caixa);
+      // pedaço de rede branca de calhas/arte é ramificado e vazio.
+      if (sub.count / (subW * subH) < 0.4) return;
+      // Papel cru por lóbulo (não só no candidato inteiro): lóbulo
+      // de rede/arte com glifos emprestados do vizinho tem papel
+      // baixo na própria caixa e não vira balão.
+      let lobePaper = 0;
+      for (let yy = sub.minY; yy <= sub.maxY; yy += 1) {
+        for (let xx = sub.minX; xx <= sub.maxX; xx += 1) {
+          if (rawRegion[yy * bw + xx]) lobePaper += 1;
+        }
+      }
+      if (lobePaper / (subW * subH) < 0.38) return;
       if (!hasEnclosedTextGlyphs(
         data,
         width,
@@ -1102,7 +1156,7 @@ export function detectBalloonsFromPixels(
       }
       validIndices.push(idx);
     });
-    if (validIndices.length < 2) return [box];
+    if (validIndices.length < 2) return candidate.paperFrac < 0.54 ? null : [box];
 
     const finalSeeds = validIndices.map((idx) => ({ x: peaks[idx].x, y: peaks[idx].y, r: peaks[idx].d }));
     const finalLabels = validIndices.length === peaks.length
@@ -1159,7 +1213,7 @@ export function detectBalloonsFromPixels(
       }, box.id);
       if (lobe) lobes.push(lobe);
     });
-    return lobes.length >= 2 ? lobes : [box];
+    return lobes.length >= 2 ? lobes : candidate.paperFrac < 0.54 ? null : [box];
   };
 
   const base = [
@@ -1194,7 +1248,18 @@ export function detectBalloonsFromPixels(
 
   const found: HqBalloon[] = [];
   for (const candidate of base) {
+    // Falso grande: candidato enorme sem papel de balão é rede de
+    // calhas/fundo de arte, mesmo que separe em "lóbulos" com glifos
+    // dos balões reais vizinhos dentro da caixa.
+    if (
+      candidate.areaFrac > 0.045 &&
+      (candidate.balloon.w > 0.62 || candidate.balloon.h > 0.34) &&
+      candidate.paperFrac < 0.6
+    ) {
+      continue;
+    }
     const lobes = splitLobes(candidate);
+    if (!lobes) continue;
     // Cluster ligado de balões reais tem papel baixo na caixa do
     // conjunto (vãos de arte entre lóbulos), mas cada lóbulo é balão
     // de verdade: a trava de papel só barra candidato que NÃO se
@@ -1222,7 +1287,12 @@ export function detectBalloonsFromPixels(
       const areaA = balloon.w * balloon.h;
       const areaB = other.w * other.h;
       const smaller = Math.min(areaA, areaB);
-      return overlap > smaller * 0.72 && (areaB > areaA || (areaB === areaA && otherIndex < index));
+      // Duplicado grande sobre balão real (rede branca em volta dele,
+      // print p.14): sobreposição alta + área bem maior = fica o menor.
+      return (
+        (overlap > smaller * 0.72 && (areaB > areaA || (areaB === areaA && otherIndex < index))) ||
+        (overlap > smaller * 0.55 && areaA > areaB * 1.6)
+      );
     }),
   );
 
@@ -1569,8 +1639,11 @@ export function balloonMaskFromPixels(
 
   const primary = [...components].sort((a, b) => score(b) - score(a))[0];
   if (primary.pixels.length < total * 0.025) return null;
-  if (!clip?.target && primary.pixels.length > total * 0.62) return null;
-  if (!clip?.target && primary.maxX - primary.minX > width * 0.95 && primary.maxY - primary.minY > height * 0.76) {
+  // Guardas anti-vazamento valem também com clip.target quando não
+  // há tamanho esperado pra conter via barreira + trava final.
+  const hasExpect = Boolean(clip?.expectW && clip.expectW > 0 && clip?.expectH && clip.expectH > 0);
+  if (!hasExpect && primary.pixels.length > total * 0.62) return null;
+  if (!hasExpect && primary.maxX - primary.minX > width * 0.95 && primary.maxY - primary.minY > height * 0.76) {
     return null;
   }
 
@@ -1604,11 +1677,49 @@ export function balloonMaskFromPixels(
     if (overlaps) paint(component);
   }
 
+  // Vazamento: o componente primário é muito maior que o balão
+  // esperado = interior ligado (contorno aberto) à rede branca de
+  // calhas/fundo de arte. Sementes-barreira em volta do tamanho
+  // esperado reivindicam a rede no watershed e o balão fica contido.
+  const expectW = clip?.expectW && clip.expectW > 0 ? clip.expectW : 0;
+  const expectH = clip?.expectH && clip.expectH > 0 ? clip.expectH : 0;
+  const leaked =
+    expectW > 0 &&
+    expectH > 0 &&
+    (primary.maxX - primary.minX + 1 > expectW * 1.55 ||
+      primary.maxY - primary.minY + 1 > expectH * 1.65);
+  const barrierSeeds: Array<{ x: number; y: number; r: number; barrier: boolean }> = [];
+  if (leaked) {
+    const bcx = clip?.expectCx ?? clip?.target?.x ?? focusX;
+    const bcy = clip?.expectCy ?? clip?.target?.y ?? focusY;
+    for (let k = 0; k < 16; k += 1) {
+      const angle = (k / 16) * Math.PI * 2;
+      barrierSeeds.push({
+        x: bcx + Math.cos(angle) * expectW * 0.74,
+        y: bcy + Math.sin(angle) * expectH * 0.82,
+        r: 18,
+        barrier: true,
+      });
+    }
+  }
+
   // Separação geodésica 2D de cluster: isola só o lóbulo `clip.target`
   // respeitando os arcos pretos internos, sem corte reto de guilhotina!
-  if (clip?.target && clip.peers && clip.peers.length > 0) {
-    const filledForSplit = fillMaskHoles(seed, width, height, Math.max(400, Math.round(total * 0.25)));
-    const allSeeds = [clip.target, ...clip.peers];
+  if ((clip?.target && clip.peers && clip.peers.length > 0) || leaked) {
+    const filledForSplit = fillMaskHoles(
+      seed,
+      width,
+      height,
+      expectW > 0 && expectH > 0
+        ? Math.max(400, Math.round(expectW * expectH * 0.5))
+        : Math.max(400, Math.round(total * 0.25)),
+    );
+    const targetSeed = clip?.target ?? {
+      x: clip?.expectCx ?? focusX,
+      y: clip?.expectCy ?? focusY,
+      r: Math.max(8, Math.min(expectW, expectH) * 0.4),
+    };
+    const allSeeds = [targetSeed, ...(clip?.peers ?? []), ...barrierSeeds];
     const labels = geodesicWatershedLabels(filledForSplit, width, height, allSeeds);
     const isolated = new Uint8Array(total);
     for (let i = 0; i < total; i += 1) {
@@ -1618,8 +1729,8 @@ export function balloonMaskFromPixels(
     const compSeen = new Uint8Array(total);
     let bestComp: number[] | null = null;
     let bestScore = -1;
-    const tx = clip.target.x;
-    const ty = clip.target.y;
+    const tx = targetSeed.x;
+    const ty = targetSeed.y;
     for (let start = 0; start < total; start += 1) {
       if (!isolated[start] || compSeen[start]) continue;
       const comp: number[] = [];
@@ -1671,7 +1782,12 @@ export function balloonMaskFromPixels(
 
   let seedArea = 0;
   for (let i = 0; i < total; i += 1) if (mask[i]) seedArea += 1;
-  mask = fillMaskHoles(mask, width, height, Math.max(400, seedArea * 0.35));
+  mask = fillMaskHoles(
+    mask,
+    width,
+    height,
+    Math.max(400, Math.min(seedArea * 0.35, expectW > 0 && expectH > 0 ? expectW * expectH * 0.35 : Infinity)),
+  );
 
   if (clip) {
     for (let y = 0; y < height; y += 1) {
@@ -1708,6 +1824,15 @@ export function balloonMaskFromPixels(
   for (let i = 0; i < total; i += 1) if (mask[i]) maskArea += 1;
   if (maskArea / (trimWidth * trimHeight) < 0.28) return null;
   if (maskArea > total * (clip?.target ? 0.82 : 0.72)) return null;
+  // Última trava do vazamento: forma muito maior que o balão esperado
+  // é recorte errado — melhor o fallback oval do que o gigante branco.
+  if (
+    expectW > 0 &&
+    expectH > 0 &&
+    (trimWidth > expectW * 1.8 || trimHeight > expectH * 1.95 || maskArea > expectW * expectH * 1.5)
+  ) {
+    return null;
+  }
 
   const inner = erodeMask(mask, width, height, 1);
   const alpha = new Uint8ClampedArray(trimWidth * trimHeight);
@@ -1774,18 +1899,22 @@ export function sharpenBalloonPixels(
   width: number,
   height: number,
   amount = 0.85,
+  radius = 1,
 ): Uint8ClampedArray {
   const out = new Uint8ClampedArray(data);
-  if (width < 3 || height < 3 || data.length < width * height * 4) return out;
-  for (let y = 1; y < height - 1; y += 1) {
-    for (let x = 1; x < width - 1; x += 1) {
+  // Raio proporcional ao upscale: kernel de 1px numa imagem ampliada
+  // 4x não recupera nada (o borrão tem raio 3-5px).
+  const step = Math.max(1, Math.min(6, Math.round(radius)));
+  if (width < step * 2 + 1 || height < step * 2 + 1 || data.length < width * height * 4) return out;
+  for (let y = step; y < height - step; y += 1) {
+    for (let x = step; x < width - step; x += 1) {
       const index = (y * width + x) * 4;
       if (data[index + 3] === 0) continue;
       for (let channel = 0; channel < 3; channel += 1) {
         const center = data[index + channel];
         const blur = (
-          data[index - width * 4 + channel] + data[index + width * 4 + channel] +
-          data[index - 4 + channel] + data[index + 4 + channel]
+          data[index - step * width * 4 + channel] + data[index + step * width * 4 + channel] +
+          data[index - step * 4 + channel] + data[index + step * 4 + channel]
         ) / 4;
         const sharpened = center + (center - blur) * amount;
         out[index + channel] = Math.round((sharpened - 128) * 1.06 + 128);
@@ -1901,7 +2030,7 @@ export function upscaleBalloonBicubic(
 
 /**
  * Realce do texto na resolução final: curva assimétrica de reforço de
- * tinta (`pow(t, 1.75)` entre black=55 e white=232). Limpa o papel para
+ * tinta (`pow(t, 1.25)` entre black=45 e white=232). Limpa o papel para
  * branco puro e ESCURECE os traços finos cinzas de 1px (como em páginas
  * duplas) sem esburacar ou quebrar letras — e preserva caixas amarelas,
  * rosas, texto colorido e caixas pretas com letras brancas. Alfa intocado.
@@ -1925,7 +2054,7 @@ export function enhanceBalloonPixels(
     }
   }
   const isDarkBox = opaqueCount > 20 && darkBgCount > opaqueCount * 0.55;
-  const inkLow = isDarkBox ? 22 : 55;
+  const inkLow = isDarkBox ? 22 : 45;
   const inkHigh = isDarkBox ? 185 : 232;
   const span = inkHigh - inkLow;
 
@@ -1948,9 +2077,10 @@ export function enhanceBalloonPixels(
         out[i + 1] = value;
         out[i + 2] = value;
       } else {
-        // Gamma 1.9: reforça hastes cinzas finas (110..200) para preto
-        // legível mantendo anti-aliasing suave e fundo >=232 branco puro.
-        t = Math.pow(t, 1.9);
+        // Gamma 1.25: escurece a haste cinza sem inchar o halo
+        // anti-aliased ampliado (1.55-1.9 fechava miolo de A/R/O/E
+        // e engrossava a letra, prints p.13) e fundo >=232 branco.
+        t = Math.pow(t, 1.25);
         const value = Math.round(t * 255);
         out[i] = value;
         out[i + 1] = value;
@@ -1963,6 +2093,28 @@ export function enhanceBalloonPixels(
     }
   }
   return out;
+}
+
+/**
+ * Escala de ampliação do balão: teto de 4x sobre a fonte e saída de
+ * no máximo ~1800px no lado maior. Ampliar além disso (v214: 5x até
+ * 2600px e exibição em 96% da tela) só espalha o borrão da fonte.
+ */
+export function balloonUpscaleScale(maskWidth: number, maskHeight: number): number {
+  const longest = Math.max(maskWidth, maskHeight);
+  if (!(longest > 0)) return 1;
+  return Math.min(4, Math.max(1, 1800 / longest));
+}
+
+/**
+ * Largura máxima de exibição (px CSS) sem passar da fonte útil:
+ * no máximo ~3,4px físicos de tela por pixel da fonte. Balão de
+ * fonte pequena fica menor e nítido em vez de gigante e borrado.
+ */
+export function balloonDisplayMaxCssWidth(nativeWidth: number, devicePixelRatio: number): number {
+  if (!(nativeWidth > 0)) return 0;
+  const dpr = devicePixelRatio > 0 && Number.isFinite(devicePixelRatio) ? devicePixelRatio : 1;
+  return Math.round((nativeWidth * 3.4) / dpr);
 }
 
 /** Recorte da página em volta do balão (frações 0..1). */
@@ -2004,6 +2156,32 @@ export function initialBalloonCropGrow(balloon: HqBalloon): BalloonCropGrow {
   return { left, right, top, bottom };
 }
 
+/**
+ * Teto de expansão do recorte: crescer exponencial sem teto puxava
+ * quase a página toda quando a máscara tocava a borda vazando pra
+ * calha. Além do teto, a trava final devolve fallback oval.
+ */
+export function capBalloonCropGrow(balloon: HqBalloon, grow: BalloonCropGrow): BalloonCropGrow {
+  const capX = balloon.w * 1.05 + 0.04;
+  const capY = balloon.h * 1.8 + 0.05;
+  return {
+    left: Math.min(grow.left, capX),
+    right: Math.min(grow.right, capX),
+    top: Math.min(grow.top, capY),
+    bottom: Math.min(grow.bottom, capY),
+  };
+}
+
+/**
+ * Aspecto físico do fallback oval: w/h são frações de largura e
+ * altura da página — sem multiplicar pela proporção da página o
+ * texto distorce em página alta (webtoon/tira).
+ */
+export function balloonFallbackAspect(balloon: HqBalloon, pageAspect: number): number {
+  const aspect = pageAspect > 0 && Number.isFinite(pageAspect) ? pageAspect : 2 / 3;
+  return (Math.max(0.12, balloon.w) / Math.max(0.06, balloon.h * 1.35)) * aspect;
+}
+
 export function balloonCropRect(balloon: HqBalloon, grow: BalloonCropGrow): BalloonCropRect {
   return {
     x0: Math.max(0, balloon.x - grow.left),
@@ -2043,7 +2221,7 @@ export function paintBalloonOutline(
   const out = new Uint8ClampedArray(data);
   if (width < 8 || height < 8 || data.length < width * height * 4) return out;
   const total = width * height;
-  const radius = outlineWidth ?? Math.min(2.8, Math.max(1.8, Math.min(width, height) * 0.0046));
+  const radius = outlineWidth ?? Math.min(2, Math.max(1.3, Math.min(width, height) * 0.0034));
 
   const shape = new Uint8Array(total);
   const outside = new Uint8Array(total);
@@ -2074,14 +2252,17 @@ export function paintBalloonOutline(
         out[p + 3] = 0;
       }
     } else {
+      // A máscara já inclui o traço preto original da HQ: repintar
+      // 1-2px pra dentro empilhava um segundo contorno grosso e
+      // tremido. Só a franja sub-pixel da borda é reforçada.
       const d = distIn[i];
-      if (d <= 1.1) {
+      if (d <= 0.6) {
         out[p] = 0;
         out[p + 1] = 0;
         out[p + 2] = 0;
         out[p + 3] = 255;
-      } else if (d < 2.1) {
-        const t = (d - 1.1) / 1.0;
+      } else if (d < 1.4) {
+        const t = (d - 0.6) / 0.8;
         out[p] = Math.round(data[p] * t);
         out[p + 1] = Math.round(data[p + 1] * t);
         out[p + 2] = Math.round(data[p + 2] * t);

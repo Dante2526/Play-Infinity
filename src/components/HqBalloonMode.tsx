@@ -2,6 +2,10 @@ import React from "react";
 import { ChevronLeft, ChevronRight, X } from "lucide-react";
 import {
   balloonCropRect,
+  balloonFallbackAspect,
+  capBalloonCropGrow,
+  balloonDisplayMaxCssWidth,
+  balloonUpscaleScale,
   balloonMaskCropTouch,
   balloonMaskFromPixels,
   balloonTapZone,
@@ -21,6 +25,8 @@ interface BalloonShapeImage {
   dataUrl: string;
   width: number;
   height: number;
+  /** Largura nativa da máscara na fonte: limita a exibição à fonte útil. */
+  nativeWidth: number;
 }
 
 /** Formas já extraídas (página+caixa): voltar num balão não re-segmenta. */
@@ -87,7 +93,13 @@ function extractBalloonShape(src: string, balloon: HqBalloon): Promise<BalloonSh
         y: ((s.y - rect.y0) / rectH) * height,
         r: (s.r / rectW) * width,
       });
-      const clip: BalloonClip | null = balloon.clip
+      const expect = {
+        expectW: (balloon.w / rectW) * width,
+        expectH: (balloon.h / rectH) * height,
+        expectCx: ((balloon.x + balloon.w / 2 - rect.x0) / rectW) * width,
+        expectCy: ((balloon.y + balloon.h / 2 - rect.y0) / rectH) * height,
+      };
+      const clip: BalloonClip = balloon.clip
         ? {
             x0: ((balloon.clip.x0 - rect.x0) / rectW) * width,
             y0: ((balloon.clip.y0 - rect.y0) / rectH) * height,
@@ -99,8 +111,9 @@ function extractBalloonShape(src: string, balloon: HqBalloon): Promise<BalloonSh
                   peers: balloon.clip.peers.map(mapSeed),
                 }
               : {}),
+            ...expect,
           }
-        : null;
+        : { x0: 0, y0: 0, x1: width - 1, y1: height - 1, ...expect };
       const attemptMask = balloonMaskFromPixels(pixels.data, width, height, clip);
       if (!attemptMask) break;
       canvas = attemptCanvas;
@@ -109,10 +122,18 @@ function extractBalloonShape(src: string, balloon: HqBalloon): Promise<BalloonSh
       const coversCrop = attemptMask.width * attemptMask.height > width * height * 0.92;
       const touchSides = [touch.left, touch.right, touch.top, touch.bottom].filter(Boolean).length;
       if (coversCrop || touchSides >= 3 || touchSides === 0) break;
+      const before = { ...grow };
       if (touch.left) grow.left = grow.left * 2.2 + 0.02;
       if (touch.right) grow.right = grow.right * 2.2 + 0.02;
       if (touch.top) grow.top = grow.top * 2.2 + 0.02;
       if (touch.bottom) grow.bottom = grow.bottom * 2.2 + 0.02;
+      // Teto de expansão: sem ele o recorte crescia exponencial e
+      // puxava quase a página toda atrás do vazamento pra calha.
+      Object.assign(grow, capBalloonCropGrow(balloon, grow));
+      if (
+        grow.left === before.left && grow.right === before.right &&
+        grow.top === before.top && grow.bottom === before.bottom
+      ) break;
     }
     if (!canvas || !mask) return null;
 
@@ -164,8 +185,7 @@ function extractBalloonShape(src: string, balloon: HqBalloon): Promise<BalloonSh
     // Amplia com Catmull-Rom bicúbico real em passos de até 2x (evita o
     // bilinear borrado do Android WebView e evita sharpen intermediário
     // que esburacava letras finas de 1px em páginas duplas).
-    const maxScale = 5;
-    const upscale = Math.min(maxScale, Math.max(1, 2600 / mask.width, 1), Math.max(1, 2600 / mask.height));
+    const upscale = balloonUpscaleScale(mask.width, mask.height);
     let curData = new Uint8ClampedArray(nativePixels.data);
     let curW = mask.width;
     let curH = mask.height;
@@ -193,18 +213,23 @@ function extractBalloonShape(src: string, balloon: HqBalloon): Promise<BalloonSh
       shaped.data.set(curData.subarray(srcOff, srcOff + curW * 4), dstOff);
     }
     // Silhueta lisa + reforço assimétrico de tinta + nitidez final leve + contorno fino.
-    shaped.data.set(smoothBalloonAlpha(shaped.data, output.width, output.height, upscale * 1.45));
+    shaped.data.set(smoothBalloonAlpha(shaped.data, output.width, output.height, Math.min(1.6, upscale * 0.4)));
     shaped.data.set(enhanceBalloonPixels(shaped.data, output.width, output.height));
-    shaped.data.set(sharpenBalloonPixels(shaped.data, output.width, output.height, 0.32));
+    shaped.data.set(sharpenBalloonPixels(shaped.data, output.width, output.height, 0.4, Math.max(1, Math.round(upscale * 0.75))));
     shaped.data.set(paintBalloonOutline(shaped.data, output.width, output.height));
     outputContext.putImageData(shaped, 0, 0);
-    return { dataUrl: output.toDataURL("image/png"), width: output.width, height: output.height };
+    return { dataUrl: output.toDataURL("image/png"), width: output.width, height: output.height, nativeWidth: mask.width };
   })().catch(() => null);
   if (balloonShapeCache.size >= 20) {
     const oldest = balloonShapeCache.keys().next().value;
     if (oldest) balloonShapeCache.delete(oldest);
   }
   balloonShapeCache.set(key, promise);
+  // Falha transitória não vira cache permanente: revisitar o balão
+  // tenta de novo em vez de ficar travado no fallback oval.
+  void promise.then((result) => {
+    if (!result && balloonShapeCache.get(key) === promise) balloonShapeCache.delete(key);
+  });
   return promise;
 }
 
@@ -237,13 +262,17 @@ export function BalloonCrop({
     };
   }, [src, balloon, shapeKey]);
 
+  const [pageAspect, setPageAspect] = React.useState(2 / 3);
   const shape = ready?.key === shapeKey ? ready.shape : null;
   const failed = ready?.key === shapeKey && ready.shape === null;
 
   // Escala proporcional no foco: balão pequeno (w ~ 0.10) amplia ~3.5x
   // até ~56% da tela em vez de esticar 90px pra 90% da tela inteira.
   const proportionalWidthPct = proportional
-    ? Math.round(Math.min(96, Math.max(72, balloon.w * 340)))
+    ? Math.round(Math.min(92, Math.max(54, balloon.w * 300)))
+    : undefined;
+  const displayMaxCssWidth = shape
+    ? balloonDisplayMaxCssWidth(shape.nativeWidth, typeof window !== "undefined" ? window.devicePixelRatio : 1)
     : undefined;
 
   if (shape) {
@@ -257,6 +286,7 @@ export function BalloonCrop({
         style={{
           aspectRatio: `${shape.width} / ${shape.height}`,
           ...(proportionalWidthPct ? { width: `${proportionalWidthPct}%` } : {}),
+          ...(proportional && displayMaxCssWidth ? { maxWidth: `${displayMaxCssWidth}px` } : {}),
         }}
       />
     );
@@ -265,7 +295,7 @@ export function BalloonCrop({
     <div
       className={`relative overflow-hidden bg-white [border-radius:50%] ring-2 ring-black ${className}`}
       style={{
-        aspectRatio: `${Math.max(0.12, balloon.w)} / ${Math.max(0.06, balloon.h * 1.35)}`,
+        aspectRatio: `${balloonFallbackAspect(balloon, pageAspect)}`,
         opacity: failed ? 1 : 0.001,
         ...(proportionalWidthPct ? { width: `${proportionalWidthPct}%` } : {}),
       }}
@@ -276,6 +306,12 @@ export function BalloonCrop({
         alt=""
         draggable={false}
         referrerPolicy="no-referrer"
+        onLoad={(event) => {
+          const img = event.currentTarget;
+          if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+            setPageAspect(img.naturalWidth / img.naturalHeight);
+          }
+        }}
         className="absolute max-w-none select-none"
         style={{
           width: `${100 / (balloon.w * 1.18)}%`,
@@ -329,7 +365,7 @@ export function HqBalloonFocus({
             src={src}
             balloon={balloon}
             proportional
-            className="max-h-[74dvh] w-[96%] max-w-3xl"
+            className="max-h-[68dvh] w-[92%] max-w-3xl"
           />
           <p className="text-sm font-black text-white drop-shadow-[0_1px_6px_rgba(0,0,0,0.95)]" aria-live="polite">
             Balão {index + 1} de {balloons.length}

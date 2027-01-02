@@ -101,12 +101,12 @@ test('contagem: fundo branco de arte e onomatopeia não viram balão', async () 
 test('leitura: balão maior na tela, canvas maior, contraste sem inventar letra', () => {
   const component = read('src/components/HqBalloonMode.tsx');
   const service = read('src/services/hqBalloonMode.ts');
-  assert.match(component, /max-h-\[74dvh\] w-\[96%\]/, 'foco usa quase a tela toda');
-  assert.match(component, /Math\.max\(72, balloon\.w \* 340\)/, 'balão pequeno não fica miúdo');
-  assert.match(component, /2600 \/ mask\.width/, 'canvas de saída maior (downscale nítido)');
-  assert.match(component, /sharpenBalloonPixels\(shaped\.data, output\.width, output\.height, 0\.32\)/, 'nitidez final mais forte');
-  assert.match(service, /Math\.pow\(t, 1\.9\)/, 'tinta cinza fina escurece mais');
-  assert.match(service, /pi:hq-balloons:v6:/, 'contagem antiga guardada não volta');
+  assert.match(component, /max-h-\[68dvh\] w-\[92%\]/, 'foco sem esticar além da fonte (v215)');
+  assert.match(component, /Math\.max\(54, balloon\.w \* 300\)/, 'balão pequeno proporcional sem borrar (v215)');
+  assert.match(component, /balloonUpscaleScale\(mask\.width, mask\.height\)/, 'upscale limitado à fonte útil (v215)');
+  assert.match(component, /sharpenBalloonPixels\(shaped\.data, output\.width, output\.height, 0\.4, Math\.max\(1, Math\.round\(upscale \* 0\.75\)\)\)/, 'nitidez final sem borrar (v215)');
+  assert.match(service, /Math\.pow\(t, 1\.25\)/, 'tinta sem engrossar/borrar (v215)');
+  assert.match(service, /pi:hq-balloons:v8:/, 'contagem antiga guardada não volta');
 });
 
 test('página nova abre normal: função ligada, ampliado só no toque', () => {
