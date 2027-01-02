@@ -1,7 +1,7 @@
 import { getByseTickets } from '../services/byse/tickets';
 import { getPlaybackCataloguePresence, getByseSources, recordPlaybackPresence, clearPlaybackPresence } from '../services/catalogueSources';
 import { verifyWatchPlayerHtmlStreamVerdict } from './encontreiLookup';
-import { hasWarmByseStream, getWarmByseStream } from '../services/byse/core';
+import { hasWarmByseStream, getWarmByseStream, invalidateByseStream } from '../services/byse/core';
 import { Router } from 'express';
 import { isServerBlacklisted } from '../../src/data/serverBlacklist';
 import { getSaimoStore } from '../services/saimoSqliteStore';
@@ -231,6 +231,13 @@ router.get('/api/playback-health' , async (req, res) => {
         if(result.state==='available'){
           const iframeParams=new URLSearchParams({id,name,prepared});if(type==='tv'){iframeParams.set('s',String(season));iframeParams.set('e',String(episode));}
           return {...result,audio:audioOfPriority(hints.srv_byse.audioPriority),iframeUrl:'/api/byse-proxy-iframe?'+iframeParams};
+        }
+        if(result.state==='unavailable'&&result.reason==='placeholder_media'){
+          // Placeholder provado: a cópia quente é tela morta — invalida
+          // o cache warm pra candidates parar de anunciar warm=true
+          // (fast-path do cliente abria direto nela, log 2027-01-01).
+          // Guarda pelo m3u8: renovação concorrente não é apagada.
+          invalidateByseStream(cached.fileId,cached.m3u8);
         }
         if(result.state!=='unavailable')break;
       }

@@ -391,7 +391,7 @@ export function VideoPlayerModal({
   useEffect(() => {
     if (error) playTelemetryRef.current.noteTerminalFailure();
   }, [error]);
-  // Stall sustentado provado (mesmo sinal do aviso "conexão lenta"):
+  // Stall sustentado provado (mesmo sinal do aviso de carregamento):
   // telemetria agregada por servidor, sem título/usuário.
   useEffect(() => {
     if (slowConnection && isOpen) {
@@ -2754,6 +2754,9 @@ export function VideoPlayerModal({
     setIframeVisible(false);
     setError(null);
     setSlow(false);
+    // Fonte nova ainda não confirmou: stall da anterior não vaza e
+    // buffering de abertura não vira aviso.
+    slowTrackerRef.current = createSlowConnectionState(Date.now());
 
     let newUrl: string;
     if (serverKey === "srv_mixdrop" && tmdbId) {
@@ -2874,7 +2877,8 @@ export function VideoPlayerModal({
       intentionalPauseRef.current = null;
       setPausedReady(false);
       setIframeVisible(false);
-      setIsLoading(true); setError(null); setActiveIframeUrl(url); setUrlInput(url); setExtractedSource(url);
+      setIsLoading(true); setError(null); setSlow(false); slowTrackerRef.current = createSlowConnectionState(Date.now());
+      setActiveIframeUrl(url); setUrlInput(url); setExtractedSource(url);
       return 'rotated';
     };
     const plan=startupPlanRef.current;
@@ -4460,12 +4464,13 @@ export function VideoPlayerModal({
           lastAdvanceRef.current.playing = isPaused === false;
           if (isPaused === true) lastAdvanceRef.current.at = Date.now();
         }
-        // Aviso só com evidência sustentada: liso (avançando ou
-        // buffering=false) nunca avisa, nem após seek p/ trás.
+        // Aviso só depois da reprodução confirmada e com relógio
+        // parado: abertura/troca de servidor e avanço nunca avisam.
         if (hasValidIncoming && isPaused !== undefined && !isOfflineMediaRef.current) {
           slowTrackerRef.current = observeSlowConnection(slowTrackerRef.current, {
             nowMs: Date.now(), timeSec: incomingTime, playing: isPaused === false,
             buffering: typeof data.buffering === "boolean" ? data.buffering : null,
+            playbackConfirmed: playbackConfirmedRef.current,
           });
           setSlow(slowTrackerRef.current.slow);
         }
@@ -6406,10 +6411,10 @@ export function VideoPlayerModal({
             {/* Frente C: banners offline/lenta, estágio de loading,
                 countdown de autoplay e tela de fim (no modal, sem tocar
                 na skin nem no contrato modal↔skin). */}
-            {((isOffline && !isOfflineMediaUrl) || reconnectedNotice || slowConnection) && !isMiniPlayer && (
+            {((isOffline && !isOfflineMediaUrl) || reconnectedNotice || (slowConnection && !isOfflineMediaUrl)) && !isMiniPlayer && (
               <div className="absolute top-3 left-1/2 -translate-x-1/2 z-[70] pointer-events-none px-3.5 py-2 rounded-full bg-black/85 border border-white/15 text-white text-xs font-semibold shadow-xl flex items-center gap-2">
                 <span className={`w-2 h-2 rounded-full ${isOffline ? "bg-red-500" : slowConnection ? "bg-amber-400" : "bg-emerald-400"}`} />
-                {isOffline ? "Sem conexão — o vídeo retoma quando a internet voltar" : slowConnection ? "Conexão lenta — o vídeo está carregando…" : "Conexão restaurada"}
+                {isOffline ? "Sem conexão — o vídeo retoma quando a internet voltar" : slowConnection ? "Aguardando o vídeo carregar…" : "Conexão restaurada"}
               </div>
             )}
             {autoplayCountdown && watchParty.role !== "guest" && autoplayCountdown.identity === nextEpisodeIdentityKey && (

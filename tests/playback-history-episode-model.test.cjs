@@ -736,9 +736,9 @@ test('contenção da transação (failed-precondition) cai pra escrita direta e 
 test('erro permanente: sem retry do mesmo payload nem save de play; manual desbloqueia', async () => {
   global.__mockAuth.currentUser = { uid: 'u1' };
   global.__mockFs.docs.set('usuarios/u1', { historicoReproducao: {}, historicoRemovido: {} });
-  // Permanente de verdade: transação E escrita direta recusam
-  // (ex.: documento no limite de 1 MiB).
-  global.__mockFs.failTx = 1;
+  // Permanente de verdade: transação (3 tentativas de contenção,
+  // v213) E escrita direta recusam (ex.: documento no limite 1 MiB).
+  global.__mockFs.failTx = 3;
   global.__mockFs.failTxCode = 'failed-precondition';
   global.__mockFs.failUpdate = 1;
   global.__mockFs.failUpdateCode = 'failed-precondition';

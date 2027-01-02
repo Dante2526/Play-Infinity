@@ -91,7 +91,8 @@ test('modal: countdown cancelável, tela de fim e prefs aplicadas sem quebrar co
   assert.match(modal, /onBrightnessChange=\{\(brightness\) => updatePrefs/);
   assert.match(modal, /verifyingServers=\{startupVerifiedIdentity !== healthIdentity\}/, 'estágio no overlay sobre a imagem');
   assert.doesNotMatch(modal, /loadingStageLabel\(loadingElapsedMs/, 'sem estágio duplicado sobre preto');
-  assert.match(modal, /Conexão lenta/);
+  assert.match(modal, /Aguardando o vídeo carregar…/);
+  assert.doesNotMatch(modal, /Conexão lenta/);
   // Skeleton só-com-conteúdo intacto (download offline isento)
   assert.match(modal, /serversLoading=\{!isOfflineMediaUrl && selectedServerKey !== "srv_download" && \(startupVerifiedIdentity !== healthIdentity \|\| selectorVerifyingIdentity !== ''\)\}/);
 });

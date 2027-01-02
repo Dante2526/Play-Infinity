@@ -6,6 +6,7 @@ import { SCRUB_CAPTURE_SCRIPT } from "../scrubCaptureScript";
 import { buildPlayerAudioNormalizerScript } from "../../utils/playerAudioBoost";
 import { ABR_ESTIMATE_EXPRESSION } from "../../utils/playerAbr";
 import { readTextWithCap } from "../../utils/httpSecurity";
+import { hlsManifestDurationSeconds, hlsVariantUrl, isPlaceholderDuration } from "../placeholderMedia";
 
 
 
@@ -1600,14 +1601,35 @@ async function resolveByseStreamUncached(fileId: string): Promise<ByseResolved> 
             let text = '', size = 0;
             const decoder = new TextDecoder();
             try {
-              while (size < 65536) {
+              while (size < 512 * 1024) {
                 const part = await reader.read(); if (part.done) break;
-                const chunk = part.value.subarray(0,65536-size); size += chunk.length;
+                const chunk = part.value.subarray(0, 512 * 1024 - size); size += chunk.length;
                 text += decoder.decode(chunk,{stream:true});
-                if (text.includes('#EXTM3U')) break;
               }
             } finally { await reader.cancel().catch(()=>{}); }
             if (text.trimStart().startsWith('#EXTM3U')) {
+              // Manifesto placeholder anti-cópia (~60s) também começa
+              // com #EXTM3U: cachear ele como warm fazia candidates
+              // anunciar warm=true e o cliente abrir direto na tela
+              // morta sem sondar (log 2027-01-01, CDN do Byse fora).
+              // Duração provada curta = cópia morta definitiva: tenta
+              // a próxima fonte, nunca cacheia. Sem prova de duração
+              // (master sem variante legível), fail-open como antes.
+              let duration = hlsManifestDurationSeconds(text);
+              if (duration === null) {
+                const variant = hlsVariantUrl(text, candidate);
+                if (variant && (allowedByseMediaUrl(variant) || isSafeByseMediaCandidate(variant))) {
+                  try {
+                    const variantResponse = await fetch(variant, { signal, redirect: 'manual', headers: { 'User-Agent': BYSE_USER_AGENT } });
+                    if (variantResponse.ok && variantResponse.body) {
+                      const variantText = await readTextWithCap(variantResponse, 512 * 1024)
+                        .then((r) => r.text).catch(() => '');
+                      duration = hlsManifestDurationSeconds(variantText);
+                    } else await variantResponse.body?.cancel().catch(() => {});
+                  } catch { /* sem prova: fail-open */ }
+                }
+              }
+              if (isPlaceholderDuration(duration)) break;
               // Provado servindo manifesto: edge rotativo entra na
               // allowlist dinamica (proxy/rewrite/segmentos juntos).
               try { rememberProvenByseMediaHost(new URL(candidate).hostname); } catch {}

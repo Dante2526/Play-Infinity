@@ -9,7 +9,7 @@ export const PLAYER_PREFS_STORAGE_KEY = "playinfinity_player_prefs_v1";
 export const PLAYBACK_RATES = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2] as const;
 export const MAX_PLAYBACK_RATE = 2;
 export const AUTOPLAY_COUNTDOWN_SECONDS = 10;
-/** Stall contínuo acima disto vira aviso de conexão lenta. */
+/** Stall contínuo acima disto vira aviso neutro de carregamento. */
 export const SLOW_CONNECTION_STALL_MS = 8000;
 /** Buffering explícito precisa persistir isto p/ avisar (anti-flap). */
 export const SLOW_CONNECTION_BUFFERING_MS = 4000;
@@ -164,35 +164,56 @@ export interface SlowConnectionState {
   healthySince: number | null;
   playing: boolean;
   buffering: boolean | null;
+  /** Reprodução já confirmada NESTA fonte: abertura/troca de servidor
+   *  nunca avisa — buffering de startup é carregamento normal, e o
+   *  relógio parado antes do 1º frame não prova stall nenhum. */
+  confirmed: boolean;
   slow: boolean;
 }
 
 export function createSlowConnectionState(nowMs = 0): SlowConnectionState {
-  return { lastTime: null, lastAdvanceAt: nowMs, bufferingSince: null, healthySince: null, playing: false, buffering: null, slow: false };
+  return { lastTime: null, lastAdvanceAt: nowMs, bufferingSince: null, healthySince: null, playing: false, buffering: null, confirmed: false, slow: false };
 }
 
 function slowVerdict(st: SlowConnectionState, nowMs: number): boolean {
-  if (!st.playing) return false;
+  if (!st.playing || !st.confirmed) return false;
   if (st.buffering === true && st.bufferingSince !== null) {
-    return nowMs - st.bufferingSince >= SLOW_CONNECTION_BUFFERING_MS;
+    // Relógio parado é requisito, não só o sinal de buffering: vídeo
+    // avançando com readyState baixo (buffer curto) está tocando, e
+    // culpar a conexão aí era o falso positivo.
+    return nowMs - st.bufferingSince >= SLOW_CONNECTION_BUFFERING_MS
+      && nowMs - st.lastAdvanceAt >= SLOW_CONNECTION_BUFFERING_MS;
   }
   if (st.buffering === false) return false;
   return nowMs - st.lastAdvanceAt >= SLOW_CONNECTION_UNKNOWN_MS;
 }
 
 /**
- * Aviso "conexão lenta" só com evidência sustentada. Reproduzindo liso
- * (relógio avançando ou wrapper dizendo buffering=false) nunca avisa —
- * inclusive após seek p/ trás, que antes mantinha o baseline no tempo
- * antigo e disparava o aviso com o vídeo tocando normalmente.
+ * Aviso neutro de carregamento só com evidência sustentada DEPOIS da
+ * reprodução confirmada e com o relógio realmente parado. Abertura,
+ * troca de servidor/episódio (playbackConfirmed=false), avanço do
+ * relógio e buffering=false nunca avisam — inclusive após seek p/
+ * trás. O texto não culpa a conexão: servidor morto/lento gera o
+ * mesmo quadro com a internet perfeita.
  */
 export function observeSlowConnection(
   prev: SlowConnectionState,
-  input: { nowMs: number; timeSec: number; playing: boolean; buffering?: boolean | null },
+  input: { nowMs: number; timeSec: number; playing: boolean; buffering?: boolean | null; playbackConfirmed?: boolean },
 ): SlowConnectionState {
-  const st = { ...prev, playing: input.playing, buffering: input.buffering ?? prev.buffering };
-  if (!input.playing) {
+  const confirmed = input.playbackConfirmed ?? prev.confirmed;
+  const st = { ...prev, playing: input.playing, buffering: input.buffering ?? prev.buffering, confirmed };
+  if (!input.playing || !confirmed) {
     return { ...st, lastTime: input.timeSec, lastAdvanceAt: input.nowMs, bufferingSince: null, healthySince: null, slow: false };
+  }
+  if (!prev.confirmed) {
+    // Confirmação acabou de chegar: a contagem de stall nasce agora,
+    // nunca herda o buffering da abertura.
+    st.lastAdvanceAt = input.nowMs;
+    st.bufferingSince = input.buffering === true ? input.nowMs : null;
+    st.healthySince = input.buffering === true ? null : input.nowMs;
+    st.lastTime = input.timeSec;
+    st.slow = false;
+    return st;
   }
   const discontinuity = st.lastTime !== null && Math.abs(input.timeSec - st.lastTime) > 2;
   const advanced = st.lastTime !== null && input.timeSec > st.lastTime + 0.25 && !discontinuity;
@@ -202,17 +223,20 @@ export function observeSlowConnection(
     st.healthySince = input.nowMs;
     st.slow = false;
   } else if (advanced) {
+    // Avanço cancela: relógio andando é vídeo tocando, mesmo com o
+    // wrapper dizendo buffering=true. Se parar depois, a contagem
+    // recomeça do último avanço.
     st.lastAdvanceAt = input.nowMs;
+    st.bufferingSince = input.buffering === true ? input.nowMs : null;
     if (st.healthySince === null) st.healthySince = input.nowMs;
-  }
-  st.lastTime = input.timeSec;
-  if (input.buffering === true) {
+  } else if (input.buffering === true) {
     if (st.bufferingSince === null) st.bufferingSince = input.nowMs;
     st.healthySince = null;
   } else if (input.buffering === false) {
     st.bufferingSince = null;
     if (st.healthySince === null) st.healthySince = input.nowMs;
   }
+  st.lastTime = input.timeSec;
   const verdict = slowVerdict(st, input.nowMs);
   if (verdict) st.slow = true;
   else if (st.slow && st.healthySince !== null && input.nowMs - st.healthySince >= SLOW_CONNECTION_RECOVERY_MS) st.slow = false;
@@ -222,7 +246,7 @@ export function observeSlowConnection(
 
 /** Tick sem status novo: só confirma stall já evidenciado, nunca inventa. */
 export function tickSlowConnection(prev: SlowConnectionState, nowMs: number): SlowConnectionState {
-  if (!prev.playing) return prev.slow ? { ...prev, slow: false } : prev;
+  if (!prev.playing || !prev.confirmed) return prev.slow ? { ...prev, slow: false } : prev;
   const verdict = slowVerdict(prev, nowMs);
   if (verdict === prev.slow) return prev;
   if (verdict) return { ...prev, slow: true };

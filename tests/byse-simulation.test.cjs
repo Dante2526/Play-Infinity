@@ -19,7 +19,9 @@ function chain({tamper=false,foreign=false,alternatives=false,sourceUrl=null}={}
   if(url.pathname.endsWith('/challenge')&&String(opts?.headers?.Accept||'').includes('application/json'))return new Response('blocked',{status:403});
   if(url.pathname.endsWith('/details'))return Response.json({embed_frame_url:'https://n1mwq.org/e/simulation'});
   if(url.pathname.endsWith('/challenge'))return Response.json({nonce,challenge_id:'challenge'});
-  if(url.pathname.endsWith('.m3u8')) return url.pathname.includes('bad') ? new Response('down',{status:503}) : new Response('#EXTM3U\n#EXTINF:6,\npart.ts');
+  // Manifesto de episodio real: duracao total bem acima do limiar
+  // placeholder anti-copia (120s, v213) — manifesto de 6s e copia morta.
+  if(url.pathname.endsWith('.m3u8')) return url.pathname.includes('bad') ? new Response('down',{status:503}) : new Response('#EXTM3U\n'+'#EXTINF:10,\npart.ts\n'.repeat(180));
   const data=JSON.parse(opts.body||'{}');
   if(url.pathname.endsWith('/attest')){
    const pub=crypto.createPublicKey({key:data.public_key,format:'jwk'});

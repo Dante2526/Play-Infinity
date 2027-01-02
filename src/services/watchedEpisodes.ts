@@ -538,6 +538,9 @@ async function pushWatchedToCloud(
   if (typeof runTransaction === 'function') {
     let txWrote = false;
     let txResult: WatchedStore | null = null;
+    // Irmão do histórico: contenção ganha até 2 novas tentativas com
+    // leitura fresca antes da escrita direta (log 2027-01-01).
+    for (let txAttempt = 0; ; txAttempt++) {
     try {
       const merged = await runTransaction(db, async (tx) => {
         txWrote = false;
@@ -608,7 +611,10 @@ async function pushWatchedToCloud(
       // corrida à toa (400 no console 2026-12-30): nada a gravar,
       // sucesso silencioso — remoto novo entra pelo listener.
       if (!txWrote && txResult && code !== 'unimplemented') return txResult;
+      if (code !== 'unimplemented' && txAttempt < 2) continue;
       console.warn("[Firestore Sync] Transação de episódios perdeu a corrida/indisponível, escrita direta incremental:", e);
+    }
+    break;
     }
   }
   // Sem transação: lê, mescla e grava só o diff (poda apaga na nuvem).

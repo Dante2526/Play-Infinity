@@ -195,7 +195,7 @@ async function pushHqProgressToCloud(uid: string, profileId: string): Promise<vo
     // em usuarios/ (esconderia assinatura/perfis da conta legada).
     const userRef = await resolveUserDocRef(uid);
     if (!userRef) return;
-    const merged = await runTransaction(db, async (tx) => {
+    const runTx = () => runTransaction(db, async (tx) => {
       const snap = await tx.get(userRef);
       const data = snap.exists() ? snap.data() : {};
       const remoteStore = data?.[HQ_PROGRESS_CLOUD_FIELD]?.[profileId];
@@ -226,6 +226,17 @@ async function pushHqProgressToCloud(uid: string, profileId: string): Promise<vo
       }
       return result;
     });
+    // Irmão do histórico/assistidos: contenção (failed-precondition/
+    // aborted — doc escrito por presença/outros syncs) ganha até 2
+    // novas tentativas com leitura fresca antes de contar falha.
+    let merged: Awaited<ReturnType<typeof runTx>>;
+    for (let txAttempt = 0; ; txAttempt++) {
+      try { merged = await runTx(); break; }
+      catch (e: any) {
+        const code = String(e?.code || '');
+        if (txAttempt >= 2 || (!code.endsWith('failed-precondition') && !code.endsWith('aborted'))) throw e;
+      }
+    }
     noteFirestoreSuccess();
     failureCount.delete(key);
     retryNotBefore.delete(key);

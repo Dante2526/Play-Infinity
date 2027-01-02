@@ -186,6 +186,17 @@ export function orderStartupCandidates(
     // frente de provado disponível.
     const rankDiff = healthRank(a) - healthRank(b);
     if (rankDiff !== 0) return rankDiff;
+    // Mesmo áudio e mesmo tier de saúde: listado QUENTE (mídia
+    // resolvida/verificada recente) na frente de listado frio
+    // inconclusivo. O orçamento de probes (2 primários) pode não
+    // sondar MixDrop/StreamTape warm atrás de Byse/Saimo na ordem
+    // crua — sem isto o Saimo frio unknown (upstream_502) abria
+    // antes das alternativas quentes não-sondadas (log 2027-01-01:
+    // Byse placeholder -> Saimo Turbo 502 -> Byse de novo).
+    const warmDiff =
+      Number(hints[b]?.listed === true && hints[b]?.warm === true) -
+      Number(hints[a]?.listed === true && hints[a]?.warm === true);
+    if (warmDiff !== 0) return warmDiff;
     return Number(a === 'srv_watchplay') - Number(b === 'srv_watchplay');
   });
 }
@@ -529,10 +540,28 @@ export async function preparePlaybackStartup(
       PROBEABLE_SERVERS.includes(key) &&
       (key !== 'srv_byse' || !!hints[key]?.warm) &&
       serverContentEvidence(key, hints, {}) !== 'absent');
+  // Warm do Byse é só manifesto resolvido em cache — a CDN pode estar
+  // entregando placeholder/morto atrás dele (log 2027-01-01: Byse
+  // warm+listed, health unavailable/placeholder_media, e o fast-path
+  // abria nele sem sondar, 8s de watchdog por episódio, com MixDrop/
+  // StreamTape warm dublados disponíveis). Com alternativa quente
+  // dublada listada, sonda: Byse quente é sondável e o unavailable
+  // confirmado rebaixa ele na abertura. Sem alternativa quente, o
+  // fast-path segue (sondar só atrasaria quem provavelmente toca).
+  // Troca manual explícita pro Byse continua direta.
+  const byseFastPathBlockedByWarmAlternative =
+    !(explicitPreferred && input.preferred === 'srv_byse') &&
+    candidates.some(key =>
+      key !== 'srv_byse' &&
+      hints[key]?.listed === true &&
+      hints[key]?.warm === true &&
+      startupAudioPriority(key, hints) === 0 &&
+      startupAudioPriority('srv_byse', hints) === 0);
   if (
     candidates[0] === 'srv_byse' &&
     hints.srv_byse?.listed !== false &&
     !byseFastPathBlockedByReserve &&
+    !byseFastPathBlockedByWarmAlternative &&
     (hints.srv_byse?.warm === true || candidates.length === 1)
   ) {
     // Candidates da cascata = só elegíveis (confirmado/inconclusivo);

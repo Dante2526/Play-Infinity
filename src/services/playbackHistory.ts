@@ -1400,6 +1400,13 @@ async function pushHistoryToCloud(
   if (typeof runTransaction === 'function') {
     let txWrote = false;
     let txResult: PlaybackHistoryMergeResult | null = null;
+    // Contenção (failed-precondition/aborted) ganha até 2 novas
+    // tentativas de transação com leitura fresca antes da escrita
+    // direta: o doc é escrito por presença/assistidos/outra aba e a
+    // precondição de updateTime perde a corrida (log 2027-01-01,
+    // remoção da Hilda). Re-ler e re-mesclar preserva o merge
+    // atômico; escrita direta fica só pro caso persistente.
+    for (let txAttempt = 0; ; txAttempt++) {
     try {
       const merged = await runTransaction(db, async (tx) => {
         txWrote = false;
@@ -1498,7 +1505,10 @@ async function pushHistoryToCloud(
       // 400 no console (2026-12-30) não é perda — nada havia p/
       // gravar; o remoto mais novo entra pelo listener/próximo sync.
       if (!txWrote && txResult && code !== 'unimplemented') return txResult;
+      if (code !== 'unimplemented' && txAttempt < 2) continue;
       console.warn("[Firestore Sync] Transação do histórico perdeu a corrida/indisponível, escrita direta incremental:", e);
+    }
+    break;
     }
   }
   // Último recurso (SDK/WebView sem transação): lê, mescla e grava só
